@@ -207,14 +207,12 @@ fn compress_pattern(pd: &mut PatternData) {
     let mut run_start = 0usize;
 
     for row in 1..=logical {
-        let mut end_run = row == logical;
-        if !end_run {
+        if row != logical {
             let same = (0..stride - 1).all(|b| src[row * stride + b] == src[run_start * stride + b]);
             let can_repeat = !src_explicit[row] && !src_break[row] && same;
             if can_repeat {
                 continue;
             }
-            end_run = true;
         }
         let run_len = row - run_start;
         for b in 0..stride - 1 {

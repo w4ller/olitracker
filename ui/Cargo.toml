@@ -7,4 +7,6 @@ description = "egui frontend for olitracker"
 
 [dependencies]
 olitracker-core = { path = "../core" }
-eframe = "0.29"
+# 0.27 is the newest eframe release whose MSRV (1.72) matches the toolchain
+# available here; 0.28+ requires rustc >= 1.76.
+eframe = "0.27"

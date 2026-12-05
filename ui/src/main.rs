@@ -1,6 +1,7 @@
 //! olitracker-ui: egui frontend. Milestone 1 skeleton:
 //! transport panel (target, BPM, pattern length) + pattern grid stub.
 
+use eframe::egui;
 use olitracker_core::song::{Song, Target};
 
 fn main() -> eframe::Result<()> {
@@ -11,7 +12,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "olitracker",
         options,
-        Box::new(|_cc| Ok(Box::new(OliTrackerApp::default()))),
+        Box::new(|_cc| Box::new(OliTrackerApp::default())),
     )
 }
 
@@ -42,11 +43,11 @@ impl eframe::App for OliTrackerApp {
                         ui.selectable_value(&mut self.song.target, Target::Th3V05, "TH3 0x05 (3ch simple)");
                     });
 
-                ui.add(egui::DragValue::new(&mut self.song.bpm).range(32..=255).prefix("BPM "));
+                ui.add(egui::DragValue::new(&mut self.song.bpm).clamp_range(32..=255).prefix("BPM "));
 
                 let mut len = self.song.pattern_length as u32;
                 if ui
-                    .add(egui::DragValue::new(&mut len).range(1..=256).prefix("pattern length "))
+                    .add(egui::DragValue::new(&mut len).clamp_range(1..=256).prefix("pattern length "))
                     .changed()
                 {
                     // TODO: resize existing patterns preserving data.
