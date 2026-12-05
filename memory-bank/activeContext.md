@@ -9,13 +9,15 @@ Milestone 1 (skeleton) is complete and the workspace is green:
 - Workspace, core (model/freq/volume/engine/th3 0x03/wav) + ui (eframe skeleton
   with transport panel: target, BPM, pattern length; pattern grid stub).
 - docs/THOMSON_DAC.md and docs/TH3_FORMAT.md (authoritative references).
-- `.clinerules` + memory bank initialized/updated.
+- `.clinerules/` (00-project.md = hard constraints, 01-conventions.md =
+  git/workflow/style) + memory bank initialized/updated.
 - `cargo build` and `cargo test -p olitracker-core` pass with no warnings
   (2 tests: TH3 0x03 structure + DAC render). `Cargo.lock` is committed.
 
 ## Toolchain constraints (important)
 
-The machine has rustc/cargo **1.75.0** (no rustup), so:
+The machine has rustc/cargo **1.75.0** (no rustup); both crates declare
+`rust-version = "1.75"` (inherited from `[workspace.package]`), so:
 
 - `ui` uses **eframe 0.27** (0.28+ requires rustc 1.76). API notes for 0.27:
   `use eframe::egui;`, `DragValue::clamp_range`, `run_native` closure returns
