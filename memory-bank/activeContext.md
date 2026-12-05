@@ -2,25 +2,44 @@
 
 ## Current state
 
-Milestone 1 (skeleton) just created:
+Milestone 1 (skeleton) is complete and the workspace is green:
 
+- Project renamed `thomtracker` -> `olitracker` (crates `olitracker-core`,
+  `olitracker-ui`, imports, window title, README, docs, memory bank).
 - Workspace, core (model/freq/volume/engine/th3 0x03/wav) + ui (eframe skeleton
   with transport panel: target, BPM, pattern length; pattern grid stub).
 - docs/THOMSON_DAC.md and docs/TH3_FORMAT.md (authoritative references).
-- .clinerules + memory bank initialized.
+- `.clinerules` + memory bank initialized/updated.
+- `cargo build` and `cargo test -p olitracker-core` pass with no warnings
+  (2 tests: TH3 0x03 structure + DAC render). `Cargo.lock` is committed.
+
+## Toolchain constraints (important)
+
+The machine has rustc/cargo **1.75.0** (no rustup), so:
+
+- `ui` uses **eframe 0.27** (0.28+ requires rustc 1.76). API notes for 0.27:
+  `use eframe::egui;`, `DragValue::clamp_range`, `run_native` closure returns
+  `Box<dyn App>` directly.
+- Several transitive crates were pinned in `Cargo.lock` because their current
+  releases need rustc >= 1.76 or edition 2024 (`home`, `tempfile`, `url`,
+  `ahash`, `num_enum`, `indexmap`, `thiserror`, `rustc-hash`, `polling`,
+  `async-lock`, `async-signal`, `jobserver`, `smithay-clipboard`,
+  `wayland-protocols*`, `wayland-scanner`, `quick-xml`, `tokio`, `uds_windows`).
+  If the lockfile is regenerated from scratch these will have to be re-pinned
+  (or the toolchain upgraded to 1.85+, after which eframe 0.29+ becomes possible).
 
 ## Next steps (in order)
 
-1. Run `cargo test -p olitracker-core`; fix any compile issues. The export
-   structure test validates sizes against docs/TH3_FORMAT.md.
-2. Verify the 0x03 export of the demo song in the olitracker3v inspector
+1. Verify the 0x03 export of the demo song in the olitracker3v inspector
    (green banner expected), then on DCmoto with main.asm.
-3. Milestone 2: real-time preview in ui via cpal, feeding Engine on the audio
+2. Milestone 2: real-time preview in ui via cpal, feeding Engine on the audio
    thread (song snapshot shared via Arc/Mutex or command channel — decide).
-4. Milestone 3: pattern editor widget (keyboard-driven, Furnace-style).
+3. Milestone 3: pattern editor widget (keyboard-driven, Furnace-style).
+4. Optional: re-evaluate eframe 0.29 once a newer toolchain is available.
 
 ## Open decisions
 
 - Effect set for the tracker UI: start with 0x0D (break) and 0xF0 (BPM),
   which are the only ones the players understand today.
 - Song file format: MessagePack via rmp-serde planned (serde not added yet).
+
