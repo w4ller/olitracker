@@ -4,4 +4,8 @@ members = ["core", "ui"]
 
 [workspace.package]
 edition = "2021"
+# Pinned by the dev machine toolchain (no rustup, only 1.75). Raising it is a
+# user decision: it unblocks eframe 0.29+ and the currently pinned Cargo.lock
+# dependencies.
+rust-version = "1.75"
 license = "GPL-3.0-only"

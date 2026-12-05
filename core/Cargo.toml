@@ -2,6 +2,7 @@
 name = "olitracker-core"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Headless core: song model, 6-bit DAC engine, TH3 exporter"
 
