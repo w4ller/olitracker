@@ -50,7 +50,7 @@ impl eframe::App for OliTrackerApp {
                     .add(egui::DragValue::new(&mut len).clamp_range(1..=256).prefix("pattern length "))
                     .changed()
                 {
-                    // TODO: resize existing patterns preserving data.
+                    // TODO(ui): resize existing patterns preserving data.
                     self.song.pattern_length = len as usize;
                 }
             });
