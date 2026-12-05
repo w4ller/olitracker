@@ -11,7 +11,7 @@ Milestone 1 (skeleton) just created:
 
 ## Next steps (in order)
 
-1. Run `cargo test -p thomtracker-core`; fix any compile issues. The export
+1. Run `cargo test -p olitracker-core`; fix any compile issues. The export
    structure test validates sizes against docs/TH3_FORMAT.md.
 2. Verify the 0x03 export of the demo song in the olitracker3v inspector
    (green banner expected), then on DCmoto with main.asm.

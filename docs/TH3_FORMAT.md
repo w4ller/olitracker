@@ -3,7 +3,7 @@
 Byte-level reference for the `.bin` files consumed by the olitracker3v 6809
 players. The layouts below are transcribed from the Furnace exporters
 (`thomsonBin3ch.cpp`, `thomsonBin2ch1pcm.cpp`, `thomsonBin3chSimple.cpp`,
-`thomsonCommon.cpp`). **thomtracker output must be byte-identical** given the
+`thomsonCommon.cpp`). **olitracker output must be byte-identical** given the
 same song data.
 
 ## Common conventions
@@ -163,7 +163,7 @@ channel. No volume table (the player has no volume handling).
 
 ---
 
-## Validation checklist for thomtracker exports
+## Validation checklist for olitracker exports
 
 1. Magic + variant byte correct.
 2. `expectedSize == actualSize` (header + all sections, directory physical

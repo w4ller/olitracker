@@ -1,4 +1,4 @@
-//! thomtracker-core: headless core for the thomtracker music tracker.
+//! olitracker-core: headless core for the olitracker music tracker.
 //!
 //! - [`song`]: data model (song, patterns, instruments, samples)
 //! - [`freq`]: frequency tables and PCM increment math (mirrors the Furnace exporters)

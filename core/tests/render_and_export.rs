@@ -3,10 +3,10 @@
 
 use std::path::PathBuf;
 
-use thomtracker_core::engine::Engine;
-use thomtracker_core::song::*;
-use thomtracker_core::th3;
-use thomtracker_core::wav;
+use olitracker_core::engine::Engine;
+use olitracker_core::song::*;
+use olitracker_core::th3;
+use olitracker_core::wav;
 
 /// 16-row demo song: C major arpeggio on ch0, bass drone on ch1, silence on ch2.
 fn demo_song() -> Song {
@@ -90,5 +90,5 @@ fn engine_renders_audible_dac_output() {
     let dir = std::env::var("CARGO_TARGET_TMPDIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
-    wav::write_wav_mono16(&dir.join("thomtracker_demo.wav"), &frames, 44100).expect("wav write");
+    wav::write_wav_mono16(&dir.join("olitracker_demo.wav"), &frames, 44100).expect("wav write");
 }

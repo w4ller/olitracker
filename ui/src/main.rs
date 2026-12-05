@@ -1,7 +1,7 @@
-//! thomtracker-ui: egui frontend. Milestone 1 skeleton:
+//! olitracker-ui: egui frontend. Milestone 1 skeleton:
 //! transport panel (target, BPM, pattern length) + pattern grid stub.
 
-use thomtracker_core::song::{Song, Target};
+use olitracker_core::song::{Song, Target};
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -9,29 +9,29 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "thomtracker",
+        "olitracker",
         options,
-        Box::new(|_cc| Ok(Box::new(ThomTrackerApp::default()))),
+        Box::new(|_cc| Ok(Box::new(OliTrackerApp::default()))),
     )
 }
 
-struct ThomTrackerApp {
+struct OliTrackerApp {
     song: Song,
 }
 
-impl Default for ThomTrackerApp {
+impl Default for OliTrackerApp {
     fn default() -> Self {
-        ThomTrackerApp {
+        OliTrackerApp {
             song: Song::new(Target::Th3V03),
         }
     }
 }
 
-impl eframe::App for ThomTrackerApp {
+impl eframe::App for OliTrackerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::TopBottomPanel::top("transport").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("thomtracker");
+                ui.heading("olitracker");
                 ui.separator();
 
                 egui::ComboBox::from_label("target")

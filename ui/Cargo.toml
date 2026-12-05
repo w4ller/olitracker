@@ -6,5 +6,5 @@ license.workspace = true
 description = "egui frontend for olitracker"
 
 [dependencies]
-thomtracker-core = { path = "../core" }
+olitracker-core = { path = "../core" }
 eframe = "0.29"

@@ -1,4 +1,4 @@
-# Project brief — thomtracker
+# Project brief — olitracker
 
 Furnace-style music tracker in Rust, cross-platform (Windows/macOS/Linux),
 targeting 6-bit DAC retro machines: Thomson MO6/TO8 first, Tandy Colour
@@ -15,6 +15,6 @@ Core features (user requirements):
   instrument, volume and effect columns.
 - Transport UI: BPM, speed, pattern length.
 
-Key relationship: thomtracker replaces the Furnace-side composition step of
+Key relationship: olitracker replaces the Furnace-side composition step of
 the olitracker3v project, exporting the same TH3 `.bin` variants so the
 released 6809 players and the HTML inspector remain usable unchanged.

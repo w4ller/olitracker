@@ -1,6 +1,6 @@
 # Thomson 6-bit DAC audio — hardware and synthesis model
 
-This document is the authoritative reference for how thomtracker must sound.
+This document is the authoritative reference for how olitracker must sound.
 It mirrors the olitracker3v players (6809 assembly) and Furnace exporters.
 
 ## Machines
@@ -21,7 +21,7 @@ The DAC therefore updates at a fixed tick rate:
 tick_rate = 1_000_000 / C_LOOP   [Hz]
 ```
 
-Between ticks the DAC holds its value (zero-order hold). The thomtracker
+Between ticks the DAC holds its value (zero-order hold). The olitracker
 engine (`core/src/engine.rs`) reproduces this exact behavior and must never
 "smooth" the output: the preview must sound like the hardware.
 
