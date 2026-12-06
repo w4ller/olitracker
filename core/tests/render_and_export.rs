@@ -38,6 +38,7 @@ fn demo_song() -> Song {
         name: "demo".into(),
         target: Target::Th3V03,
         bpm: 120,
+        tempo_mode: TempoMode::FurnaceCompat,
         pattern_length: 16,
         instruments: vec![ins],
         patterns: vec![vec![p0], vec![p1], vec![p2]],
@@ -115,5 +116,23 @@ fn engine_loops_at_song_end_only_when_flag_set() {
     assert!(
         tail.iter().any(|&s| s != first),
         "looping playback must keep sounding after the first pass"
+    );
+}
+
+#[test]
+fn furnace_compat_export_is_byte_identical() {
+    // Snapshot guard: the default TempoMode (FurnaceCompat) must reproduce the
+    // committed reference artifact byte-for-byte. If this fails, the exported TH3
+    // changed and released .bin compatibility is broken.
+    let song = demo_song();
+    assert_eq!(song.tempo_mode, TempoMode::FurnaceCompat);
+    let bin = th3::export(&song).expect("export");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("core/ has a parent");
+    let committed = std::fs::read(root.join("demo_v03.bin")).expect("read demo_v03.bin");
+    assert_eq!(
+        bin, committed,
+        "FurnaceCompat default export drifted from the committed demo_v03.bin"
     );
 }

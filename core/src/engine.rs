@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use crate::freq;
-use crate::song::{InstrumentData, Song, Target, NOTE_PAUSE};
+use crate::song::{InstrumentData, Song, Target, TempoMode, NOTE_PAUSE};
 use crate::volume::VOLUME_TABLE;
 
 /// Per-variant timing profile. Two independent cycle numbers live here and must
@@ -92,11 +92,32 @@ impl Timing {
         if ch2_pcm { self.tick_cycles } else { self.tick_cycles_wave }
     }
 
-    /// Ticks (DAC updates) per pattern row at the given BPM.
+    /// Ticks (DAC updates) per pattern row at the given BPM, using the FROZEN
+    /// [`TempoMode::FurnaceCompat`] formula (byte-identical to the released
+    /// olitracker3v exporters). Kept as the ergonomic default entry point.
     pub fn samples_per_row(&self, bpm: u32) -> u32 {
+        self.samples_per_row_mode(bpm, TempoMode::FurnaceCompat)
+    }
+
+    /// Ticks per pattern row at the given BPM in the requested [`TempoMode`].
+    ///
+    /// - [`TempoMode::FurnaceCompat`]: the FROZEN formula, byte-identical output.
+    /// - [`TempoMode::Exact`]: `round((ideal_row_cycles - row_overhead) / tick)`,
+    ///   so the player's real row time (`spr * tick + overhead`) matches the ideal
+    ///   row duration. Opt-in; changes the exported tempo table.
+    pub fn samples_per_row_mode(&self, bpm: u32, mode: TempoMode) -> u32 {
         let row_cycles = 60.0 * 1_000_000.0 / (bpm as f64 * 4.0);
-        let raw = ((row_cycles - self.overhead) / self.c_loop) * self.tempo_comp;
-        let v = if self.use_floor { raw.floor() } else { raw.round() };
+        let raw = match mode {
+            TempoMode::FurnaceCompat => ((row_cycles - self.overhead) / self.c_loop) * self.tempo_comp,
+            TempoMode::Exact => (row_cycles - self.row_overhead_cycles) / self.tick_cycles,
+        };
+        let v = if mode == TempoMode::Exact {
+            raw.round()
+        } else if self.use_floor {
+            raw.floor()
+        } else {
+            raw.round()
+        };
         v.clamp(1.0, 65535.0) as u32
     }
 
@@ -316,7 +337,9 @@ impl Engine {
             }
         }
         // TODO(fx): honor pattern break (0x0D) and BPM changes (0xF0) via the tempo table.
-        self.row_ticks_left = self.timing.samples_per_row(self.song.bpm as u32);
+        self.row_ticks_left = self
+            .timing
+            .samples_per_row_mode(self.song.bpm as u32, self.song.tempo_mode);
         self.row += 1;
         if self.row >= self.song.pattern_length {
             self.row = 0;

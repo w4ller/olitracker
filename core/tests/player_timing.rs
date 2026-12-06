@@ -214,3 +214,45 @@ fn tempo_is_consistent_with_measured_tick() {
         );
     }
 }
+
+#[test]
+fn exact_tempo_mode_matches_ideal_better_than_frozen() {
+    // Exact mode picks the integer spr whose real row time (incl. NextRow
+    // overhead) is closest to the ideal; FurnaceCompat stays the frozen value.
+    let ideal = 60_000_000.0 / (120.0 * 4.0);
+    for target in [Target::Th3V03, Target::Th3V04, Target::Th3V05] {
+        let t = Timing::for_target(target);
+        let fc = t.samples_per_row_mode(120, TempoMode::FurnaceCompat);
+        let ex = t.samples_per_row_mode(120, TempoMode::Exact);
+
+        // FurnaceCompat == the frozen default entry point (unchanged).
+        assert_eq!(fc, t.samples_per_row(120));
+
+        let fc_rc = fc as f64 * t.tick_cycles + t.row_overhead_cycles;
+        let ex_rc = ex as f64 * t.tick_cycles + t.row_overhead_cycles;
+        let fc_err = (fc_rc - ideal).abs();
+        let ex_err = (ex_rc - ideal).abs();
+
+        // Exact is never worse and within half a tick (integer-spr rounding).
+        assert!(
+            ex_err <= fc_err,
+            "{:?}: exact err {:.0} worse than frozen {:.0}",
+            target,
+            ex_err,
+            fc_err
+        );
+        assert!(
+            ex_err <= t.tick_cycles / 2.0 + 1e-9,
+            "{:?}: exact err {:.1} exceeds half a tick ({:.1})",
+            target,
+            ex_err,
+            t.tick_cycles / 2.0
+        );
+        // The effective BPM from Exact is at least as close to 120 as frozen.
+        assert!(
+            (t.effective_bpm(ex) - 120.0).abs() <= (t.effective_bpm(fc) - 120.0).abs(),
+            "{:?}: exact effective BPM not closer to 120",
+            target
+        );
+    }
+}

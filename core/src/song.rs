@@ -39,6 +39,24 @@ impl Target {
     }
 }
 
+/// How the exporter turns a song BPM into the per-row tick count
+/// (`samples_per_row`) stored in the TH3 tempo table.
+///
+/// This governs *only* `samples_per_row`; the measured tick clock, the DAC engine
+/// and the TH3 byte layout are unaffected.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TempoMode {
+    /// The FROZEN olitracker3v exporter formula. Reproduces released `.bin` bytes
+    /// exactly and is the default; it must never drift (guarded by a snapshot
+    /// test against the committed `demo_v03.bin`).
+    #[default]
+    FurnaceCompat,
+    /// Opt-in: derive `samples_per_row` from the measured tick clock so the
+    /// player's real row time (`spr * tick + NextRow overhead`) matches the ideal
+    /// row duration. Different integer values, so it changes the tempo table.
+    Exact,
+}
+
 /// One pattern cell. `None` fields inherit the running state, like in Furnace.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Row {
@@ -90,6 +108,8 @@ pub struct Song {
     pub name: String,
     pub target: Target,
     pub bpm: u16,
+    /// How `samples_per_row` is derived (only affects the TH3 tempo table).
+    pub tempo_mode: TempoMode,
     pub pattern_length: usize,
     pub instruments: Vec<Instrument>,
     /// patterns[channel][pattern_index].
@@ -108,6 +128,7 @@ impl Song {
             name: "untitled".into(),
             target,
             bpm: 120,
+            tempo_mode: TempoMode::FurnaceCompat,
             pattern_length: 64,
             instruments: vec![Instrument {
                 name: "square".into(),

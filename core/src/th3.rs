@@ -120,7 +120,7 @@ fn build_tempo_table(song: &Song) -> Vec<TempoEvent> {
     let timing = Timing::for_target(song.target);
     let mut table = vec![TempoEvent {
         row: 0,
-        samples_per_row: timing.samples_per_row(song.bpm as u32) as u16,
+        samples_per_row: timing.samples_per_row_mode(song.bpm as u32, song.tempo_mode) as u16,
     }];
     let mut absolute: u32 = 0;
 
@@ -136,7 +136,8 @@ fn build_tempo_table(song: &Song) -> Vec<TempoEvent> {
                 if ch == 0 && cell.effect == Some(0xF0) {
                     if let Some(v) = cell.effect_value {
                         if (1..=255).contains(&v) {
-                            let spr = timing.samples_per_row(v as u32) as u16;
+                            let spr =
+                                timing.samples_per_row_mode(v as u32, song.tempo_mode) as u16;
                             if absolute == 0 {
                                 table[0].samples_per_row = spr;
                             } else {
