@@ -1,5 +1,55 @@
 # Active context
 
+## Workspace roots (three, confirmed 2026-06-12)
+
+| # | Root | Path | Mode |
+|---|------|------|------|
+| 1 | olitracker (this project) | `/home/lucatognazzi/projects/personal/retro/olitracker` | read/write — rules + memory bank |
+| 2 | olitracker3v_asm (6809 players + inspector) | `/home/lucatognazzi/projects/personal/retro/olitracker3v_asm` | **READ-ONLY** |
+| 3 | furnace (fork, `thomsonBin*.cpp` exporters) | `/home/lucatognazzi/projects/personal/furnace` | **READ-ONLY** |
+
+Ground truth: player behaviour/cycles -> root 2 ASM; `.bin`/TH3 layouts ->
+`docs/TH3_FORMAT.md`. On disagreement: report, change neither.
+
+Root 2 `.asm` inventory (6 files, more than the 3 in EXPORT_MATRIX.md):
+
+- `main.asm` (19766 B) — release player, variant 0x03
+- `main_pcm_loop.asm` (28592 B) — release player, variant 0x04
+- `main_simple.asm` (17693 B) — release player, variant 0x05
+- `main_pcm_loop_fx06.asm` (84790 B) — **experimental** player, header claims
+  "THOMSON variant 0x06": 6-byte pattern records (note/ins/vol/fxType/fxParam/
+  repeat-RLE) + fixed 97-entry freq table + tempo split in 6 ticks/row.
+- `main_pcm_loop _fx.asm` (31865 B) — fx **test harness** on the 0x04 layout
+  (header still 0x04, ROW_SIZE 4, effects gated by the compile-time
+  `FX_TEST_VALUE`); a bench tool, not a shipped player.
+- `tools/testdata/fx06_baseline.asm` — test baseline, not a player.
+- also present: `main.bin` / `main.lst` (build output), `demo_v03.bin` (the
+  cross-repo reference artifact), `tools/inspector`, `tools/check_cycles_fx06.js`,
+  `tools/emulate_fx06.js`.
+
+Root 3 relevant exporters (`src/engine/export/`): `thomsonBin.cpp` (shared) +
+`thomson/` `thomsonBin3ch.cpp`, `thomsonBin2ch1pcm.cpp`,
+`thomsonBin3chSimple.cpp`, `thomsonBin2ch1pcmFx.cpp` (branch `th3-06-fx`).
+`thomsonBin2ch1pcmFx.cpp` is the exporter counterpart of the 0x06 player.
+
+Deviations from the original brief, for the record:
+- `furnace` is at `projects/personal/furnace`, i.e. a sibling of `retro/`,
+  not `retro/furnace`.
+- The ASM root holds fx/experimental players in addition to the three
+  released ones.
+
+## OPEN CONFLICT: variant 0x06 (report, change neither)
+
+- Ground truth A (`main_pcm_loop_fx06.asm`): variant 0x06 exists, EXPERIMENTAL,
+  with a 6-byte pattern record layout and an fx vocabulary (arp 0x00, slide
+  up 0x01, slide down 0x02).
+- Ground truth B (`docs/TH3_FORMAT.md`): only 0x03/0x04/0x05 are documented;
+  0x06 is absent, so its layout is unratified.
+- Consequence: `docs/EXPORT_MATRIX.md` currently says "CoCo = future 0x06+",
+  which is now wrong or at least ambiguous — 0x06 is already claimed by the
+  Thomson fx player. Assigning IDs (does fx get 0x06 and CoCo 0x07?) is a user
+  decision; until then the matrix keeps its text and no variant is implemented.
+
 ## Current state
 
 Milestone 2 (real-time preview) is implemented on top of the completed
