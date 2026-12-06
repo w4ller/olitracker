@@ -4,6 +4,8 @@
 //! (6809E @ 1 MHz). This engine reproduces the same tick clock and applies
 //! zero-order hold between ticks, which is exactly what the hardware does.
 
+use std::sync::Arc;
+
 use crate::freq;
 use crate::song::{InstrumentData, Song, Target, NOTE_PAUSE};
 use crate::volume::VOLUME_TABLE;
@@ -68,9 +70,11 @@ impl Default for Channel {
     }
 }
 
-/// Playback engine. Borrow a `Song`, call [`Engine::next_sample`] per output frame.
-pub struct Engine<'a> {
-    song: &'a Song,
+/// Playback engine. It owns a shared snapshot of the [`Song`] (`Arc`), so the
+/// whole engine can be moved into an audio callback thread. Call
+/// [`Engine::next_sample`] once per output frame.
+pub struct Engine {
+    song: Arc<Song>,
     timing: Timing,
     host_rate: u32,
     freq_table: [u16; 97],
@@ -81,10 +85,15 @@ pub struct Engine<'a> {
     cycle_acc: f64,
     dac: u8,
     finished: bool,
+    /// When true, playback wraps to order 0 instead of finishing.
+    loop_playback: bool,
 }
 
-impl<'a> Engine<'a> {
-    pub fn new(song: &'a Song, host_rate: u32) -> Self {
+impl Engine {
+    /// `song` is taken by `Arc` so the engine can be moved into an audio
+    /// callback; `loop_playback` wraps to order 0 at the end of the last order
+    /// instead of stopping.
+    pub fn new(song: Arc<Song>, host_rate: u32, loop_playback: bool) -> Self {
         let timing = Timing::for_target(song.target);
         let freq_table = match song.target {
             Target::Th3V03 => freq::generate_freq_table(freq::REF_NOTE, freq::REF_V03),
@@ -103,6 +112,7 @@ impl<'a> Engine<'a> {
             cycle_acc: 0.0,
             dac: 0,
             finished: false,
+            loop_playback,
         }
     }
 
@@ -138,7 +148,7 @@ impl<'a> Engine<'a> {
         let mut mix: u16 = 0;
         for ch in 0..3 {
             let is_pcm = self.song.target.has_pcm_channel() && ch == 2;
-            let amp = Self::channel_amplitude(self.song, &mut self.channels[ch], is_pcm);
+            let amp = Self::channel_amplitude(&self.song, &mut self.channels[ch], is_pcm);
             let vol = self.channels[ch].volume.min(15) as usize;
             mix += VOLUME_TABLE[vol][amp as usize] as u16;
         }
@@ -175,8 +185,13 @@ impl<'a> Engine<'a> {
     /// empty cells, like the players do) and schedules the next row.
     fn next_row(&mut self) {
         if self.order >= self.song.orders.len() {
-            self.finished = true;
-            return;
+            // End of the song: wrap to the first order (looping preview) or stop.
+            if self.loop_playback && !self.song.orders.is_empty() {
+                self.order = 0;
+            } else {
+                self.finished = true;
+                return;
+            }
         }
         let order = self.song.orders[self.order];
         for ch in 0..3 {

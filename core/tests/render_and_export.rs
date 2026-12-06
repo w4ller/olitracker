@@ -2,6 +2,7 @@
 //! export it as TH3 0x03, validating the byte-level structure.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use olitracker_core::engine::Engine;
 use olitracker_core::song::*;
@@ -76,7 +77,7 @@ fn export_v03_has_valid_structure() {
 #[test]
 fn engine_renders_audible_dac_output() {
     let song = demo_song();
-    let mut eng = Engine::new(&song, 44100);
+    let mut eng = Engine::new(Arc::new(song), 44100, false);
     let frames = eng.render(44100); // one second
     let peak = frames.iter().fold(0f32, |a, &b| a.max(b.abs()));
     assert!(peak > 0.1, "expected audible output, peak={peak}");
@@ -91,4 +92,28 @@ fn engine_renders_audible_dac_output() {
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
     wav::write_wav_mono16(&dir.join("olitracker_demo.wav"), &frames, 44100).expect("wav write");
+}
+
+#[test]
+fn engine_loops_at_song_end_only_when_flag_set() {
+    let song = demo_song();
+    // The demo has a single 16-row order (~1.6 s at 120 BPM), so 4 seconds of
+    // audio is well past the end of the song.
+    let frames = 44100 * 4;
+
+    let mut looper = Engine::new(Arc::new(song.clone()), 44100, true);
+    looper.render(frames);
+    assert!(!looper.is_finished(), "looping engine must not report finished");
+
+    let mut once = Engine::new(Arc::new(song), 44100, false);
+    once.render(frames);
+    assert!(once.is_finished(), "one-shot engine must report finished");
+
+    // The looping engine must keep modulating the DAC instead of holding silence.
+    let tail = looper.render(4410);
+    let first = tail[0];
+    assert!(
+        tail.iter().any(|&s| s != first),
+        "looping playback must keep sounding after the first pass"
+    );
 }
