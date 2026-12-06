@@ -55,6 +55,12 @@
         2-byte records, exactly `3*256` fixed wavetables, no volume table.
       - Frozen `spr` @120: 0x04 622/623, 0x05 938/960 (Legacy/Exact); 0x03 unchanged.
       - `th3::tempo_samples_per_row` is now variant-aware (0x03/0x04/0x05).
+      - 0x04 PCM fixture: `core/examples/export_demo_v04_pcm.rs` ->
+        `demo_v04_pcm_legacy.bin` / `demo_v04_pcm_exact.bin` (444 B); channel 2
+        plays a 64-byte deterministic decaying tone (`InstrumentData::Sample`)
+        with sample dir (offset 0, len 64, loop `0xFFFF`) + data block, guarding
+        the PCM path (`export_v04_pcm` tests: structure + exact sample bytes,
+        snapshots, tempo-only diff).
 
 ## In progress
 

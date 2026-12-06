@@ -125,8 +125,13 @@ variant-aware (0x03/0x04/0x05). 0x03 stays byte-identical (snapshot green).
 - Demo bins (same notes as `demo_v03.bin`, 0x04 ch2 silent): `demo_v04_legacy.bin`
   / `demo_v04_exact.bin` (370 B), `demo_v05_legacy.bin` / `demo_v05_exact.bin`
   (821 B). Frozen `spr` @120: 0x04 622/623, 0x05 938/960.
-- Tests: `export_variants` adds 7 (structure, snapshots, tempo-only diff,
-  anchors) -> 28 green total.
+- 0x04 PCM fixture: `core/examples/export_demo_v04_pcm.rs` ->
+  `demo_v04_pcm_legacy.bin` / `demo_v04_pcm_exact.bin` (444 B). Channel 2 plays
+  a 64-byte deterministic decaying tone
+  (`InstrumentData::Sample`), exercising the sample directory (offset 0,
+  len 64, loop `0xFFFF`) and sample-data block. Tests in `export_v04_pcm`:
+  structure + exact sample bytes, snapshots, tempo-only diff.
+- Tests: `export_variants` adds 7 + `export_v04_pcm` adds 3 -> 31 green total.
 
 ## Not verified yet (needs the user)
 
