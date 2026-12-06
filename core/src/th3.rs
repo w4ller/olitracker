@@ -33,6 +33,33 @@ fn patch16be(out: &mut [u8], pos: usize, v: u16) {
     out[pos + 1] = (v & 0xFF) as u8;
 }
 
+/// Reads the `samples_per_row` of the tempo-table event covering `row` from an
+/// exported TH3 binary (the nearest event at or before `row`). This is the exact
+/// integer the player will use, so it feeds the effective-BPM diagnostic
+/// ([`crate::engine::Timing::effective_bpm`]). Returns `None` on a malformed or
+/// empty file / before the first event.
+pub fn tempo_samples_per_row(bin: &[u8], row: u16) -> Option<u16> {
+    if bin.len() < 14 {
+        return None;
+    }
+    let events = u16::from_be_bytes([bin[12], bin[13]]) as usize;
+    let mut found = None;
+    for i in 0..events {
+        let base = 14 + i * 4;
+        if base + 4 > bin.len() {
+            break;
+        }
+        let ev_row = u16::from_be_bytes([bin[base], bin[base + 1]]);
+        let spr = u16::from_be_bytes([bin[base + 2], bin[base + 3]]);
+        if ev_row <= row {
+            found = Some(spr);
+        } else {
+            break;
+        }
+    }
+    found
+}
+
 struct TempoEvent {
     row: u16,
     samples_per_row: u16,

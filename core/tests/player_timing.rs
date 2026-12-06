@@ -152,6 +152,48 @@ fn frozen_tempo_formula_unchanged() {
 }
 
 #[test]
+fn effective_player_bpm_from_bin_spr() {
+    // Player's effective BPM = 15e6 / (spr * tick + NextRow overhead), using the
+    // exact samples-per-row stored in the bin. At a requested 120 BPM the FROZEN
+    // formula yields:
+    //   0x03: spr 775, tick 160, over 294 -> 120.68 BPM
+    //   0x04: spr 622, tick 200, over 384 -> 120.21 BPM
+    //   0x05: spr 938, tick 130, over 177 -> 122.83 BPM
+    let cases = [
+        (Target::Th3V03, 120.6816),
+        (Target::Th3V04, 120.2077),
+        (Target::Th3V05, 122.8332),
+    ];
+    for (target, expected) in cases {
+        let t = Timing::for_target(target);
+        let got = t.effective_bpm_at(120);
+        assert!(
+            (got - expected).abs() < 1e-3,
+            "{:?}: effective BPM {:.4} != {:.4}",
+            target,
+            got,
+            expected
+        );
+    }
+}
+
+#[test]
+fn bin_spr_matches_effective_bpm_formula() {
+    // The diagnostic must read the *exact* integer stored in the bin. Export the
+    // 0x03 song and read samples-per-row back from the tempo table.
+    use olitracker_core::th3;
+    let song = single_note_song(Target::Th3V03, 0, 36);
+    let bin = th3::export(&song).expect("export 0x03");
+    let spr = th3::tempo_samples_per_row(&bin, 0).expect("row-0 tempo event");
+    let t = Timing::for_target(Target::Th3V03);
+    assert_eq!(spr as u32, t.samples_per_row(120), "bin spr != frozen formula");
+    assert!(
+        (t.effective_bpm(spr as u32) - t.effective_bpm_at(120)).abs() < 1e-9,
+        "effective BPM from bin spr disagrees with effective_bpm_at"
+    );
+}
+
+#[test]
 fn tempo_is_consistent_with_measured_tick() {
     // The frozen formula was tuned so that samples_per_row * real_tick ~= the
     // hardware row period (60e6 / (bpm*4) = 125000 cycles at 120 BPM). Verify

@@ -99,6 +99,29 @@ impl Timing {
         let v = if self.use_floor { raw.floor() } else { raw.round() };
         v.clamp(1.0, 65535.0) as u32
     }
+
+    /// Player's **effective BPM**: the tempo the 6809 player actually produces
+    /// for `samples_per_row` DAC ticks given the measured tick clock and the
+    /// `NextRow` overhead. One row lasts
+    ///
+    /// ```text
+    /// row_cycles = samples_per_row * tick_cycles + row_overhead_cycles
+    /// ```
+    ///
+    /// and a beat is 4 rows, so `bpm = 60 / (4 * row_seconds) =
+    /// 15_000_000 / row_cycles`. This is a *diagnostic* of the real player tempo
+    /// and never feeds the exporter. `samples_per_row` must be the exact integer
+    /// stored in the TH3 bin (see `th3::tempo_samples_per_row`).
+    pub fn effective_bpm(&self, samples_per_row: u32) -> f64 {
+        let row_cycles = samples_per_row as f64 * self.tick_cycles + self.row_overhead_cycles;
+        15_000_000.0 / row_cycles
+    }
+
+    /// [`Timing::effective_bpm`] for a song tempo, using the frozen
+    /// `samples_per_row` value the exporter stores in the bin.
+    pub fn effective_bpm_at(&self, bpm: u32) -> f64 {
+        self.effective_bpm(self.samples_per_row(bpm))
+    }
 }
 
 #[derive(Clone, Copy)]

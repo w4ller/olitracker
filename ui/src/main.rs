@@ -7,7 +7,7 @@ use std::sync::Arc;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
 use eframe::egui;
-use olitracker_core::engine::Engine;
+use olitracker_core::engine::{Engine, Timing};
 use olitracker_core::song::{Pattern, Song, Target};
 
 fn main() -> eframe::Result<()> {
@@ -176,6 +176,19 @@ impl eframe::App for OliTrackerApp {
                     });
 
                 ui.add(egui::DragValue::new(&mut self.song.bpm).clamp_range(32..=255).prefix("BPM "));
+
+                // The player's real tempo differs slightly from the requested BPM
+                // because it advances rows by the exact integer samples-per-row
+                // stored in the .bin (frozen formula), not the ideal tempo. Show
+                // it next to the requested value: spr * tick + NextRow overhead.
+                let timing = Timing::for_target(self.song.target);
+                let player_bpm = timing.effective_bpm_at(self.song.bpm as u32);
+                let _ = ui
+                    .label(egui::RichText::new(format!("(player ≈ {player_bpm:.1} BPM)")).weak())
+                    .on_hover_text(
+                        "Effective tempo the 6809 player produces: exact bin samples_per_row \
+                         x measured tick clock + NextRow overhead",
+                    );
 
                 let mut len = self.song.pattern_length as u32;
                 if ui
