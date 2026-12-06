@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use crate::engine::Timing;
 use crate::freq;
-use crate::song::{InstrumentData, Song, Target, NOTE_PAUSE};
+use crate::song::{InstrumentData, Song, Target, MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_MAX};
 use crate::volume::VOLUME_TABLE;
 
 const RECORD_STRIDE: usize = 4;
@@ -19,7 +19,8 @@ const RECORD_STRIDE: usize = 4;
 pub fn export(song: &Song) -> Result<Vec<u8>, String> {
     match song.target {
         Target::Th3V03 => export_v03(song),
-        other => Err(format!("variant {:#04x} not implemented yet", other.variant_id())),
+        Target::Th3V04 => export_v04(song),
+        Target::Th3V05 => export_v05(song),
     }
 }
 
@@ -38,14 +39,26 @@ fn patch16be(out: &mut [u8], pos: usize, v: u16) {
 /// integer the player will use, so it feeds the effective-BPM diagnostic
 /// ([`crate::engine::Timing::effective_bpm`]). Returns `None` on a malformed or
 /// empty file / before the first event.
+///
+/// Variant-aware: the tempo-event count and the table start move with the header
+/// length (0x03 = 14 B, 0x04 = 15 B, 0x05 = 12 B). The variant byte is at offset 3.
 pub fn tempo_samples_per_row(bin: &[u8], row: u16) -> Option<u16> {
-    if bin.len() < 14 {
+    if bin.len() < 4 {
         return None;
     }
-    let events = u16::from_be_bytes([bin[12], bin[13]]) as usize;
+    let (count_off, table_off) = match bin[3] {
+        0x04 => (13usize, 15usize),
+        0x05 => (10usize, 12usize),
+        // 0x03 and any unknown variant fall back to the 14-byte 0x03 header.
+        _ => (12usize, 14usize),
+    };
+    if bin.len() < table_off {
+        return None;
+    }
+    let events = u16::from_be_bytes([bin[count_off], bin[count_off + 1]]) as usize;
     let mut found = None;
     for i in 0..events {
-        let base = 14 + i * 4;
+        let base = table_off + i * 4;
         if base + 4 > bin.len() {
             break;
         }
@@ -157,13 +170,15 @@ fn build_tempo_table(song: &Song) -> Vec<TempoEvent> {
 }
 
 struct PatternData {
-    /// RLE records, `RECORD_STRIDE` bytes each (noteIdx, insIdx, volIdx, repeat).
+    /// RLE records, `stride` bytes each (`note/sample/vol/repeat` or `note/repeat`).
     rows: Vec<u8>,
     break_flags: Vec<bool>,
     explicit_rows: Vec<bool>,
     /// Logical rows until compression, physical record count after.
     physical_length: usize,
     new_id: usize,
+    /// Record width in bytes: 4 (0x03/0x04) or 2 (0x05).
+    stride: usize,
 }
 
 /// Mirrors the encodePattern lambda of thomsonBin3ch.cpp.
@@ -183,6 +198,7 @@ fn encode_pattern(
         explicit_rows: vec![false; len],
         physical_length: 0,
         new_id: 0,
+        stride: RECORD_STRIDE,
     };
     let mut cur_note: u8 = NOTE_PAUSE;
     let mut cur_ins: usize = 0;
@@ -225,7 +241,7 @@ fn compress_pattern(pd: &mut PatternData) {
         return;
     }
     let logical = pd.physical_length;
-    let stride = RECORD_STRIDE;
+    let stride = pd.stride;
     let src = std::mem::take(&mut pd.rows);
     let src_break = std::mem::take(&mut pd.break_flags);
     let src_explicit = std::mem::take(&mut pd.explicit_rows);
@@ -266,16 +282,17 @@ struct BuiltPatterns {
 
 /// Mirrors thomson::buildPatterns: per-channel pattern maps, per-order
 /// playLength from break flags, RLE compression, compact new IDs, order table.
-fn build_patterns(song: &Song, used_notes: &[u8], used_volumes: &[u8], used_instruments: &[usize]) -> BuiltPatterns {
+fn build_patterns<F>(song: &Song, encode: F) -> BuiltPatterns
+where
+    F: Fn(usize, usize) -> PatternData,
+{
     let mut maps: [BTreeMap<usize, PatternData>; 3] = Default::default();
     let mut order_entries: Vec<(usize, usize, usize, usize)> = Vec::new();
 
     for order in &song.orders {
         for ch in 0..3 {
             let pidx = order[ch] as usize;
-            maps[ch]
-                .entry(pidx)
-                .or_insert_with(|| encode_pattern(song, ch, pidx, used_notes, used_volumes, used_instruments));
+            maps[ch].entry(pidx).or_insert_with(|| encode(ch, pidx));
         }
 
         let mut play_length = song.pattern_length;
@@ -345,7 +362,9 @@ pub fn export_v03(song: &Song) -> Result<Vec<u8>, String> {
     }
     let (notes, volumes, instruments) = scan(song);
     let tempo = build_tempo_table(song);
-    let bp = build_patterns(song, &notes, &volumes, &instruments);
+    let bp = build_patterns(song, |ch, pidx| {
+        encode_pattern(song, ch, pidx, &notes, &volumes, &instruments)
+    });
 
     let mut out: Vec<u8> = Vec::new();
 
@@ -413,3 +432,432 @@ pub fn export_v03(song: &Song) -> Result<Vec<u8>, String> {
 
     Ok(out)
 }
+
+// ---------------------------------------------------------------------------
+// Variant 0x04 - 2 wavetable channels + 1 PCM channel (thomsonBin2ch1pcm.cpp).
+// ---------------------------------------------------------------------------
+
+/// Scan phase of the 0x04 exporter. Differences from the 0x03 [`scan`]:
+/// - Wavetable instruments are collected for all three channels (they can also
+///   be referenced from channel 2 via the `sampleIdx | 0x80` bit).
+/// - `Sample` instruments are collected only when used on channel 2 (the PCM
+///   channel); every instrument carrying [`InstrumentData::Sample`] is a PCM
+///   sample in this model.
+/// - Volume 15 is always forced (the reference exporter always does this).
+fn scan_v04(song: &Song) -> (Vec<u8>, Vec<u8>, Vec<usize>, Vec<usize>) {
+    let mut notes: Vec<u8> = Vec::new();
+    let mut vols: Vec<u8> = Vec::new();
+    let mut wave_ins: Vec<usize> = Vec::new();
+    let mut samples: Vec<usize> = Vec::new();
+
+    for order in &song.orders {
+        for row in 0..song.pattern_length {
+            for ch in 0..3 {
+                let pat = &song.patterns[ch][order[ch] as usize];
+                let Some(cell) = pat.rows.get(row) else { continue };
+                if let Some(n) = cell.note {
+                    if n <= NOTE_PAUSE && !notes.contains(&n) {
+                        notes.push(n);
+                    }
+                }
+                if let Some(v) = cell.volume {
+                    let v = v.min(15);
+                    if !vols.contains(&v) {
+                        vols.push(v);
+                    }
+                }
+                if let Some(i) = cell.instrument {
+                    let i = i as usize;
+                    match song.instruments.get(i).map(|x| &x.data) {
+                        Some(InstrumentData::Wavetable(_)) => {
+                            if !wave_ins.contains(&i) {
+                                wave_ins.push(i);
+                            }
+                        }
+                        Some(InstrumentData::Sample(_)) => {
+                            if ch == 2 && !samples.contains(&i) {
+                                samples.push(i);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    if !notes.contains(&NOTE_PAUSE) {
+        notes.push(NOTE_PAUSE);
+    }
+    if !vols.contains(&15) {
+        vols.push(15);
+    }
+    notes.sort_unstable();
+    vols.sort_unstable();
+    wave_ins.sort_unstable();
+    samples.sort_unstable();
+    (notes, vols, wave_ins, samples)
+}
+
+
+/// Mirrors the encodePattern lambda of thomsonBin2ch1pcm.cpp. Channels 0/1 use
+/// the same `(noteIdx, insIdx, volIdx, repeat)` record as 0x03; channel 2 uses
+/// `(noteByte, sampleIdx | 0x80, volIdx, repeat)`:
+/// - `noteByte`: `0x60` = note OFF, `0xFF` = inherit (RLE-able), else note index.
+/// - bit 7 of the sample byte set: the entry is a wavetable (index into the
+///   used-instruments list); clear: a PCM sample (index into the used-samples
+///   list). The sample byte keeps the running value across rows.
+fn encode_pattern_v04(
+    song: &Song,
+    ch: usize,
+    pidx: usize,
+    used_notes: &[u8],
+    used_volumes: &[u8],
+    used_instruments: &[usize],
+    used_samples: &[usize],
+) -> PatternData {
+    let pat = &song.patterns[ch][pidx];
+    let len = song.pattern_length;
+    let mut pd = PatternData {
+        rows: vec![0; len * RECORD_STRIDE],
+        break_flags: vec![false; len],
+        explicit_rows: vec![false; len],
+        physical_length: 0,
+        new_id: 0,
+        stride: RECORD_STRIDE,
+    };
+    let mut cur_note: u8 = NOTE_PAUSE;
+    let mut cur_ins: usize = 0;
+    let mut cur_sample: usize = 0;
+    let mut cur_vol: u8 = 15;
+    let note_pos = |n: u8| used_notes.iter().position(|&x| x == n).unwrap_or(0);
+    let vol_pos = |v: u8| used_volumes.iter().position(|&x| x == v).unwrap_or(0);
+
+    for row in 0..len {
+        let cell = pat.rows.get(row).copied().unwrap_or_default();
+        pd.explicit_rows[row] = cell.note.is_some();
+        if cell.effect == Some(0x0D) {
+            pd.break_flags[row] = true;
+        }
+        let base = row * RECORD_STRIDE;
+
+        if ch < 2 {
+            if let Some(n) = cell.note {
+                if n <= NOTE_PAUSE {
+                    cur_note = n;
+                }
+            }
+            if let Some(i) = cell.instrument {
+                if let Some(pos) = used_instruments.iter().position(|&x| x == i as usize) {
+                    cur_ins = pos;
+                }
+            }
+            if let Some(v) = cell.volume {
+                cur_vol = v.min(15);
+            }
+            pd.rows[base] = note_pos(cur_note) as u8;
+            pd.rows[base + 1] = cur_ins as u8;
+            pd.rows[base + 2] = vol_pos(cur_vol) as u8;
+            pd.rows[base + 3] = 0;
+        } else {
+            // Channel 2 (PCM/wavetable). Note byte is per row (no note inheritance).
+            let note_byte = match cell.note {
+                Some(n) if n <= 95 => note_pos(n) as u8,
+                Some(_) => 0x60, // note 96 (OFF) -> 0x60
+                None => 0xFF,    // inherit / RLE-able
+            };
+            if let Some(i) = cell.instrument {
+                let i = i as usize;
+                match song.instruments.get(i).map(|x| &x.data) {
+                    Some(InstrumentData::Wavetable(_)) => {
+                        if let Some(pos) = used_instruments.iter().position(|&x| x == i) {
+                            cur_sample = 0x80 | pos;
+                        }
+                    }
+                    Some(InstrumentData::Sample(_)) => {
+                        if let Some(pos) = used_samples.iter().position(|&x| x == i) {
+                            cur_sample = pos;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(v) = cell.volume {
+                cur_vol = v.min(15);
+            }
+            pd.rows[base] = note_byte;
+            pd.rows[base + 1] = cur_sample as u8;
+            pd.rows[base + 2] = vol_pos(cur_vol) as u8;
+            pd.rows[base + 3] = 0;
+        }
+    }
+    pd
+}
+
+
+/// Variant 0x04 exporter (15-byte header). See docs/TH3_FORMAT.md.
+pub fn export_v04(song: &Song) -> Result<Vec<u8>, String> {
+    if song.target != Target::Th3V04 {
+        return Err("song target is not Th3V04".into());
+    }
+    let (notes, volumes, instruments, samples) = scan_v04(song);
+    let tempo = build_tempo_table(song);
+    let bp = build_patterns(song, |ch, pidx| {
+        encode_pattern_v04(song, ch, pidx, &notes, &volumes, &instruments, &samples)
+    });
+
+    let mut out: Vec<u8> = Vec::new();
+
+    // Header (15 bytes): same as 0x03 plus usedSamples at offset 12 and the
+    // tempoEventCount moved to 13..14.
+    out.extend_from_slice(b"TH3\x04");
+    write16be(&mut out, bp.order_count as u16);
+    out.push(bp.pattern_count[0] as u8);
+    out.push(bp.pattern_count[1] as u8);
+    out.push(bp.pattern_count[2] as u8);
+    out.push(notes.len() as u8);
+    out.push(volumes.len() as u8);
+    out.push(instruments.len() as u8);
+    out.push(samples.len() as u8);
+    write16be(&mut out, tempo.len() as u16);
+
+    // Tempo table.
+    for e in &tempo {
+        write16be(&mut out, e.row);
+        write16be(&mut out, e.samples_per_row);
+    }
+
+    // Order table.
+    out.extend_from_slice(&bp.order_table);
+
+    // Pattern directory (offsets patched after the data pass).
+    let mut dir_positions = Vec::new();
+    for ch in 0..3 {
+        for pd in bp.maps[ch].values() {
+            dir_positions.push(out.len());
+            write16be(&mut out, 0);
+            out.push(pd.physical_length as u8);
+        }
+    }
+
+    // Pattern data (4-byte records).
+    let mut data_offsets = Vec::new();
+    for ch in 0..3 {
+        for pd in bp.maps[ch].values() {
+            data_offsets.push(out.len());
+            out.extend_from_slice(&pd.rows);
+        }
+    }
+    for (pos, off) in dir_positions.iter().zip(data_offsets.iter()) {
+        patch16be(&mut out, *pos, *off as u16);
+    }
+
+    // Wavetable block (256 bytes per used instrument). Missing data falls back to
+    // the reference exporter's full-scale square wave.
+    for &i in &instruments {
+        match song.instruments.get(i).map(|x| &x.data) {
+            Some(InstrumentData::Wavetable(w)) => out.extend_from_slice(w.as_ref()),
+            _ => out.extend((0..256).map(|j| if j < 128 { 0xFF } else { 0x00 })),
+        }
+    }
+
+    // Frequency table (0x06BD reference, note 96 = 0).
+    let table = freq::generate_freq_table(freq::REF_NOTE, freq::REF_V04);
+    for &n in &notes {
+        write16be(&mut out, if n <= 96 { table[n as usize] } else { 0 });
+    }
+
+    // PCM increment table: usedNotes * 4 = (incLo BE16, incHi BE16), 16.16 fixed.
+    for &n in &notes {
+        let inc = if n <= 95 { freq::pcm_increment(n) } else { 0 };
+        write16be(&mut out, (inc & 0xFFFF) as u16);
+        write16be(&mut out, ((inc >> 16) & 0xFFFF) as u16);
+    }
+
+    // Volume table (22 bytes per used volume level).
+    for &v in &volumes {
+        out.extend_from_slice(&VOLUME_TABLE[(v as usize).min(15)]);
+    }
+
+    // Sample directory + data. Each entry is (dataOffset BE16 relative to the
+    // sample data block, length BE16, loopStart BE16; 0xFFFF = one-shot).
+    // `InstrumentData::Sample` bytes are already quantized to 0..=21 (DAC native),
+    // so they are written as-is (no 8-bit -> DAC normalization at export time).
+    let mut sample_dir: Vec<(u16, u16, u16)> = Vec::new();
+    let mut sample_data: Vec<u8> = Vec::new();
+    for &i in &samples {
+        if let Some(InstrumentData::Sample(s)) = song.instruments.get(i).map(|x| &x.data) {
+            let len = s.data.len().min(MAX_SAMPLE_LEN);
+            let offset = sample_data.len();
+            let loop_start = s.loop_start.unwrap_or(0xFFFF);
+            sample_dir.push((offset as u16, len as u16, loop_start));
+            sample_data.extend_from_slice(&s.data[..len]);
+        }
+    }
+    for (offset, length, loop_start) in &sample_dir {
+        write16be(&mut out, *offset);
+        write16be(&mut out, *length);
+        write16be(&mut out, *loop_start);
+    }
+    out.extend_from_slice(&sample_data);
+
+    Ok(out)
+}
+
+
+// ---------------------------------------------------------------------------
+// Variant 0x05 - 3 wavetable channels, no volume (thomsonBin3chSimple.cpp).
+// ---------------------------------------------------------------------------
+
+/// Scan phase of the 0x05 exporter: used notes plus the first wavetable
+/// instrument used on each channel (the player has one fixed instrument per
+/// channel and no volume column).
+fn scan_v05(song: &Song) -> (Vec<u8>, [Option<usize>; 3]) {
+    let mut notes: Vec<u8> = Vec::new();
+    let mut channel_ins: [Option<usize>; 3] = [None, None, None];
+
+    for order in &song.orders {
+        for row in 0..song.pattern_length {
+            for ch in 0..3 {
+                let pat = &song.patterns[ch][order[ch] as usize];
+                let Some(cell) = pat.rows.get(row) else { continue };
+                if let Some(n) = cell.note {
+                    if n <= NOTE_PAUSE && !notes.contains(&n) {
+                        notes.push(n);
+                    }
+                }
+                if let Some(i) = cell.instrument {
+                    let i = i as usize;
+                    let is_wave = matches!(
+                        song.instruments.get(i).map(|x| &x.data),
+                        Some(InstrumentData::Wavetable(_))
+                    );
+                    if is_wave && channel_ins[ch].is_none() {
+                        channel_ins[ch] = Some(i);
+                    }
+                }
+            }
+        }
+    }
+
+    if !notes.contains(&NOTE_PAUSE) {
+        notes.push(NOTE_PAUSE);
+    }
+    notes.sort_unstable();
+    (notes, channel_ins)
+}
+
+/// Mirrors the encodePattern lambda of thomsonBin3chSimple.cpp: 2-byte records
+/// `(noteIdx, repeat)`, no instrument and no volume.
+fn encode_pattern_v05(
+    song: &Song,
+    ch: usize,
+    pidx: usize,
+    used_notes: &[u8],
+) -> PatternData {
+    let pat = &song.patterns[ch][pidx];
+    let len = song.pattern_length;
+    let mut pd = PatternData {
+        rows: vec![0; len * 2],
+        break_flags: vec![false; len],
+        explicit_rows: vec![false; len],
+        physical_length: 0,
+        new_id: 0,
+        stride: 2,
+    };
+    let mut cur_note: u8 = NOTE_PAUSE;
+    let note_pos = |n: u8| used_notes.iter().position(|&x| x == n).unwrap_or(0);
+
+    for row in 0..len {
+        let cell = pat.rows.get(row).copied().unwrap_or_default();
+        pd.explicit_rows[row] = cell.note.is_some();
+        if cell.effect == Some(0x0D) {
+            pd.break_flags[row] = true;
+        }
+        if let Some(n) = cell.note {
+            if n <= NOTE_PAUSE {
+                cur_note = n;
+            }
+        }
+        let base = row * 2;
+        pd.rows[base] = note_pos(cur_note) as u8;
+        pd.rows[base + 1] = 0;
+    }
+    pd
+}
+
+
+/// Variant 0x05 exporter (12-byte header). See docs/TH3_FORMAT.md.
+pub fn export_v05(song: &Song) -> Result<Vec<u8>, String> {
+    if song.target != Target::Th3V05 {
+        return Err("song target is not Th3V05".into());
+    }
+    let (notes, channel_ins) = scan_v05(song);
+    let tempo = build_tempo_table(song);
+    let bp = build_patterns(song, |ch, pidx| {
+        encode_pattern_v05(song, ch, pidx, &notes)
+    });
+
+    let mut out: Vec<u8> = Vec::new();
+
+    // Header (12 bytes): no volume/instrument counts, N = used notes.
+    out.extend_from_slice(b"TH3\x05");
+    write16be(&mut out, bp.order_count as u16);
+    out.push(bp.pattern_count[0] as u8);
+    out.push(bp.pattern_count[1] as u8);
+    out.push(bp.pattern_count[2] as u8);
+    out.push(notes.len() as u8);
+    write16be(&mut out, tempo.len() as u16);
+
+    // Tempo table.
+    for e in &tempo {
+        write16be(&mut out, e.row);
+        write16be(&mut out, e.samples_per_row);
+    }
+
+    // Order table.
+    out.extend_from_slice(&bp.order_table);
+
+    // Pattern directory (offsets patched after the data pass).
+    let mut dir_positions = Vec::new();
+    for ch in 0..3 {
+        for pd in bp.maps[ch].values() {
+            dir_positions.push(out.len());
+            write16be(&mut out, 0);
+            out.push(pd.physical_length as u8);
+        }
+    }
+
+    // Pattern data (2-byte records).
+    let mut data_offsets = Vec::new();
+    for ch in 0..3 {
+        for pd in bp.maps[ch].values() {
+            data_offsets.push(out.len());
+            out.extend_from_slice(&pd.rows);
+        }
+    }
+    for (pos, off) in dir_positions.iter().zip(data_offsets.iter()) {
+        patch16be(&mut out, *pos, *off as u16);
+    }
+
+    // Wavetables: exactly 3 * 256 bytes, one per channel. Missing instrument ->
+    // the reference exporter's full-scale 0/21 square (0x15 / 0x00).
+    for ch in 0..3 {
+        match channel_ins[ch]
+            .and_then(|i| song.instruments.get(i))
+            .map(|x| &x.data)
+        {
+            Some(InstrumentData::Wavetable(w)) => out.extend_from_slice(w.as_ref()),
+            _ => out.extend((0..256).map(|j| if j < 128 { WAVE_MAX } else { 0x00 })),
+        }
+    }
+
+    // Frequency table (0x045C reference, note 96 = 0).
+    let table = freq::generate_freq_table(freq::REF_NOTE, freq::REF_V05);
+    for &n in &notes {
+        write16be(&mut out, if n <= 96 { table[n as usize] } else { 0 });
+    }
+
+    Ok(out)
+}
+
