@@ -50,6 +50,15 @@ pub struct Timing {
     pub row_overhead_cycles: f64,
     /// Measured `NextRow` worst-case path in cycles.
     pub row_overhead_worst_cycles: f64,
+
+    /// Calibration multiplier on `tick_cycles`, used only by the effective-BPM
+    /// model ([`Timing::effective_bpm`]) and [`TempoMode::Exact`]. Default 1.0.
+    /// It never affects the FROZEN `samples_per_row`/export bytes. Override it
+    /// only from a real-hardware measurement (see `tools/calibrate.py`).
+    pub tick_tuning: f64,
+    /// Calibration multiplier on `row_overhead_cycles` (same scope/limits).
+    /// Default 1.0.
+    pub overhead_tuning: f64,
 }
 
 impl Timing {
@@ -60,6 +69,7 @@ impl Timing {
                 c_loop: 127.0, overhead: 382.0, tempo_comp: 0.79, use_floor: false,
                 tick_cycles: 160.0, tick_cycles_wave: 160.0,
                 row_overhead_cycles: 294.0, row_overhead_worst_cycles: 509.0,
+                tick_tuning: 1.0, overhead_tuning: 1.0,
             },
             // main_pcm_loop.asm (2ch + 1 PCM): MainLoop (PCM) 200, MainLoopWave 200,
             // NextRow 81..647 cyc. Both loops measure 200 cycles: the wave loop
@@ -69,12 +79,14 @@ impl Timing {
                 c_loop: 200.0, overhead: 427.0, tempo_comp: 1.0, use_floor: true,
                 tick_cycles: 200.0, tick_cycles_wave: 200.0,
                 row_overhead_cycles: 384.0, row_overhead_worst_cycles: 647.0,
+                tick_tuning: 1.0, overhead_tuning: 1.0,
             },
             // main_simple.asm (3ch simple): MainLoop 130 cyc, NextRow 79..275 cyc.
             Target::Th3V05 => Timing {
                 c_loop: 105.0, overhead: 300.0, tempo_comp: 0.79, use_floor: false,
                 tick_cycles: 130.0, tick_cycles_wave: 130.0,
                 row_overhead_cycles: 177.0, row_overhead_worst_cycles: 275.0,
+                tick_tuning: 1.0, overhead_tuning: 1.0,
             },
         }
     }
@@ -109,7 +121,11 @@ impl Timing {
         let row_cycles = 60.0 * 1_000_000.0 / (bpm as f64 * 4.0);
         let raw = match mode {
             TempoMode::FurnaceCompat => ((row_cycles - self.overhead) / self.c_loop) * self.tempo_comp,
-            TempoMode::Exact => (row_cycles - self.row_overhead_cycles) / self.tick_cycles,
+            TempoMode::Exact => {
+                let tick = self.tick_cycles * self.tick_tuning;
+                let over = self.row_overhead_cycles * self.overhead_tuning;
+                (row_cycles - over) / tick
+            }
         };
         let v = if mode == TempoMode::Exact {
             raw.round()
@@ -134,7 +150,9 @@ impl Timing {
     /// and never feeds the exporter. `samples_per_row` must be the exact integer
     /// stored in the TH3 bin (see `th3::tempo_samples_per_row`).
     pub fn effective_bpm(&self, samples_per_row: u32) -> f64 {
-        let row_cycles = samples_per_row as f64 * self.tick_cycles + self.row_overhead_cycles;
+        let tick = self.tick_cycles * self.tick_tuning;
+        let over = self.row_overhead_cycles * self.overhead_tuning;
+        let row_cycles = samples_per_row as f64 * tick + over;
         15_000_000.0 / row_cycles
     }
 

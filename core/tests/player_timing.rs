@@ -216,6 +216,33 @@ fn tempo_is_consistent_with_measured_tick() {
 }
 
 #[test]
+fn default_tuning_is_unity_and_never_touches_frozen_export() {
+    for target in [Target::Th3V03, Target::Th3V04, Target::Th3V05] {
+        let t = Timing::for_target(target);
+        // Shipped profile tuning is 1.0 (no correction).
+        assert_eq!(t.tick_tuning, 1.0);
+        assert_eq!(t.overhead_tuning, 1.0);
+        // With unity tuning the effective-BPM model equals the raw formula.
+        let raw = 15_000_000.0
+            / (t.samples_per_row(120) as f64 * t.tick_cycles + t.row_overhead_cycles);
+        assert!((t.effective_bpm_at(120) - raw).abs() < 1e-9);
+    }
+
+    // Non-unity tuning moves the diagnostic model but must NOT change the FROZEN
+    // samples_per_row (export bytes stay identical).
+    let baseline = Timing::for_target(Target::Th3V03);
+    let before = baseline.samples_per_row(120);
+    let mut tuned = Timing::for_target(Target::Th3V03);
+    tuned.tick_tuning = 1.1;
+    tuned.overhead_tuning = 0.9;
+    assert_eq!(tuned.samples_per_row(120), before, "tuning leaked into frozen export");
+    assert!(
+        (tuned.effective_bpm(before) - baseline.effective_bpm(before)).abs() > 0.0,
+        "tuning must affect the effective-BPM diagnostic"
+    );
+}
+
+#[test]
 fn exact_tempo_mode_matches_ideal_better_than_frozen() {
     // Exact mode picks the integer spr whose real row time (incl. NextRow
     // overhead) is closest to the ideal; FurnaceCompat stays the frozen value.
