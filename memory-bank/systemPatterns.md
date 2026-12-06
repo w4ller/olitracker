@@ -46,7 +46,7 @@
 - `Timing::effective_bpm(spr) = 15e6 / (spr*tick + row_overhead)` reports the
   player's real tempo; the UI shows it next to the requested BPM. It reads the
   exact integer from the bin via `th3::tempo_samples_per_row`.
-- `TempoMode` selects only the `samples_per_row` derivation: `FurnaceCompat`
+- `TempoMode` selects only the `samples_per_row` derivation: `Legacy`
   (frozen, default, byte-identical) vs `Exact` (opt-in, matches ideal row time).
 - `tick_tuning` / `overhead_tuning` (default 1.0) affect only the diagnostic and
   `Exact`, never the frozen export. `tools/calibrate.py` mirrors `Timing` and

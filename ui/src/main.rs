@@ -8,7 +8,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
 use eframe::egui;
 use olitracker_core::engine::{Engine, Timing};
-use olitracker_core::song::{Pattern, Song, Target};
+use olitracker_core::song::{Pattern, Song, Target, TempoMode};
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -189,6 +189,13 @@ impl eframe::App for OliTrackerApp {
                         "Effective tempo the 6809 player produces: exact bin samples_per_row \
                          x measured tick clock + NextRow overhead",
                     );
+
+                ui.separator();
+                ui.label("tempo");
+                ui.selectable_value(&mut self.song.tempo_mode, TempoMode::Legacy, "Legacy")
+                    .on_hover_text("Frozen exporter formula, byte-identical to the previous exports.");
+                ui.selectable_value(&mut self.song.tempo_mode, TempoMode::Exact, "Exact")
+                    .on_hover_text("Match the ideal row time; changes the exported tempo table.");
 
                 let mut len = self.song.pattern_length as u32;
                 if ui

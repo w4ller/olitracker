@@ -49,7 +49,7 @@ players and inspector keep working unchanged.
   in `core::metronome` on the 1 MHz CPU-cycle timebase
   (`ideal_row_cycles = 60e6 / (4*bpm)`, host-rate independent). Metronome must
   never drive the exporter or the engine's row scheduling by default.
-- `TempoMode::FurnaceCompat` is the default and must produce **byte-identical**
+- `TempoMode::Legacy` is the default and must produce **byte-identical**
   exports (snapshot test vs `demo_v03.bin`; anchors 775/622/938 spr @120 BPM for
   0x03/0x04/0x05). `TempoMode::Exact` is opt-in and only changes the
   `samples_per_row` integers in the tempo table — never the schema or players.

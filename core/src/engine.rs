@@ -105,22 +105,22 @@ impl Timing {
     }
 
     /// Ticks (DAC updates) per pattern row at the given BPM, using the FROZEN
-    /// [`TempoMode::FurnaceCompat`] formula (byte-identical to the released
+    /// [`TempoMode::Legacy`] formula (byte-identical to the released
     /// olitracker3v exporters). Kept as the ergonomic default entry point.
     pub fn samples_per_row(&self, bpm: u32) -> u32 {
-        self.samples_per_row_mode(bpm, TempoMode::FurnaceCompat)
+        self.samples_per_row_mode(bpm, TempoMode::Legacy)
     }
 
     /// Ticks per pattern row at the given BPM in the requested [`TempoMode`].
     ///
-    /// - [`TempoMode::FurnaceCompat`]: the FROZEN formula, byte-identical output.
+    /// - [`TempoMode::Legacy`]: the FROZEN formula, byte-identical output.
     /// - [`TempoMode::Exact`]: `round((ideal_row_cycles - row_overhead) / tick)`,
     ///   so the player's real row time (`spr * tick + overhead`) matches the ideal
     ///   row duration. Opt-in; changes the exported tempo table.
     pub fn samples_per_row_mode(&self, bpm: u32, mode: TempoMode) -> u32 {
         let row_cycles = 60.0 * 1_000_000.0 / (bpm as f64 * 4.0);
         let raw = match mode {
-            TempoMode::FurnaceCompat => ((row_cycles - self.overhead) / self.c_loop) * self.tempo_comp,
+            TempoMode::Legacy => ((row_cycles - self.overhead) / self.c_loop) * self.tempo_comp,
             TempoMode::Exact => {
                 let tick = self.tick_cycles * self.tick_tuning;
                 let over = self.row_overhead_cycles * self.overhead_tuning;

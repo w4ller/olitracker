@@ -33,8 +33,8 @@
         every boundary within 0.1 ms.
       - Effective-BPM diagnostic: `Timing::effective_bpm(_at)` +
         `th3::tempo_samples_per_row`; UI shows "player ≈ BPM" next to the song BPM.
-      - `TempoMode { FurnaceCompat, Exact }` for `samples_per_row` only;
-        FurnaceCompat stays the default and byte-identical (snapshot test vs
+      - `TempoMode { Legacy, Exact }` for `samples_per_row` only;
+        Legacy stays the default and byte-identical (snapshot test vs
         committed `demo_v03.bin`); Exact is opt-in.
       - `tools/calibrate.py` + profile tuning fields `tick_tuning`/
         `overhead_tuning` (default 1.0, only affect diagnostic/Exact).

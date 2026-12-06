@@ -245,14 +245,14 @@ fn default_tuning_is_unity_and_never_touches_frozen_export() {
 #[test]
 fn exact_tempo_mode_matches_ideal_better_than_frozen() {
     // Exact mode picks the integer spr whose real row time (incl. NextRow
-    // overhead) is closest to the ideal; FurnaceCompat stays the frozen value.
+    // overhead) is closest to the ideal; Legacy stays the frozen value.
     let ideal = 60_000_000.0 / (120.0 * 4.0);
     for target in [Target::Th3V03, Target::Th3V04, Target::Th3V05] {
         let t = Timing::for_target(target);
-        let fc = t.samples_per_row_mode(120, TempoMode::FurnaceCompat);
+        let fc = t.samples_per_row_mode(120, TempoMode::Legacy);
         let ex = t.samples_per_row_mode(120, TempoMode::Exact);
 
-        // FurnaceCompat == the frozen default entry point (unchanged).
+        // Legacy == the frozen default entry point (unchanged).
         assert_eq!(fc, t.samples_per_row(120));
 
         let fc_rc = fc as f64 * t.tick_cycles + t.row_overhead_cycles;

@@ -4,7 +4,7 @@
 This mirrors the per-variant constants in ``core/src/engine.rs`` (``Timing``) and
 reports, over a BPM grid:
 
-1. the player's **effective BPM** for the current (FROZEN, ``FurnaceCompat``)
+1. the player's **effective BPM** for the current (FROZEN, ``Legacy``)
    ``samples_per_row`` -- what the 6809 player really plays, including the
    ``NextRow`` overhead; and
 2. the same for the opt-in ``Exact`` mode, which picks ``samples_per_row`` so the
@@ -47,7 +47,7 @@ VARIANTS = {
     ),
 }
 
-# Expected FurnaceCompat samples_per_row at 120 BPM (from engine.rs tests).
+# Expected Legacy (frozen) samples_per_row at 120 BPM (from engine.rs tests).
 ANCHORS_120 = {0x03: 775, 0x04: 622, 0x05: 938}
 
 DEFAULT_BPMS = [60, 90, 100, 120, 140, 150, 180, 240]
@@ -62,7 +62,7 @@ def ideal_row_cycles(bpm: float) -> float:
     return 60.0 * 1_000_000.0 / (bpm * 4.0)
 
 
-def furnace_spr(v: dict, bpm: float) -> int:
+def legacy_spr(v: dict, bpm: float) -> int:
     row = ideal_row_cycles(bpm)
     raw = ((row - v["overhead"]) / v["c_loop"]) * v["tempo_comp"]
     val = math.floor(raw) if v["use_floor"] else rust_round(raw)
@@ -85,9 +85,9 @@ def effective_bpm(v: dict, spr: int, tick_tuning: float, overhead_tuning: float)
 def check_anchors() -> None:
     bad = []
     for vid, v in VARIANTS.items():
-        got = furnace_spr(v, 120)
+        got = legacy_spr(v, 120)
         if got != ANCHORS_120[vid]:
-            bad.append(f"0x{vid:02x}: FurnaceCompat spr@120 = {got}, expected {ANCHORS_120[vid]}")
+            bad.append(f"0x{vid:02x}: Legacy spr@120 = {got}, expected {ANCHORS_120[vid]}")
     if bad:
         raise SystemExit(
             "calibrate.py constants drifted from core/src/engine.rs::Timing:\n  "
@@ -106,25 +106,25 @@ def report(bpms, tick_tuning, overhead_tuning) -> None:
     for vid, v in VARIANTS.items():
         print(f"[0x{vid:02x}] {v['label']}")
         print(
-            f"  {'BPM':>4} | {'FC spr':>6} {'FC bpm':>8} {'err%':>7} "
+            f"  {'BPM':>4} | {'LG spr':>6} {'LG bpm':>8} {'err%':>7} "
             f"| {'EX spr':>6} {'EX bpm':>8} {'err%':>7}"
         )
-        max_fc = 0.0
+        max_lg = 0.0
         max_ex = 0.0
         for bpm in bpms:
-            fc = furnace_spr(v, bpm)
-            fc_bpm = effective_bpm(v, fc, tick_tuning, overhead_tuning)
-            fc_err = (fc_bpm - bpm) / bpm * 100.0
+            lg = legacy_spr(v, bpm)
+            lg_bpm = effective_bpm(v, lg, tick_tuning, overhead_tuning)
+            lg_err = (lg_bpm - bpm) / bpm * 100.0
             ex = exact_spr(v, bpm, tick_tuning, overhead_tuning)
             ex_bpm = effective_bpm(v, ex, tick_tuning, overhead_tuning)
             ex_err = (ex_bpm - bpm) / bpm * 100.0
-            max_fc = max(max_fc, abs(fc_err))
+            max_lg = max(max_lg, abs(lg_err))
             max_ex = max(max_ex, abs(ex_err))
             print(
-                f"  {bpm:>4g} | {fc:>6} {fc_bpm:>8.2f} {fc_err:>+7.2f} "
+                f"  {bpm:>4g} | {lg:>6} {lg_bpm:>8.2f} {lg_err:>+7.2f} "
                 f"| {ex:>6} {ex_bpm:>8.2f} {ex_err:>+7.2f}"
             )
-        print(f"  max |err|: FurnaceCompat {max_fc:.2f}%   Exact {max_ex:.2f}%\n")
+        print(f"  max |err|: Legacy {max_lg:.2f}%   Exact {max_ex:.2f}%\n")
 
 
 def solve_tick_tuning(bpms) -> None:

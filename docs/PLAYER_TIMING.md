@@ -183,6 +183,9 @@ those are untouched by this audit:
 
 `row_cycles = 60_000_000 / (bpm*4)`; `spr = round_or_floor((row_cycles - overhead) / c_loop * tempo_comp)`.
 
+In code this frozen exporter mode is `TempoMode::Legacy` (the default); the only
+other derivation is the opt-in `TempoMode::Exact` (see `tools/calibrate.py`).
+
 The exporter never reads `tick_cycles`. So a change to the measured clocks does
 **not** change a single exported byte - only the preview render. Verified: with
 the corrected clocks the demo TH3 export is byte-identical

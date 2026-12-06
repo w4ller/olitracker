@@ -46,15 +46,39 @@ impl Target {
 /// and the TH3 byte layout are unaffected.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum TempoMode {
-    /// The FROZEN olitracker3v exporter formula. Reproduces released `.bin` bytes
-    /// exactly and is the default; it must never drift (guarded by a snapshot
-    /// test against the committed `demo_v03.bin`).
+    /// The FROZEN olitracker3v exporter formula (the default). Reproduces released
+    /// `.bin` bytes exactly and must never drift (guarded by a snapshot test
+    /// against the committed `demo_v03.bin`). Its inputs - `c_loop` / `overhead` /
+    /// `tempo_comp` / `use_floor` - are unchanged, so the formula stays traceable.
     #[default]
-    FurnaceCompat,
+    Legacy,
     /// Opt-in: derive `samples_per_row` from the measured tick clock so the
     /// player's real row time (`spr * tick + NextRow overhead`) matches the ideal
     /// row duration. Different integer values, so it changes the tempo table.
     Exact,
+}
+
+impl TempoMode {
+    /// Stable user-facing name, as shown in the UI and stored in project files.
+    pub fn name(self) -> &'static str {
+        match self {
+            TempoMode::Legacy => "Legacy",
+            TempoMode::Exact => "Exact",
+        }
+    }
+
+    /// Parse a stored mode name. The pre-rename spelling `"FurnaceCompat"` (and its
+    /// snake/kebab forms) is accepted and loaded as [`TempoMode::Legacy`], so old
+    /// project files keep working.
+    pub fn from_name(s: &str) -> Option<TempoMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "legacy" | "furnacecompat" | "furnace_compat" | "furnace-compat" => {
+                Some(TempoMode::Legacy)
+            }
+            "exact" => Some(TempoMode::Exact),
+            _ => None,
+        }
+    }
 }
 
 /// One pattern cell. `None` fields inherit the running state, like in Furnace.
@@ -128,7 +152,7 @@ impl Song {
             name: "untitled".into(),
             target,
             bpm: 120,
-            tempo_mode: TempoMode::FurnaceCompat,
+            tempo_mode: TempoMode::Legacy,
             pattern_length: 64,
             instruments: vec![Instrument {
                 name: "square".into(),

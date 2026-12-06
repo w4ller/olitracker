@@ -18,7 +18,7 @@
   memory-bank/progress.md.
 - Timing changes: never mix the two clocks. `samples_per_row` (player/export) is
   frozen; use `core::metronome` for anything musical. New tempo behaviour goes
-  behind `TempoMode`, keeping `FurnaceCompat` the default. After any timing
+  behind `TempoMode`, keeping `Legacy` the default. After any timing
   change, `python3 tools/calibrate.py` must agree with `engine.rs` and
   `cargo test -p olitracker-core` must pass.
 

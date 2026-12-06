@@ -41,7 +41,7 @@ fn demo_song() -> Song {
         name: "demo".into(),
         target: Target::Th3V03,
         bpm: 120,
-        tempo_mode: TempoMode::FurnaceCompat,
+        tempo_mode: TempoMode::Legacy,
         pattern_length: 16,
         instruments: vec![ins],
         patterns: vec![vec![p0], vec![p1], vec![p2]],
