@@ -21,7 +21,8 @@
 | `song`   | Data model: Song, Pattern, Row, Instrument (Wavetable 256B / Sample <=65535B), Target (0x03/0x04/0x05). |
 | `freq`   | 97-entry frequency tables (ref note 36, per-variant ref values), PCM 16.16 increment (root note 51). |
 | `volume` | 16x22 volume attenuation table, bit-identical to thomsonCommon.cpp. |
-| `engine` | Tick-based 6-bit DAC synthesis (C_LOOP clock, zero-order hold, 16-bit phase accumulators). |
+| `engine` | Tick-based 6-bit DAC synthesis (C_LOOP clock, zero-order hold, 16-bit phase accumulators; row clock = frozen `samples_per_row`+`NextRow`). |
+| `metronome` | Ideal row clock on the 1 MHz CPU-cycle timebase (fractional accumulator, host-rate independent). Musical clock, decoupled from the frozen `samples_per_row`. |
 | `th3`    | TH3 exporter. 0x03 implemented (scan -> tempo table -> patterns+RLE -> header/sections). 0x04/0x05 TODO. |
 | `wav`    | Minimal 16-bit mono WAV writer for headless tests. |
 
@@ -35,3 +36,18 @@
 - Note 96 = pause/OFF is always in the used-notes list; volume 15 is always
   in the used-volumes list.
 - Mixer budget: 3 channels x 21 = 63 = 6-bit full scale. Never clip.
+
+## Timing patterns
+
+- **Two clocks stay separate.** The player/export clock (frozen integer
+  `samples_per_row`, incl. `NextRow` overhead) drives `engine` and `th3`; the
+  ideal clock (`core::metronome`, `ideal_row_cycles = 60e6/(4*bpm)`) models the
+  exact musical row time, host-rate independent.
+- `Timing::effective_bpm(spr) = 15e6 / (spr*tick + row_overhead)` reports the
+  player's real tempo; the UI shows it next to the requested BPM. It reads the
+  exact integer from the bin via `th3::tempo_samples_per_row`.
+- `TempoMode` selects only the `samples_per_row` derivation: `FurnaceCompat`
+  (frozen, default, byte-identical) vs `Exact` (opt-in, matches ideal row time).
+- `tick_tuning` / `overhead_tuning` (default 1.0) affect only the diagnostic and
+  `Exact`, never the frozen export. `tools/calibrate.py` mirrors `Timing` and
+  guards drift via the 775/622/938 @120 BPM anchors.

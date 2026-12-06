@@ -81,6 +81,29 @@ Milestone 1; the workspace is green:
   workspace root via `olitracker_core::th3::export`; committed as the reference
   artifact for the olitracker3v inspector / DCmoto checks.
 
+## Stage B — timing diagnostics (done)
+
+Player, TH3 layout and root 2 were left untouched.
+
+- `core::metronome`: ideal row clock on the 1 MHz CPU-cycle timebase
+  (`ideal_row_cycles = 60e6/(4*bpm)`), host-rate independent fractional
+  accumulator; boundaries land on `ideal_row_cycles` exactly. Decoupled from the
+  frozen `samples_per_row` (the engine keeps using it).
+- Effective-BPM diagnostic: `Timing::effective_bpm(spr) = 15e6/(spr*tick +
+  NextRow overhead)`, fed the exact bin integer via `th3::tempo_samples_per_row`.
+  UI shows a weak "player ≈ BPM" label next to the song BPM.
+- `TempoMode { FurnaceCompat, Exact }` on `Song` for the `samples_per_row`
+  derivation only. FurnaceCompat (default) is byte-identical, guarded by a
+  snapshot test against the committed `demo_v03.bin`; Exact is opt-in.
+- `Timing.tick_tuning` / `Timing.overhead_tuning` (default 1.0) affect only the
+  diagnostic and Exact mode. `tools/calibrate.py` mirrors `Timing`, fails on the
+  775/622/938 @120 anchor drift, and prints FC vs EX effective-BPM tables.
+- **Player effective BPM shown for the demo at 120 BPM:** 0x03 ≈120.7,
+  0x04 ≈120.2, 0x05 ≈122.8 (FurnaceCompat, the shipped default). With
+  `TempoMode::Exact` all three land at ≈120.0.
+- Tests: `core` now has metronome (4) + player_timing (8) + render_and_export (4)
+  = 16 green, warning-free; UI builds.
+
 ## Not verified yet (needs the user)
 
 - **Audio was not smoke-tested here** (no desktop session). Run

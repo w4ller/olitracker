@@ -43,6 +43,23 @@ players and inspector keep working unchanged.
   (eframe, cpal, rfd, hound, symphonia, serde) belong to `olitracker-ui`.
 - All audio behavior must follow docs/THOMSON_DAC.md: tick clock, zero-order
   hold, 16-bit phase accumulators, 0..=21 amplitudes, 3x21=63 mix budget.
+- **Two clocks, kept separate.** The player/export clock advances rows by the
+  frozen integer `samples_per_row` (`Timing::samples_per_row`, incl. the
+  `NextRow` overhead) and feeds `engine` + `th3`. The ideal/musical clock lives
+  in `core::metronome` on the 1 MHz CPU-cycle timebase
+  (`ideal_row_cycles = 60e6 / (4*bpm)`, host-rate independent). Metronome must
+  never drive the exporter or the engine's row scheduling by default.
+- `TempoMode::FurnaceCompat` is the default and must produce **byte-identical**
+  exports (snapshot test vs `demo_v03.bin`; anchors 775/622/938 spr @120 BPM for
+  0x03/0x04/0x05). `TempoMode::Exact` is opt-in and only changes the
+  `samples_per_row` integers in the tempo table — never the schema or players.
+- Profile tuning fields `tick_tuning` / `overhead_tuning` default to **1.0** and
+  may only influence the effective-BPM diagnostic and `TempoMode::Exact`; they
+  must never change the frozen `samples_per_row`/export bytes. Change them only
+  from a real-hardware measurement.
+- The UI "player ≈ BPM" diagnostic must derive from the exact integer stored in
+  the bin (`th3::tempo_samples_per_row`): `15e6 / (spr*tick + NextRow overhead)`,
+  not from the requested BPM.
 - Toolchain is fixed at **rustc/cargo 1.75** (`rust-version` in Cargo.toml)
   and cannot be upgraded on the dev machine (no rustup). Consequences:
   - `eframe` stays at **0.27** (0.28+ needs rustc 1.76). No `DragValue::range`,
@@ -58,3 +75,6 @@ players and inspector keep working unchanged.
 - After every change: `cargo test -p olitracker-core` must pass.
 - Any change to `core/src/th3.rs` must keep the structure-size test green and
   must be validated against docs/TH3_FORMAT.md byte tables.
+- When touching timing/engine constants, run `python3 tools/calibrate.py`
+  (mirrors `Timing`; its 775/622/938 @120 anchor check fails on drift) and keep
+  `cargo test -p olitracker-core` green (metronome / player_timing / render).
