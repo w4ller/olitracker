@@ -101,8 +101,11 @@ Player, TH3 layout and root 2 were left untouched.
 - **Player effective BPM shown for the demo at 120 BPM:** 0x03 ≈120.7,
   0x04 ≈120.2, 0x05 ≈122.8 (Legacy, the shipped default). With
   `TempoMode::Exact` all three land at ≈120.0.
-- Tests: `core` now has metronome (4) + player_timing (8) + render_and_export (4)
-  = 16 green, warning-free; UI builds.
+- `core/examples/export_demo_exact.rs` exports the demo in Exact mode to
+  `demo_v03_exact.bin` (deterministic); it differs from `demo_v03.bin` only in the
+  tempo-table `samples_per_row` bytes (test `exact_and_legacy_differ_only_in_tempo_table`).
+- Tests: `core` now has metronome (4) + player_timing (8) + render_and_export (6)
+  + tempo_mode (3) = 21 green, warning-free; UI builds.
 
 ## Not verified yet (needs the user)
 

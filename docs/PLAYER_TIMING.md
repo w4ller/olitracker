@@ -186,6 +186,11 @@ those are untouched by this audit:
 In code this frozen exporter mode is `TempoMode::Legacy` (the default); the only
 other derivation is the opt-in `TempoMode::Exact` (see `tools/calibrate.py`).
 
+A mirror demo export in `Exact` mode is produced by
+`cargo run -p olitracker-core --example export_demo_exact` (writes
+`demo_v03_exact.bin`). It shares every byte with `demo_v03.bin` except the tempo
+table's `samples_per_row` values (a test asserts the two differ only there).
+
 The exporter never reads `tick_cycles`. So a change to the measured clocks does
 **not** change a single exported byte - only the preview render. Verified: with
 the corrected clocks the demo TH3 export is byte-identical

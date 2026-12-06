@@ -40,6 +40,9 @@
         `overhead_tuning` (default 1.0, only affect diagnostic/Exact).
       - Demo player effective BPM @120: 0x03 ≈120.68, 0x04 ≈120.21, 0x05 ≈122.83;
         Exact ≈120.0 for all three.
+      - `core/examples/export_demo_exact.rs` writes `demo_v03_exact.bin` (Exact
+        tempo mode); identical to `demo_v03.bin` except the tempo-table
+        `samples_per_row` bytes (test-guarded).
 
 ## In progress
 

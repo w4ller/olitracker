@@ -136,3 +136,75 @@ fn legacy_export_is_byte_identical() {
         "Legacy default export drifted from the committed demo_v03.bin"
     );
 }
+
+#[test]
+fn exact_export_is_snapshot() {
+    // The committed `demo_v03_exact.bin` must match a fresh Exact export, so the
+    // example artifact stays honest and the file is reproducible.
+    let mut song = demo_song();
+    song.tempo_mode = TempoMode::Exact;
+    let bin = th3::export(&song).expect("export");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("core/ has a parent");
+    let committed = std::fs::read(root.join("demo_v03_exact.bin")).expect("read demo_v03_exact.bin");
+    assert_eq!(
+        bin, committed,
+        "Exact export drifted from the committed demo_v03_exact.bin"
+    );
+}
+
+#[test]
+fn exact_and_legacy_differ_only_in_tempo_table() {
+    // Same 16-row demo song; only TempoMode differs. The TH3 layout, header, order
+    // table, pattern data and instrument bytes must be identical - only the
+    // samples_per_row fields of the tempo table (bytes 14 .. 14 + 4*events) move.
+    let mut legacy_song = demo_song();
+    legacy_song.tempo_mode = TempoMode::Legacy;
+    let mut exact_song = demo_song();
+    exact_song.tempo_mode = TempoMode::Exact;
+
+    let legacy = th3::export(&legacy_song).expect("legacy export");
+    let exact = th3::export(&exact_song).expect("exact export");
+
+    assert_eq!(
+        legacy.len(),
+        exact.len(),
+        "tempo mode must not change the file length"
+    );
+
+    let events = u16::from_be_bytes([legacy[12], legacy[13]]) as usize;
+    assert_eq!(
+        events,
+        u16::from_be_bytes([exact[12], exact[13]]) as usize,
+        "tempo event count must match"
+    );
+    let table_start = 14; // tempo table follows the 14-byte header
+    let table_end = table_start + 4 * events; // each event: row u16 + spr u16
+
+    let mut diffs = Vec::new();
+    for (i, (a, b)) in legacy.iter().zip(exact.iter()).enumerate() {
+        if a != b {
+            assert!(
+                (table_start..table_end).contains(&i),
+                "byte {i} differs outside the tempo table ({table_start}..{table_end})"
+            );
+            diffs.push(i);
+        }
+    }
+    assert!(
+        !diffs.is_empty(),
+        "Exact must change at least one tempo-table byte"
+    );
+
+    // Within each event only the 16-bit samples_per_row (bytes 2..4) may differ; the
+    // row index (bytes 0..2) is identical in both modes.
+    for e in 0..events {
+        let base = table_start + e * 4;
+        assert_eq!(
+            &legacy[base..base + 2],
+            &exact[base..base + 2],
+            "tempo event row index at byte {base} must be identical"
+        );
+    }
+}
