@@ -5,6 +5,14 @@
 - Cargo workspace: `core` (headless, std-only) + `ui` (eframe/egui).
 - The DAC engine lives in `core::engine` and is used both by headless tests
   (WAV render) and by real-time preview — one source of truth.
+- `Engine` owns an `Arc<Song>` snapshot (not a borrow), so it can be moved into
+  the cpal audio callback. `Engine::new(song, host_rate, loop_playback)` — UI
+  preview passes `loop_playback = true`, headless render passes `false`.
+- Audio output (`cpal`) lives only in `ui`; `core` stays std-only. The UI writes
+  the engine's mono signal into every device channel and supports f32/i16/u16.
+- Variant IDs, players and machines are bound by `docs/EXPORT_MATRIX.md`. A
+  frozen variant is never modified for new hardware: allocate the next ID, add
+  an exporter path and a new 6809 player, reuse the Rust synthesis core.
 
 ## Module map (core)
 

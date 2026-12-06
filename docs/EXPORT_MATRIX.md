@@ -1,0 +1,59 @@
+# Export matrix — variant IDs → 6809 player → machine
+
+Authoritative mapping between a TH3 **variant ID** (byte 3 of the file, see
+[TH3_FORMAT.md](TH3_FORMAT.md)), the 6809 player that consumes it, the
+machines it targets, and the name the original olitracker3v exporter gives the
+output file. If any of these four values disagree, this table wins and the code
+is wrong.
+
+| Variant | Channels                          | Player              | Exporter output       | Machines               |
+|---------|-----------------------------------|---------------------|-----------------------|------------------------|
+| `0x03`  | 3 wavetable + volume + instruments | `main.asm`          | `thomson3ch.bin`      | Thomson MO6 / TO8      |
+| `0x04`  | 2 wavetable + 1 PCM (loop capable) | `main_pcm_loop.asm` | `thomson2ch1pcm.bin`  | Thomson MO6 / TO8      |
+| `0x05`  | 3 wavetable, no volume column      | `main_simple.asm`   | `thomson3chsimple.bin`| Thomson MO6 / TO8      |
+
+All three players are 6809 code driving the Thomson 6-bit DAC through the
+gate-array port; the hardware model (tick clock, zero-order hold, phase
+accumulators) is described in [THOMSON_DAC.md](THOMSON_DAC.md) and is identical
+across the three variants. Only the byte layout and the per-frame work differ.
+
+## Freeze rule
+
+The rows above are **frozen**. A variant ID is bound to one player binary and
+one byte layout because released `.bin` files, the players and the HTML
+inspector already depend on that pairing. Therefore:
+
+- Never change the layout, field meaning or timing constants of an existing
+  variant to support new hardware or new features.
+- Need something new? Allocate the **next free variant ID** (a new row in this
+  table), write a new exporter path in `core/src/th3.rs` and ship a matching
+  6809 player. That is a user-approved decision, not an implementation detail.
+- Raising/lowering the numbers in [TH3_FORMAT.md](TH3_FORMAT.md) is never
+  allowed as a "cleanup".
+
+## Adding a machine (example: Tandy Colour Computer)
+
+The CoCo also has a 6-bit DAC and could run olitracker songs, but it has a
+different memory map, a 6809 with different I/O for the DAC latch, and its own
+DOS conventions. It therefore gets:
+
+- a **new variant ID** (first free slot: `0x06` and up),
+- a **new 6809 player** (addresses and DAC writes differ from the Thomson
+  gate array),
+- the **same Rust synthesis core** — `core::engine` and the `freq`/`volume`
+  tables are hardware-independent and are reused as-is; only the exporter
+  layout and the player assembly are new.
+
+CoCo is explicitly **out of scope** for current milestones; it is recorded here
+so nobody "extends" 0x03/0x04/0x05 for it.
+
+## Current implementation status
+
+| Variant | Exporter (`core::th3`) | Playback (`core::engine`) | UI preview |
+|---------|------------------------|---------------------------|------------|
+| `0x03`  | implemented            | implemented               | yes (cpal) |
+| `0x04`  | TODO                   | implemented               | yes (cpal) |
+| `0x05`  | TODO                   | implemented               | yes (cpal) |
+
+The DAC engine already synthesises all three targets, so preview works for any
+selected target even before the 0x04/0x05 exporters land (milestone 6).

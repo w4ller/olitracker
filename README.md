@@ -15,7 +15,7 @@ can be used unchanged.
 |-----------------|----------|
 | `core/`         | Headless crate: song model, 6-bit DAC engine, TH3 exporter, WAV writer. std-only, no external dependencies. |
 | `ui/`           | egui/eframe frontend (desktop, native for Win/Mac/Linux). |
-| `docs/`         | THOMSON_DAC.md (hardware model), TH3_FORMAT.md (byte-level format reference). |
+| `docs/`         | THOMSON_DAC.md (hardware model), TH3_FORMAT.md (byte-level format reference), EXPORT_MATRIX.md (variant → player → machine). |
 | `.clinerules/`  | Cline project rules: `00-project.md` (hard constraints), `01-conventions.md` (git/workflow/style). |
 | `memory-bank/`  | Cline memory bank (versioned in git, never in .gitignore). |
 
@@ -34,7 +34,7 @@ The TH3 output is validated with the olitracker3v inspector (green banner)
 and on DCmoto / real hardware with the matching player.
 
 1. [x] Workspace skeleton, docs, rules, memory bank, core model + engine + 0x03 exporter
-2. [ ] Real-time preview in the UI (cpal) driven by `olitracker_core::engine::Engine`
+2. [x] Real-time preview in the UI (cpal) driven by `olitracker_core::engine::Engine`
 3. [ ] Pattern editor (note / instrument / volume / effect)
 4. [ ] Wavetable editor (hex view + drawable waveform canvas)
 5. [ ] Sample editor (load any audio file, trim, resample, quantize to 0..=21)
