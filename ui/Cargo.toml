@@ -11,3 +11,7 @@ olitracker-core = { path = "../core" }
 # 0.27 is the newest eframe release whose MSRV (1.72) matches the toolchain
 # available here; 0.28+ requires rustc >= 1.76.
 eframe = "0.27"
+# 0.15.3 declares rust-version 1.70 (0.16 also does, but pulls objc2-* mac deps
+# with a newer edition; 0.17+ needs rustc 1.77). Keep in lockstep with the
+# committed Cargo.lock pins.
+cpal = "0.15.3"
