@@ -1,0 +1,265 @@
+# Player timing audit
+
+This document records **how** the DAC tick clock and the per-row overhead of the
+three player variants were measured, so the numbers baked into
+`core/src/engine.rs` (`Timing`) can be reproduced and re-verified.
+
+The single source of truth is the 6809 assembly listing, walked by
+`tools/cycle6809.py`. The engine must match the hardware, so all *measured*
+timing constants are derived from the listings - never guessed. Two number
+families live in `Timing` and must never be conflated:
+
+- **measured** `tick_cycles` / `tick_cycles_wave` / `row_overhead_*` - drive the
+  preview render (pitch and tempo match the hardware). Fully regenerated here.
+- **frozen** `c_loop` / `overhead` / `tempo_comp` / `use_floor` - the exporter's
+  `samples_per_row` inputs. They are tuned independently and are **unchanged** by
+  this audit, so the exported TH3 bytes stay byte-identical (see section 7).
+
+## TL;DR - measured values
+
+| Variant | `tick_cycles` (PCM) | `tick_cycles_wave` | `NextRow` min / mean / worst |
+|---------|--------------------|--------------------|------------------------------|
+| 0x03 | 160 | 160 | 79 / 294 / 509 |
+| 0x04 | 200 | 200 | 81 / 384 / 647 |
+| 0x05 | 130 | 130 | 79 / 177 / 275 |
+
+`tick_cycles` is the steady-state MainLoop iteration (one DAC write). For 0x04
+the PCM and wavetable MainLoops both measure **200** cycles - the wave loop is
+NOP-padded to match the PCM one - so the two columns coincide. No fudge factor
+is applied: the measured cycles are used directly (tuning = 1.0).
+
+## 1. Regenerating the listings
+
+The players are assembled with `asm6809` (the reference assembler for the
+project) from the sibling `olitracker3v_asm/` checkout. The listings the tool
+reads live under `target/asm/`:
+
+```
+asm6809 --listing=target/asm/main.lst             ../olitracker3v_asm/main.asm          -o /dev/null
+asm6809 --listing=target/asm/main_simple.lst      ../olitracker3v_asm/main_simple.asm   -o /dev/null
+asm6809 --listing=target/asm/main_pcm_loop.lst    ../olitracker3v_asm/main_pcm_loop.asm -o /dev/null
+# (fx06 self-test fixture, already present: target/asm/main_pcm_loop_fx06.lst)
+```
+
+> Some players `INCLUDEBIN` sample data blobs that are not present in this
+> checkout; `asm6809` then prints a `file not found` warning but still emits the
+> listing, and code-cycle counts never depend on the data blobs.
+
+Then run the cycle walker on the loop label of interest:
+
+```
+python3 tools/cycle6809.py --lst target/asm/main.lst          --loop oliv3_MainLoop
+python3 tools/cycle6809.py --lst target/asm/main_simple.lst   --loop oliv3_MainLoop
+python3 tools/cycle6809.py --lst target/asm/main_pcm_loop.lst --loop oliv3_MainLoop      # PCM ch2
+python3 tools/cycle6809.py --lst target/asm/main_pcm_loop.lst --loop oliv3_MainLoopWave  # wave ch2
+```
+
+Add `--verbose` for the per-instruction breakdown, and `--expect N` to make a
+mismatch exit non-zero. The tool prints its own cycle-table self-test
+(58 cases: `LDA A,X = 5`, `LEAX D,X = 8`, `LEAU -1,U = 5`, `LDX <dir> = 5`,
+`CMPD <dir> = 7`) on every run; if that fails the table is wrong and nothing
+else can be trusted.
+
+## 2. How the walker works
+
+`tools/cycle6809.py` parses the `asm6809` listing into `(address, bytes,
+mnemonic)` records, resolves branch targets, and does a depth-first walk from the
+requested label back to itself (`--loop`) or out to `RTS` (`--entry`) over every
+branch path (taken/not-taken and `Bcc`/`LBcc`/`BRA`/`BSR`/`RTS`/`JMP`). For each
+path it sums the per-instruction cost from the MC6809E timing tables and reports
+the cycle histogram. `--loop` reports the **minimum** loop-back length as the
+steady-state `tick_cycles` (the path the CPU takes on a normal iteration).
+
+Pricing uses the datasheet, not a hand count. The rows that matter for these
+players:
+
+- direct-page forms are one cycle cheaper than extended: `LDD <dp>` = 5 vs
+  `LDD ext` = 6, `STA <dp>` = 4 vs `STA ext` = 5;
+- page-2/page-3 instructions (0x10/0x11 prefix) cost +1/+2 over their page-1
+  twins (`CMPD <dp>` = 7, `ADDD <dp>` = 6);
+- indexed addressing uses the full Table F-2 matrix: `LEAU -1,U` (5-bit offset)
+  = 5, `LEAX D,X` (accumulator offset) = 8, `LDA A,X` = 5, `[n]` indirect = 5.
+
+(An earlier version of the table under-priced the prefixed forms and the `LEA`
+offsets; correcting it is what moved the totals below.)
+
+## 3. 0x03 `main.asm` - `oliv3_MainLoop` = 160 cycles
+
+One tick is three channel blocks (each a phase-accumulator advance, a wavetable
+lookup, a **per-channel volume-table lookup**, and an accumulate) plus a loop
+tail. Channel 0 accumulates into `oliv3_sum` (direct-page `STA`); channel 2
+writes the absolute `DAC_DATA` (extended `STA`) as well:
+
+```
+ channel 0 : LDD5 ADDD6 STD5 LDX5 LDB4 ABX3 LDA4 LDX5 LDA A,X5 STA4            = 46
+ channel 1 : LDD5 ADDD6 STD5 LDX5 LDB4 ABX3 LDA4 LDX5 LDA A,X5 ADDA4 STA4      = 50
+ channel 2 : LDD5 ADDD6 STD5 LDX5 LDB4 ABX3 LDA4 LDX5 LDA A,X5 ADDA4 STA DAC5  = 51
+ ------------------------------------------------------------------------------
+ channels                                                                      = 147
+ loop tail : LEAU -1,U 5  +  CMPU #0 5  +  BNE 3                              = 13
+ ------------------------------------------------------------------------------
+ tick_cycles                                                                   = 160
+```
+
+## 4. 0x05 `main_simple.asm` - `oliv3_MainLoop` = 130 cycles
+
+Identical to 0x03 but **without** the per-channel volume lookup (`LDX volBase` +
+`LDA A,X`):
+
+```
+ channel 0 : LDD5 ADDD6 STD5 LDX5 LDB4 ABX3 LDA4 STA4                          = 36
+ channel 1 : LDD5 ADDD6 STD5 LDX5 LDB4 ABX3 LDA4 ADDA4 STA4                    = 40
+ channel 2 : LDD5 ADDD6 STD5 LDX5 LDB4 ABX3 LDA4 ADDA4 STA DAC5                = 41
+ ------------------------------------------------------------------------------
+ channels                                                                      = 117
+ loop tail : LEAU -1,U 5  +  CMPU #0 5  +  BNE 3                              = 13
+ ------------------------------------------------------------------------------
+ tick_cycles                                                                   = 130
+```
+
+> Channel 0 stores to `sum` with a direct-page `STA` (4); channel 2 stores to the
+> absolute `DAC_DATA` (5). That is the only difference between the three blocks
+> of each variant.
+
+### Reconciling the early hand-count (135-137)
+
+An early hand count over-priced this loop. Two independent addressing-mode
+errors, both fixed by pricing the actual listing bytes rather than assuming
+extended forms:
+
+- `oliv3_*` variables sit on the direct page (`DP = $40`), so `LDD <addr>` is
+  **5**, `STD <addr>` **5** and `STA <addr>` **4** - not the extended 6/6/5;
+- `LEAU -1,U` is a 5-bit-offset indexed operation, **5** cycles (not 4).
+
+The listing-backed walker therefore reports **130**, which the 0x04 PCM/wavetable
+totals (section 6) independently corroborate.
+
+## 5. `NextRow` overhead
+
+`row_overhead_cycles` is the cost of the row-advance path (`oliv3_NextRow`:
+pattern read, effect dispatch, DAC setup) that runs on the single tick where a
+new row starts. `tools/cycle6809.py --entry oliv3_NextRow` enumerates every path;
+the table lists the path-weighted **mean** and the **worst** case. This is
+metadata/audit only - during `NextRow` the DAC holds its previous value (which
+the zero-order-hold models) - and it never feeds `samples_per_row`.
+
+| Variant | min | mean | worst | paths |
+|---------|-----|------|-------|-------|
+| 0x03 | 79 | 294 | 509 | 16 |
+| 0x04 | 81 | 384 | 647 | 48 |
+| 0x05 | 79 | 177 | 275 | 16 |
+
+## 6. 0x04 `main_pcm_loop.asm` - PCM vs wavetable clocks (both 200)
+
+0x04 has two MainLoops because channel 2 can either stream a PCM sample or play
+a wavetable, and both are calibrated to the same tick:
+
+- `oliv3_MainLoop` (channel 2 = **PCM**): **200** cycles. Channels 0/1 are the
+  same 46/50 as 0x03; the channel-2 block is 91 cycles (phase split across
+  `phase2lo`/`phase2hi`, a `CMPD sampleLen` / `BLO` bounds check, then
+  `LDX sampleBase / LEAX D,X / LDA ,X` and the volume lookup). 46 + 50 + 91 = 187,
+  + tail 13 = 200. A second loop-back path of 248 exists when the sample index is
+  out of range (`BLO` not taken, far side); the steady-state tick is the min, 200.
+- `oliv3_MainLoopWave` (channel 2 = **wavetable**): **200** cycles. After channel
+  1 the loop inserts a **40-cycle NOP pad** (`MUL 11 + MUL 11 + 9xNOP 18`) so the
+  wave channel-2 block (51) plus the pad (40) equals 91 - exactly the PCM block.
+  46 + 50 + 40 + 51 = 187, + tail 13 = 200. This is the asm's own
+  "Padding 40 cicli ... C_LOOP = 200".
+
+Because both loops are 200, `Timing::tick_cycles` and `tick_cycles_wave` are
+equal for 0x04; `tick_cycles_for(ch2_pcm)` still selects via `Engine::ch2_is_pcm`
+so the render path is correct, but the clock is the same 200 either way.
+
+## 7. Frozen exporter formula and implied-tick plausibility
+
+The exporter (`th3.rs`) writes `samples_per_row` from the **frozen** inputs, and
+those are untouched by this audit:
+
+| Variant | `c_loop` | `overhead` | `tempo_comp` | round/floor |
+|---------|----------|------------|--------------|-------------|
+| 0x03 | 127 | 382 | 0.79 | round |
+| 0x04 | 200 | 427 | 1.0  | floor |
+| 0x05 | 105 | 300 | 0.79 | round |
+
+`row_cycles = 60_000_000 / (bpm*4)`; `spr = round_or_floor((row_cycles - overhead) / c_loop * tempo_comp)`.
+
+The exporter never reads `tick_cycles`. So a change to the measured clocks does
+**not** change a single exported byte - only the preview render. Verified: with
+the corrected clocks the demo TH3 export is byte-identical
+(md5 `09b211c6...`, sha1 `38ffa25d...`, 345 bytes).
+
+A **plausibility check** (implied ticks): the frozen `spr` times the measured
+`tick_cycles` should approximate the hardware row period `60e6/(120*4) = 125000`
+cycles. At 120 BPM:
+
+| Variant | `spr(120)` | `tick_cycles` | `spr * tick` | target | error |
+|---------|-----------|---------------|--------------|--------|-------|
+| 0x03 | 775 | 160 | 124000 | 125000 | -0.8% |
+| 0x04 | 622 | 200 | 124400 | 125000 | -0.5% |
+| 0x05 | 938 | 130 | 121940 | 125000 | -2.4% |
+
+All within 5%: the independently-frozen exporter tempo and the corrected clocks
+agree, a good cross-check that the measured cycles are physically consistent.
+This is informational only - the exporter does not read `tick_cycles`.
+
+## 8. Independent pitch check (note 36 ~ C3 = 130.81 Hz)
+
+`freq_hz = 1_000_000 / tick_cycles * REF / 65536`. Note 36 is the table's
+reference note (`REF_NOTE`), so `freq[36] == REF` exactly:
+
+| Variant | tick | REF | model Hz |
+|---------|------|-----|----------|
+| 0x03 | 160 | 0x0569 | 132.1 |
+| 0x04 | 200 | 0x06BD | 131.6 |
+| 0x05 | 130 | 0x045C | 131.0 |
+
+Note 36 is C3 in equal temperament (A4 = 440 Hz), i.e. **130.81 Hz**. With the
+corrected clocks every variant lands within ~1.3 Hz of C3; the earlier (buggy)
+table gave 128.1 / 128.4 / 129.0 Hz, systematically flat by 2-3 Hz. Since no
+tuning factor is applied (tuning = 1.0), this is strong evidence that the
+corrected cycle table - not a fudge - is what makes the pitch physically right.
+`core/tests/player_timing.rs::note36_pitch_matches_asm_cycle_count` re-derives
+these from the rendered DAC output and asserts they match the cycle model.
+
+## 9. Isochrony fixture - `main_pcm_loop_fx06.asm`
+
+`main_pcm_loop_fx06.asm` is a self-contained player whose `oliv3_ProcessTick` is
+NOP-padded to be isochronous. `tools/cycle6809.py --entry oliv3_ProcessTick`
+walks all **216** paths:
+
+| cycles | paths |
+|--------|-------|
+| 311 | 64 |
+| 312 | 96 |
+| 313 | 48 |
+| 314 | 8 |
+
+So under the datasheet timing table the residual spread is **311..314** (<=3
+cycles), not the `min = max = 311` the padding was tuned for: the hand padding
+priced a few prefixed/indexed forms slightly cheaper. This is informational -
+fx06 is **not** an export target (0x04 exports use `main_pcm_loop.lst`) - and it
+also serves as the walker's regression fixture (cf. the asm checkout's own
+`tools/check_cycles_fx06.js`).
+
+```
+python3 tools/cycle6809.py --lst target/asm/main_pcm_loop_fx06.lst --entry oliv3_ProcessTick
+```
+
+## 10. Assembler cross-check (asm6809 vs lwasm)
+
+The players were also assembled with `lwasm`; the code bytes are identical for
+the functions that matter (`main` 904, `main_simple` 703, `main_pcm_loop` 1271
+bytes). The only difference is ORG framing. `lwasm` rejects `main_pcm_loop_fx06`
+at line 1175 (`FCB 1, 2, 0`) - an assembler-dialect quirk in that fixture, not a
+timing concern.
+
+## 11. Reproduce
+
+```
+python3 tools/cycle6809.py --lst target/asm/main.lst            --loop oliv3_MainLoop --verbose
+python3 tools/cycle6809.py --lst target/asm/main_simple.lst     --loop oliv3_MainLoop --verbose
+python3 tools/cycle6809.py --lst target/asm/main_pcm_loop.lst   --loop oliv3_MainLoop      --verbose
+python3 tools/cycle6809.py --lst target/asm/main_pcm_loop.lst   --loop oliv3_MainLoopWave  --verbose
+python3 tools/cycle6809.py --lst target/asm/main.lst --entry oliv3_NextRow
+cd core && cargo test --test player_timing
+```

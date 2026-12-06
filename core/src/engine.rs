@@ -1,8 +1,11 @@
 //! 6-bit DAC synthesis engine, bit-faithful to the olitracker3v 6809 players.
 //!
-//! The players run a MainLoop that writes the DAC once every `C_LOOP` CPU cycles
-//! (6809E @ 1 MHz). This engine reproduces the same tick clock and applies
-//! zero-order hold between ticks, which is exactly what the hardware does.
+//! The players run a MainLoop that writes the DAC once every measured
+//! `tick_cycles` CPU cycles (6809E @ 1 MHz). This engine reproduces the real DAC
+//! tick clock (so pitch and tempo match the hardware) and applies zero-order
+//! hold between ticks, exactly like the hardware. The separate, FROZEN `c_loop`
+//! value only feeds the exporter's `samples_per_row` formula, which is kept
+//! byte-identical to the original `th3.rs` output.
 
 use std::sync::Arc;
 
@@ -10,35 +13,83 @@ use crate::freq;
 use crate::song::{InstrumentData, Song, Target, NOTE_PAUSE};
 use crate::volume::VOLUME_TABLE;
 
-/// Per-variant timing calibration. Values are intentional per variant
-/// (they encode the measured cycle cost of each player); do NOT unify them.
+/// Per-variant timing profile. Two independent cycle numbers live here and must
+/// never be conflated:
+///
+/// - `tick_cycles` / `tick_cycles_wave`: the *real* DAC tick clock measured on
+///   the 6809 (cycles between two DAC writes). [`Engine::next_sample`] advances
+///   its accumulator by these, so pitch and tempo match the hardware. Measured
+///   from the asm6809 listings by `tools/cycle6809.py --loop <label>`
+///   (see docs/PLAYER_TIMING.md).
+/// - `c_loop` / `overhead` / `tempo_comp` / `use_floor`: the FROZEN exporter
+///   formula inputs for [`Timing::samples_per_row`]. They were empirically tuned
+///   so that `samples_per_row * tick_cycles ≈ row_cycles`, but they are NOT the
+///   tick clock. Keeping them byte-identical keeps `th3.rs` output identical.
+///
+/// The values are intentional per variant; do NOT unify them.
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
-    /// CPU cycles per MainLoop iteration (one DAC write).
+    /// FROZEN tempo-formula divisor (do NOT change: keeps `samples_per_row` and
+    /// thus the exported TH3 bytes identical).
     pub c_loop: f64,
-    /// Fixed per-row overhead in cycles.
+    /// FROZEN fixed per-row overhead in cycles (tempo-formula input).
     pub overhead: f64,
-    /// Empirical tempo compensation factor.
+    /// FROZEN empirical tempo compensation factor (tempo-formula input).
     pub tempo_comp: f64,
-    /// true = floor(), false = round() the samples-per-row result.
+    /// FROZEN: true = floor(), false = round() the samples-per-row result.
     pub use_floor: bool,
+
+    /// Measured DAC tick clock in CPU cycles. For 0x04 this is the PCM MainLoop.
+    pub tick_cycles: f64,
+    /// Measured DAC tick clock of the wavetable MainLoop (0x04 `MainLoopWave`).
+    /// Equal to `tick_cycles` for 0x03/0x05, which have a single loop.
+    pub tick_cycles_wave: f64,
+    /// Measured `NextRow` cost, typical row (mean over the enumerated paths).
+    /// During `NextRow` the DAC holds its value; this is metadata/audit only and
+    /// never feeds `samples_per_row` (that would change the frozen export).
+    pub row_overhead_cycles: f64,
+    /// Measured `NextRow` worst-case path in cycles.
+    pub row_overhead_worst_cycles: f64,
 }
 
 impl Timing {
     pub fn for_target(target: Target) -> Self {
         match target {
-            // main.asm (3ch full)
-            Target::Th3V03 => Timing { c_loop: 127.0, overhead: 382.0, tempo_comp: 0.79, use_floor: false },
-            // main_pcm_loop.asm (2ch + 1 PCM): C_ROW = 403 + 24
-            Target::Th3V04 => Timing { c_loop: 200.0, overhead: 427.0, tempo_comp: 1.0, use_floor: true },
-            // main_simple.asm (3ch simple)
-            Target::Th3V05 => Timing { c_loop: 105.0, overhead: 300.0, tempo_comp: 0.79, use_floor: false },
+            // main.asm (3ch full): MainLoop 160 cyc, NextRow 79..509 cyc.
+            Target::Th3V03 => Timing {
+                c_loop: 127.0, overhead: 382.0, tempo_comp: 0.79, use_floor: false,
+                tick_cycles: 160.0, tick_cycles_wave: 160.0,
+                row_overhead_cycles: 294.0, row_overhead_worst_cycles: 509.0,
+            },
+            // main_pcm_loop.asm (2ch + 1 PCM): MainLoop (PCM) 200, MainLoopWave 200,
+            // NextRow 81..647 cyc. Both loops measure 200 cycles: the wave loop
+            // NOP-pads +40 so its channel-2 block matches the PCM one (the asm's
+            // "Padding 40 cicli ... C_LOOP = 200").
+            Target::Th3V04 => Timing {
+                c_loop: 200.0, overhead: 427.0, tempo_comp: 1.0, use_floor: true,
+                tick_cycles: 200.0, tick_cycles_wave: 200.0,
+                row_overhead_cycles: 384.0, row_overhead_worst_cycles: 647.0,
+            },
+            // main_simple.asm (3ch simple): MainLoop 130 cyc, NextRow 79..275 cyc.
+            Target::Th3V05 => Timing {
+                c_loop: 105.0, overhead: 300.0, tempo_comp: 0.79, use_floor: false,
+                tick_cycles: 130.0, tick_cycles_wave: 130.0,
+                row_overhead_cycles: 177.0, row_overhead_worst_cycles: 275.0,
+            },
         }
     }
 
-    /// DAC update rate in Hz (1 MHz / cycles per iteration).
+    /// Real DAC update rate in Hz (1 MHz / measured tick cycles). For 0x04 this
+    /// reports the PCM loop; use [`Timing::tick_cycles_for`] for the exact clock.
     pub fn tick_rate(&self) -> f64 {
-        1_000_000.0 / self.c_loop
+        1_000_000.0 / self.tick_cycles
+    }
+
+    /// DAC tick clock (cycles) for a channel-2 mode. 0x03/0x05 have a single
+    /// MainLoop (both fields equal); 0x04 uses the PCM clock (`MainLoop`) when
+    /// channel 2 plays a sample, else the wavetable clock (`MainLoopWave`).
+    pub fn tick_cycles_for(&self, ch2_pcm: bool) -> f64 {
+        if ch2_pcm { self.tick_cycles } else { self.tick_cycles_wave }
     }
 
     /// Ticks (DAC updates) per pattern row at the given BPM.
@@ -127,12 +178,31 @@ impl Engine {
 
     /// One output sample at the host rate (zero-order hold between DAC ticks).
     pub fn next_sample(&mut self) -> f32 {
+        // The real MainLoop period depends on whether channel 2 plays a PCM
+        // sample (0x04) or a wavetable; use the matching measured tick clock.
+        let tick_cycles = self.current_tick_cycles();
         self.cycle_acc += 1_000_000.0 / self.host_rate as f64;
-        while self.cycle_acc >= self.timing.c_loop {
-            self.cycle_acc -= self.timing.c_loop;
+        while self.cycle_acc >= tick_cycles {
+            self.cycle_acc -= tick_cycles;
             self.tick();
         }
         self.dac as f32 / 63.0 * 2.0 - 1.0
+    }
+
+    /// True when channel 2 drives the PCM path (0x04 with a sample instrument).
+    fn ch2_is_pcm(&self) -> bool {
+        if !self.song.target.has_pcm_channel() {
+            return false;
+        }
+        matches!(
+            self.song.instruments.get(self.channels[2].instrument).map(|i| &i.data),
+            Some(InstrumentData::Sample(_))
+        )
+    }
+
+    /// Measured CPU cycles between two DAC writes for the current channel-2 mode.
+    fn current_tick_cycles(&self) -> f64 {
+        self.timing.tick_cycles_for(self.ch2_is_pcm())
     }
 
     /// One MainLoop iteration: advance phases and write the DAC.
@@ -146,8 +216,9 @@ impl Engine {
             return;
         }
         let mut mix: u16 = 0;
+        let ch2_pcm = self.ch2_is_pcm();
         for ch in 0..3 {
-            let is_pcm = self.song.target.has_pcm_channel() && ch == 2;
+            let is_pcm = ch == 2 && ch2_pcm;
             let amp = Self::channel_amplitude(&self.song, &mut self.channels[ch], is_pcm);
             let vol = self.channels[ch].volume.min(15) as usize;
             mix += VOLUME_TABLE[vol][amp as usize] as u16;

@@ -15,7 +15,7 @@ can be used unchanged.
 |-----------------|----------|
 | `core/`         | Headless crate: song model, 6-bit DAC engine, TH3 exporter, WAV writer. std-only, no external dependencies. |
 | `ui/`           | egui/eframe frontend (desktop, native for Win/Mac/Linux). |
-| `docs/`         | THOMSON_DAC.md (hardware model), TH3_FORMAT.md (byte-level format reference), EXPORT_MATRIX.md (variant → player → machine). |
+| `docs/`         | THOMSON_DAC.md (hardware model), TH3_FORMAT.md (byte-level format reference), EXPORT_MATRIX.md (variant → player → machine), PLAYER_TIMING.md (measured 6809 tick/overhead cycle audit). |
 | `.clinerules/`  | Cline project rules: `00-project.md` (hard constraints), `01-conventions.md` (git/workflow/style). |
 | `memory-bank/`  | Cline memory bank (versioned in git, never in .gitignore). |
 

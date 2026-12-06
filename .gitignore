@@ -3,3 +3,8 @@
 
 # Local history extension data
 .lh/
+
+# Python tool caches
+__pycache__/
+*.pyc
+
