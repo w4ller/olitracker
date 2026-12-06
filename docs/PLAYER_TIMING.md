@@ -210,6 +210,11 @@ All within 5%: the independently-frozen exporter tempo and the corrected clocks
 agree, a good cross-check that the measured cycles are physically consistent.
 This is informational only - the exporter does not read `tick_cycles`.
 
+> The 0x04 and 0x05 exporters now exist (`core::th3::export_v04` /
+> `export_v05`) and store exactly these frozen `spr(120)` values - Legacy
+> 622 / 938, `TempoMode::Exact` 623 / 960 - guarded by
+> `core/tests/export_variants.rs`. 0x03 (`775` Legacy / `779` Exact) is unchanged.
+
 ## 8. Independent pitch check (note 36 ~ C3 = 130.81 Hz)
 
 `freq_hz = 1_000_000 / tick_cycles * REF / 65536`. Note 36 is the table's

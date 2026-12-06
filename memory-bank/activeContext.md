@@ -107,6 +107,27 @@ Player, TH3 layout and root 2 were left untouched.
 - Tests: `core` now has metronome (4) + player_timing (8) + render_and_export (6)
   + tempo_mode (3) = 21 green, warning-free; UI builds.
 
+## TH3 0x04 / 0x05 exporters (done)
+
+`core::th3::export_v04` / `export_v05` are implemented and dispatched from
+`export()`. `build_patterns` is now stride/encoder-generic so all three variants
+share the order/directory/RLE logic, and `tempo_samples_per_row` is
+variant-aware (0x03/0x04/0x05). 0x03 stays byte-identical (snapshot green).
+
+- 0x04 (15-byte header): channels 0/1 use the 0x03 record; ch2 uses
+  `(noteByte, sampleIdx|0x80, volIdx, repeat)` (`0x60`=OFF, `0xFF`=inherit,
+  bit7=wavetable). Adds the PCM increment table (`usedNotes*4`), volume table,
+  and sample directory (`usedSamples*6`) + sample data after the volume table.
+  `InstrumentData::Sample` bytes are already 0..=21, written as-is.
+- 0x05 (12-byte header): 2-byte `(noteIdx, repeat)` records, exactly `3*256`
+  fixed per-channel wavetables (first wavetable instrument per channel; missing
+  -> full-scale `0x15`/`0x00` square), no volume table, REF `0x045C`.
+- Demo bins (same notes as `demo_v03.bin`, 0x04 ch2 silent): `demo_v04_legacy.bin`
+  / `demo_v04_exact.bin` (370 B), `demo_v05_legacy.bin` / `demo_v05_exact.bin`
+  (821 B). Frozen `spr` @120: 0x04 622/623, 0x05 938/960.
+- Tests: `export_variants` adds 7 (structure, snapshots, tempo-only diff,
+  anchors) -> 28 green total.
+
 ## Not verified yet (needs the user)
 
 - **Audio was not smoke-tested here** (no desktop session). Run

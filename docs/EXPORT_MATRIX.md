@@ -52,8 +52,11 @@ so nobody "extends" 0x03/0x04/0x05 for it.
 | Variant | Exporter (`core::th3`) | Playback (`core::engine`) | UI preview |
 |---------|------------------------|---------------------------|------------|
 | `0x03`  | implemented            | implemented               | yes (cpal) |
-| `0x04`  | TODO                   | implemented               | yes (cpal) |
-| `0x05`  | TODO                   | implemented               | yes (cpal) |
+| `0x04`  | implemented            | implemented               | yes (cpal) |
+| `0x05`  | implemented            | implemented               | yes (cpal) |
 
-The DAC engine already synthesises all three targets, so preview works for any
-selected target even before the 0x04/0x05 exporters land (milestone 6).
+All three exporters are implemented and byte-level tested (structure size,
+committed-file snapshots, Legacy/Exact tempo-table-only diff) in
+`core/tests/export_variants.rs`. 0x04 and 0x05 still need a real-hardware /
+DCmoto playback check (see `memory-bank/progress.md`); the DAC engine already
+synthesises all three targets, so UI preview works for any selected target.

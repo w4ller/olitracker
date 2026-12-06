@@ -43,6 +43,18 @@
       - `core/examples/export_demo_exact.rs` writes `demo_v03_exact.bin` (Exact
         tempo mode); identical to `demo_v03.bin` except the tempo-table
         `samples_per_row` bytes (test-guarded).
+- [x] TH3 0x04 / 0x05 exporters (`core::th3::export_v04` / `export_v05`),
+      byte-level tested (structure size, committed snapshots, Legacy/Exact
+      tempo-table-only diff) in `core/tests/export_variants.rs`:
+      - `core/examples/export_demo_variants.rs` -> `demo_v04_legacy.bin` (370 B),
+        `demo_v04_exact.bin` (370 B), `demo_v05_legacy.bin` (821 B),
+        `demo_v05_exact.bin` (821 B); same note content as `demo_v03.bin`, 0x04
+        keeps ch2 silent (`usedSamples = 0`).
+      - 0x04: 15-byte header, `(note, sample|0x80, vol, repeat)` ch2 records, PCM
+        increment table, volume table, sample dir/data. 0x05: 12-byte header,
+        2-byte records, exactly `3*256` fixed wavetables, no volume table.
+      - Frozen `spr` @120: 0x04 622/623, 0x05 938/960 (Legacy/Exact); 0x03 unchanged.
+      - `th3::tempo_samples_per_row` is now variant-aware (0x03/0x04/0x05).
 
 ## In progress
 
@@ -54,7 +66,7 @@
 - [ ] Milestone 3: pattern editor (note/ins/vol/fx).
 - [ ] Milestone 4: wavetable editor (hex + drawable waveform).
 - [ ] Milestone 5: sample editor (load/trim/resample/quantize 0..=21).
-- [ ] Milestone 6: TH3 0x04 and 0x05 exporters + hardware tests.
+- [ ] Milestone 6: hardware/DCmoto playback tests for 0x04/0x05 (exporters + byte-level tests done).
 - [ ] Song save/load (serde + rmp-serde).
 - [ ] CoCo target preset (needs CoCo player addresses first; new variant 0x06+).
 - [ ] Toolchain: move to rustc >= 1.85 (removes the pinned dependencies and
