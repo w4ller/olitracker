@@ -43,6 +43,7 @@ fn pcm_song(sample: Sample) -> Song {
         bpm: 120,
         tempo_mode: TempoMode::Legacy,
         pattern_length: 16,
+        effect_columns: 1,
         instruments: vec![wave_ins, sample_ins],
         wavetables: vec![Wavetable::standard("square", &wave)],
         samples: vec![sample],

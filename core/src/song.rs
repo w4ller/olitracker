@@ -157,16 +157,67 @@ impl TempoMode {
     }
 }
 
+/// One effect cell: an effect ID (`kind`) plus a parameter byte.
+///
+/// Effects live in [`Row::effects`], one optional slot per effect column. An
+/// empty column is `None`; a set column holds both bytes together (they are set
+/// and cleared as a unit, like Furnace's effect/parameter pair). Only column 0 is
+/// exported and played today (see [`Song::effect_columns`]); columns `>= 1` are
+/// storage/editor only (decision 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Effect {
+    /// Effect ID, e.g. [`EFFECT_BREAK`] (0x0D) or [`EFFECT_BPM`] (0xF0).
+    pub kind: u8,
+    /// Effect parameter byte.
+    pub param: u8,
+}
+
 /// One pattern cell. `None` fields inherit the running state, like in Furnace.
-#[derive(Clone, Copy, Default, Debug)]
+///
+/// Note/instrument/volume stay `Option<u8>` (strategy A, decision 3). Effects are
+/// an explicit `Vec<Option<Effect>>` with one slot per effect column, so an empty
+/// column is distinguishable from a missing one. `Row` is therefore **not `Copy`**
+/// (it owns a `Vec`); read a cell by value with `Clone` where needed.
+#[derive(Clone, Default, Debug)]
 pub struct Row {
     /// 0..=95 semitone, 96 = note off/pause, None = empty (inherit previous).
     pub note: Option<u8>,
     pub instrument: Option<u8>,
     /// 0..=15.
     pub volume: Option<u8>,
-    pub effect: Option<u8>,
-    pub effect_value: Option<u8>,
+    /// One slot per effect column; index 0 is the one exported/played today.
+    /// `None` = empty column. Length tracks [`Song::effect_columns`] once
+    /// [`Song::set_effect_columns`] is applied; absent slots read as empty.
+    pub effects: Vec<Option<Effect>>,
+}
+
+impl Row {
+    /// Effect in `column` (0-based), or `None` when the slot is empty or absent.
+    pub fn effect_at(&self, column: usize) -> Option<Effect> {
+        self.effects.get(column).copied().flatten()
+    }
+
+    /// Set (or clear, with `None`) the effect in `column`, growing the vector so
+    /// `effects.len() >= column + 1`.
+    pub fn set_effect(&mut self, column: usize, effect: Option<Effect>) {
+        if self.effects.len() <= column {
+            self.effects.resize(column + 1, None);
+        }
+        self.effects[column] = effect;
+    }
+
+    /// The column-0 effect: the single effect the exporters and the engine read
+    /// today. Every pre-`effect_columns` single-effect row maps to this column.
+    pub fn primary_effect(&self) -> Option<Effect> {
+        self.effect_at(0)
+    }
+
+    /// Convenience builder for a row carrying one column-0 effect.
+    pub fn with_effect(kind: u8, param: u8) -> Row {
+        let mut row = Row::default();
+        row.set_effect(0, Some(Effect { kind, param }));
+        row
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -433,6 +484,10 @@ pub struct Song {
     /// How `samples_per_row` is derived (only affects the TH3 tempo table).
     pub tempo_mode: TempoMode,
     pub pattern_length: usize,
+    /// Number of effect columns stored/shown per cell (`>= 1`, default 1). Only
+    /// column 0 is exported and played; columns `>= 1` are storage/editor only
+    /// (decision 3). Resize it with [`Song::set_effect_columns`].
+    pub effect_columns: usize,
     pub instruments: Vec<Instrument>,
     /// Flat list of wavetables referenced by instruments.
     pub wavetables: Vec<Wavetable>,
@@ -456,6 +511,7 @@ impl Song {
             bpm: 120,
             tempo_mode: TempoMode::Legacy,
             pattern_length: 64,
+            effect_columns: 1,
             instruments: vec![Instrument {
                 name: "square".into(),
                 source: InstrumentSource::Wavetable(0),
@@ -521,6 +577,44 @@ impl Song {
             self.instruments.get(i).map(|x| x.source),
             Some(InstrumentSource::Sample(_))
         )
+    }
+
+    /// Count non-empty effects in columns `>= new_columns` across every stored
+    /// cell — i.e. how many effects [`Song::set_effect_columns`] would drop if the
+    /// effect-column count were reduced to `new_columns`. Pure: the song is not
+    /// modified. `new_columns` is clamped to at least 1.
+    pub fn effects_lost_if_reduced_to(&self, new_columns: usize) -> usize {
+        let keep = new_columns.max(1);
+        let mut lost = 0;
+        for channel in &self.patterns {
+            for pattern in channel {
+                for row in &pattern.rows {
+                    lost += row.effects.iter().skip(keep).filter(|e| e.is_some()).count();
+                }
+            }
+        }
+        lost
+    }
+
+    /// Resize every cell's effect slots to `columns` (clamped to at least 1) and
+    /// store the new [`Song::effect_columns`]. Growing pads cells with empty
+    /// (`None`) slots; shrinking truncates, dropping any effects in columns
+    /// `>= columns`. Returns the number of non-empty effects that were dropped (0
+    /// when growing or when the tail was already empty). Because reducing can lose
+    /// data, check the count first with [`Song::effects_lost_if_reduced_to`] and
+    /// only call this once the user has confirmed.
+    pub fn set_effect_columns(&mut self, columns: usize) -> usize {
+        let columns = columns.max(1);
+        let lost = self.effects_lost_if_reduced_to(columns);
+        self.effect_columns = columns;
+        for channel in &mut self.patterns {
+            for pattern in channel.iter_mut() {
+                for row in pattern.rows.iter_mut() {
+                    row.effects.resize(columns, None);
+                }
+            }
+        }
+        lost
     }
 }
 
@@ -762,5 +856,86 @@ mod tests {
             &[WAVE_MAX, WAVE_MAX, WAVE_MAX][..],
             "source must drive the output, not the stale data cache"
         );
+    }
+
+    #[test]
+    fn row_effect_slots_and_primary_effect() {
+        // A fresh row has no effect slots and reads empty in every column.
+        let empty = Row::default();
+        assert!(empty.effects.is_empty());
+        assert_eq!(empty.primary_effect(), None);
+        assert_eq!(empty.effect_at(3), None);
+
+        // `with_effect` places a single effect in column 0.
+        let row = Row::with_effect(EFFECT_BPM, 150);
+        assert_eq!(row.effects.len(), 1);
+        assert_eq!(row.primary_effect(), Some(Effect { kind: EFFECT_BPM, param: 150 }));
+        assert_eq!(row.effect_at(1), None);
+
+        // Setting a later column grows the vec and leaves earlier slots empty.
+        let mut row = Row::default();
+        row.set_effect(2, Some(Effect { kind: EFFECT_BREAK, param: 0 }));
+        assert_eq!(row.effects.len(), 3);
+        assert_eq!(row.effect_at(0), None);
+        assert_eq!(row.effect_at(2), Some(Effect { kind: EFFECT_BREAK, param: 0 }));
+        // Clearing a slot keeps it as an explicit empty column.
+        row.set_effect(2, None);
+        assert_eq!(row.effects.len(), 3);
+        assert_eq!(row.effect_at(2), None);
+    }
+
+    #[test]
+    fn effect_columns_grow_shrink_and_loss_count() {
+        let mut song = Song::new(Target::Th3V03);
+        assert_eq!(song.effect_columns, 1);
+        song.pattern_length = 2;
+        song.patterns = vec![
+            vec![Pattern::new(2)],
+            vec![Pattern::new(2)],
+            vec![Pattern::new(2)],
+        ];
+        // A column-0 and a column-2 effect on channel 0 row 0.
+        song.patterns[0][0].rows[0].set_effect(0, Some(Effect { kind: EFFECT_BPM, param: 130 }));
+        song.patterns[0][0].rows[0].set_effect(2, Some(Effect { kind: EFFECT_BREAK, param: 0 }));
+
+        // Growing to 3 pads every row; nothing is lost.
+        assert_eq!(song.set_effect_columns(3), 0);
+        assert_eq!(song.effect_columns, 3);
+        assert!(song
+            .patterns
+            .iter()
+            .flatten()
+            .flat_map(|p| &p.rows)
+            .all(|r| r.effects.len() == 3));
+
+        // Reducing to 2 would drop the column-2 effect (reported, not yet applied).
+        assert_eq!(song.effects_lost_if_reduced_to(2), 1);
+        // The report is pure: the data is still there.
+        assert_eq!(
+            song.patterns[0][0].rows[0].effect_at(2),
+            Some(Effect { kind: EFFECT_BREAK, param: 0 })
+        );
+
+        // Applying the shrink drops it and reports the same count.
+        assert_eq!(song.set_effect_columns(2), 1);
+        assert_eq!(song.effect_columns, 2);
+        assert!(song
+            .patterns
+            .iter()
+            .flatten()
+            .flat_map(|p| &p.rows)
+            .all(|r| r.effects.len() == 2));
+        assert_eq!(song.patterns[0][0].rows[0].effect_at(2), None);
+        // Column 0 survives.
+        assert_eq!(
+            song.patterns[0][0].rows[0].primary_effect(),
+            Some(Effect { kind: EFFECT_BPM, param: 130 })
+        );
+
+        // Reducing to 1 now loses nothing (column 1 is empty).
+        assert_eq!(song.effects_lost_if_reduced_to(1), 0);
+        // The 1-column minimum is enforced: 0 clamps to 1.
+        assert_eq!(song.set_effect_columns(0), 0);
+        assert_eq!(song.effect_columns, 1);
     }
 }

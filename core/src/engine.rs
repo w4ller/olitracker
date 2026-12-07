@@ -388,7 +388,7 @@ impl Engine {
             let Some(pat) = self.song.patterns.get(ch).and_then(|p| p.get(pat_idx)) else {
                 continue;
             };
-            let Some(cell) = pat.rows.get(self.row).copied() else {
+            let Some(cell) = pat.rows.get(self.row).cloned() else {
                 continue;
             };
             if let Some(note) = cell.note {
@@ -410,7 +410,9 @@ impl Engine {
                 self.channels[ch].volume = vol.min(15);
             }
         }
-        // TODO(fx): honor pattern break (0x0D) and BPM changes (0xF0) via the tempo table.
+        // TODO(fx): honor pattern break (0x0D) and BPM changes (0xF0) via the
+        // tempo table. As in the exporters, only column 0
+        // (`cell.primary_effect()`) would be read; extra columns are storage only.
         self.row_ticks_left = self
             .timing
             .samples_per_row_mode(self.song.bpm as u32, self.song.tempo_mode);

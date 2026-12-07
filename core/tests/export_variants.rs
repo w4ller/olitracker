@@ -43,6 +43,7 @@ fn demo_song(target: Target, tempo_mode: TempoMode) -> Song {
         bpm: 120,
         tempo_mode,
         pattern_length: 16,
+        effect_columns: 1,
         instruments: vec![ins],
         wavetables: vec![wavetable],
         samples: Vec::new(),

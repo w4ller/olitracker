@@ -68,6 +68,7 @@ fn demo_pcm_song(tempo_mode: TempoMode) -> Song {
         bpm: 120,
         tempo_mode,
         pattern_length: 16,
+        effect_columns: 1,
         instruments: vec![wave_ins, sample_ins],
         wavetables: vec![wavetable],
         samples: vec![sample],

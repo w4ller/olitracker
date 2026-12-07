@@ -12,18 +12,69 @@ use std::collections::BTreeMap;
 use crate::engine::Timing;
 use crate::freq;
 use crate::song::{
-    quantize_wavetable, resolved_sample_data, Song, Target, MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_MAX,
+    quantize_wavetable, resolved_sample_data, Song, Target, EFFECT_BREAK, EFFECT_BPM,
+    MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_MAX,
 };
 use crate::volume::VOLUME_TABLE;
 
 const RECORD_STRIDE: usize = 4;
 
 pub fn export(song: &Song) -> Result<Vec<u8>, String> {
+    export_bytes(song)
+}
+
+/// Variant dispatch used by both [`export`] and [`export_with_report`].
+fn export_bytes(song: &Song) -> Result<Vec<u8>, String> {
     match song.target {
         Target::Th3V03 => export_v03(song),
         Target::Th3V04 => export_v04(song),
         Target::Th3V05 => export_v05(song),
     }
+}
+
+/// A non-fatal summary of what [`export_with_report`] dropped. Purely advisory (a
+/// warning value, never an error): the model keeps all data; the exporter simply
+/// reads only column 0 and the target's allowed effects (decision 3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExportReport {
+    /// Non-empty effects in columns `>= 1` that the exporter ignored, because
+    /// those columns are storage/editor only today (decision 3).
+    pub ignored_extra_columns: usize,
+    /// Column-0 effects whose `kind` is not in the target's
+    /// [`crate::song::TargetProfile::allowed_effects`], so the exporter ignored
+    /// them. Break/BPM are allowed for every current target, so this is normally 0.
+    pub ignored_unsupported: usize,
+}
+
+/// Export plus an [`ExportReport`] describing effects that did not make it into
+/// the bytes (extra columns / unsupported kinds). The bytes are identical to
+/// [`export`]; the report is advisory and never turns a valid export into an error.
+pub fn export_with_report(song: &Song) -> Result<(Vec<u8>, ExportReport), String> {
+    let report = compute_effect_report(song);
+    let bin = export_bytes(song)?;
+    Ok((bin, report))
+}
+
+/// Count, over every stored cell (each pattern once, side-effect free), the
+/// effects the exporter ignores: non-empty columns `>= 1`, and column-0 effects
+/// whose kind is not in the target's allowed set. Deterministic.
+fn compute_effect_report(song: &Song) -> ExportReport {
+    let profile = song.target.profile();
+    let mut report = ExportReport::default();
+    for channel in &song.patterns {
+        for pattern in channel {
+            for row in &pattern.rows {
+                if let Some(e0) = row.primary_effect() {
+                    if !profile.allowed_effects.contains(&e0.kind) {
+                        report.ignored_unsupported += 1;
+                    }
+                }
+                report.ignored_extra_columns +=
+                    row.effects.iter().skip(1).filter(|e| e.is_some()).count();
+            }
+        }
+    }
+    report
 }
 
 fn write16be(out: &mut Vec<u8>, v: u16) {
@@ -141,12 +192,14 @@ fn build_tempo_table(song: &Song) -> Vec<TempoEvent> {
             for ch in 0..3 {
                 let pat = &song.patterns[ch][order[ch] as usize];
                 let Some(cell) = pat.rows.get(row) else { continue };
-                if cell.effect == Some(0x0D) {
+                let effect = cell.primary_effect();
+                if effect.map(|e| e.kind) == Some(EFFECT_BREAK) {
                     break_found = true;
                 }
-                if ch == 0 && cell.effect == Some(0xF0) {
-                    if let Some(v) = cell.effect_value {
-                        if (1..=255).contains(&v) {
+                if ch == 0 {
+                    if let Some(e) = effect {
+                        if e.kind == EFFECT_BPM && (1..=255).contains(&e.param) {
+                            let v = e.param;
                             let spr =
                                 timing.samples_per_row_mode(v as u32, song.tempo_mode) as u16;
                             if absolute == 0 {
@@ -205,7 +258,7 @@ fn encode_pattern(
     let vol_pos = |v: u8| used_volumes.iter().position(|&x| x == v).unwrap_or(0);
 
     for row in 0..len {
-        let cell = pat.rows.get(row).copied().unwrap_or_default();
+        let cell = pat.rows.get(row).cloned().unwrap_or_default();
         pd.explicit_rows[row] = cell.note.is_some();
         if let Some(n) = cell.note {
             if n <= NOTE_PAUSE {
@@ -220,7 +273,7 @@ fn encode_pattern(
         if let Some(v) = cell.volume {
             cur_vol = v.min(15);
         }
-        if cell.effect == Some(0x0D) {
+        if cell.primary_effect().map(|e| e.kind) == Some(EFFECT_BREAK) {
             pd.break_flags[row] = true;
         }
         let base = row * RECORD_STRIDE;
@@ -529,9 +582,9 @@ fn encode_pattern_v04(
     let vol_pos = |v: u8| used_volumes.iter().position(|&x| x == v).unwrap_or(0);
 
     for row in 0..len {
-        let cell = pat.rows.get(row).copied().unwrap_or_default();
+        let cell = pat.rows.get(row).cloned().unwrap_or_default();
         pd.explicit_rows[row] = cell.note.is_some();
-        if cell.effect == Some(0x0D) {
+        if cell.primary_effect().map(|e| e.kind) == Some(EFFECT_BREAK) {
             pd.break_flags[row] = true;
         }
         let base = row * RECORD_STRIDE;
@@ -761,9 +814,9 @@ fn encode_pattern_v05(
     let note_pos = |n: u8| used_notes.iter().position(|&x| x == n).unwrap_or(0);
 
     for row in 0..len {
-        let cell = pat.rows.get(row).copied().unwrap_or_default();
+        let cell = pat.rows.get(row).cloned().unwrap_or_default();
         pd.explicit_rows[row] = cell.note.is_some();
-        if cell.effect == Some(0x0D) {
+        if cell.primary_effect().map(|e| e.kind) == Some(EFFECT_BREAK) {
             pd.break_flags[row] = true;
         }
         if let Some(n) = cell.note {
