@@ -18,9 +18,14 @@ fn demo_song() -> Song {
     for w in wave.iter_mut().skip(WAVE_LEN / 2) {
         *w = WAVE_MAX;
     }
+    let wavetable = Wavetable {
+        name: "square".into(),
+        data: Box::new(wave),
+    };
     let ins = Instrument {
         name: "square".into(),
-        data: InstrumentData::Wavetable(Box::new(wave)),
+        source: InstrumentSource::Wavetable(0),
+        volume: 15,
     };
 
     let mut p0 = Pattern::new(16);
@@ -44,6 +49,8 @@ fn demo_song() -> Song {
         tempo_mode: TempoMode::Legacy,
         pattern_length: 16,
         instruments: vec![ins],
+        wavetables: vec![wavetable],
+        samples: Vec::new(),
         patterns: vec![vec![p0], vec![p1], vec![p2]],
         orders: vec![[0, 0, 0]],
     }

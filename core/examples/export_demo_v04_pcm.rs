@@ -18,7 +18,7 @@ use olitracker_core::th3;
 /// A short deterministic decaying tone, quantized to the DAC range 0..=21.
 ///
 /// Centered at 10.5 with a linear decay envelope and 4 sine cycles across the
-/// sample. Used as a PCM sample (`InstrumentData::Sample`) on channel 2.
+/// sample. Used as a PCM sample (`InstrumentSource::Sample`) on channel 2.
 fn decaying_tone(len: usize) -> Vec<u8> {
     let mut data = Vec::with_capacity(len);
     for i in 0..len {
@@ -38,16 +38,24 @@ fn demo_pcm_song(tempo_mode: TempoMode) -> Song {
     for w in wave.iter_mut().skip(WAVE_LEN / 2) {
         *w = WAVE_MAX;
     }
+    let wavetable = Wavetable {
+        name: "square".into(),
+        data: Box::new(wave),
+    };
+    let sample = Sample {
+        name: "tone".into(),
+        data: decaying_tone(64),
+        loop_start: None,
+    };
     let wave_ins = Instrument {
         name: "square".into(),
-        data: InstrumentData::Wavetable(Box::new(wave)),
+        source: InstrumentSource::Wavetable(0),
+        volume: 15,
     };
     let sample_ins = Instrument {
         name: "tone".into(),
-        data: InstrumentData::Sample(SampleData {
-            data: decaying_tone(64),
-            loop_start: None,
-        }),
+        source: InstrumentSource::Sample(0),
+        volume: 15,
     };
 
     let mut p0 = Pattern::new(16);
@@ -75,6 +83,8 @@ fn demo_pcm_song(tempo_mode: TempoMode) -> Song {
         tempo_mode,
         pattern_length: 16,
         instruments: vec![wave_ins, sample_ins],
+        wavetables: vec![wavetable],
+        samples: vec![sample],
         patterns: vec![vec![p0], vec![p1], vec![p2]],
         orders: vec![[0, 0, 0]],
     }
