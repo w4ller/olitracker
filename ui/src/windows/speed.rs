@@ -25,7 +25,14 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
                 ui.selectable_value(&mut app.song.target, Target::Th3V05, "TH3 0x05 (3ch simple)");
             });
 
-        ui.add(egui::DragValue::new(&mut app.song.bpm).clamp_range(32..=255).prefix("BPM "));
+        let bpm_resp = ui.add(
+            egui::DragValue::new(&mut app.song.bpm)
+                .clamp_range(32..=255)
+                .prefix("BPM "),
+        );
+        // Enter/Escape inside the BPM field drops its focus so the tracker
+        // shortcuts work again immediately.
+        let _ = super::blur_on_enter_esc(ui.ctx(), &bpm_resp);
 
         // The player's real tempo differs slightly from the requested BPM because
         // it advances rows by the exact integer samples-per-row stored in the
@@ -58,6 +65,12 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         // `.changed()` would truncate the tail at intermediate values (typing "3"
         // on the way to "32" would drop everything past row 3).
         app.pattern_len_edit = len;
+        // Enter/Escape while editing the field commits the deferred length and
+        // drops focus (so shortcuts work again); drag-release / focus-loss commit
+        // too. `commit_pattern_length` is idempotent, so a double call is harmless.
+        if super::blur_on_enter_esc(ui.ctx(), &resp) {
+            app.commit_pattern_length(len);
+        }
         if resp.drag_stopped() || resp.lost_focus() {
             app.commit_pattern_length(len);
         }

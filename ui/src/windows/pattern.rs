@@ -414,6 +414,10 @@ fn pattern_grid(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
                                 egui::Label::new(rt).selectable(false).sense(egui::Sense::click()),
                             );
                             if resp.clicked() {
+                                // Clicking into the grid clears any text/DragValue
+                                // focus (BPM, pattern length, …) so the tracker
+                                // shortcuts work immediately.
+                                super::surrender_focus(ui.ctx());
                                 let extend = ui.input(|i| i.modifiers.shift);
                                 app.focus = EditFocus::Pattern;
                                 app.set_cursor(row, field_index, extend);

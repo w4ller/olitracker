@@ -133,3 +133,33 @@ pub(crate) fn take_note(ctx: &egui::Context) -> Option<u8> {
     None
 }
 
+/// Surrender egui keyboard focus from whatever widget currently holds it. Used
+/// when the user clicks into the Pattern/Orders grid (so after editing the BPM,
+/// pattern length or any field, the tracker shortcuts work immediately) and when
+/// a field is finished with Enter/Escape.
+pub(crate) fn surrender_focus(ctx: &egui::Context) {
+    ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+}
+
+/// If `resp` holds keyboard focus and Enter or Escape was pressed this frame,
+/// surrender the focus so keyboard shortcuts work again. Gated by the pure
+/// [`crate::app::should_blur_on_key`] predicate.
+pub(crate) fn blur_on_enter_esc(ctx: &egui::Context, resp: &egui::Response) -> bool {
+    let (enter, escape) = ctx.input(|i| {
+        (
+            i.key_pressed(egui::Key::Enter),
+            i.key_pressed(egui::Key::Escape),
+        )
+    });
+    if crate::app::should_blur_on_key(resp.has_focus(), enter, escape) {
+        surrender_focus(ctx);
+        true
+    } else {
+        false
+    }
+}
+

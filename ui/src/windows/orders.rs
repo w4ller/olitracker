@@ -84,6 +84,7 @@ pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
                                 .sense(egui::Sense::click()),
                         );
                         if ord_resp.clicked() {
+                            super::surrender_focus(ui.ctx());
                             app.focus = EditFocus::Orders;
                             app.select_order(o);
                         }
@@ -101,6 +102,7 @@ pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
                                 egui::Label::new(rt).selectable(false).sense(egui::Sense::click()),
                             );
                             if resp.clicked() {
+                                super::surrender_focus(ui.ctx());
                                 app.focus = EditFocus::Orders;
                                 app.order_cursor = (o, ch);
                                 app.select_order(o);

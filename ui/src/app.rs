@@ -1487,6 +1487,14 @@ pub fn pattern_captures_tab(
     edit_mode && pattern_active && !text_field_focused && !dialog_open
 }
 
+/// Whether a focused field should release keyboard focus this frame. True only when
+/// the field currently holds focus and the user pressed Enter or Escape — the gate
+/// used by [`crate::windows::blur_on_enter_esc`] so tracker shortcuts resume right
+/// after finishing BPM, pattern-length or any other field.
+pub fn should_blur_on_key(focused: bool, enter: bool, escape: bool) -> bool {
+    focused && (enter || escape)
+}
+
 /// Cancel egui's pending Tab focus move for the current frame.
 ///
 /// egui 0.27 resolves the Tab focus direction in `begin_pass` (before `update`
@@ -2139,6 +2147,19 @@ mod tests {
         app.request_effect_columns(1);
         assert!(app.confirm.is_none(), "empty column 1 shrink is lossless");
         assert_eq!(app.song.effect_columns, 1);
+    }
+
+    #[test]
+    fn blur_on_key_gating() {
+        use super::should_blur_on_key as b;
+        // A focused field blurs on Enter or Escape.
+        assert!(b(true, true, false));
+        assert!(b(true, false, true));
+        assert!(b(true, true, true));
+        // An unfocused field never blurs, and no key press never blurs.
+        assert!(!b(false, true, false));
+        assert!(!b(false, false, true));
+        assert!(!b(true, false, false));
     }
 
     #[test]
