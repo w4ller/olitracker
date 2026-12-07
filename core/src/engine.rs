@@ -233,6 +233,25 @@ impl Engine {
     /// callback; `loop_playback` wraps to order 0 at the end of the last order
     /// instead of stopping.
     pub fn new(song: Arc<Song>, host_rate: u32, loop_playback: bool) -> Self {
+        Self::with_start(song, host_rate, loop_playback, 0, 0)
+    }
+
+    /// Like [`Engine::new`] but begins playback at `(start_order, start_row)`
+    /// instead of `(0, 0)`, for "play from cursor" / "play from order start".
+    ///
+    /// The start position is clamped into range (an out-of-range order/row falls
+    /// back to the first order/row) so an edited song can never index out of
+    /// bounds. Playback starts at exactly that cell: previous rows are **not**
+    /// scanned/replayed, matching a tracker's "from here" audition. This only sets
+    /// the engine's initial cursor; it does not touch the song, the exporters or
+    /// the TH3 byte layout, so committed `.bin`/snapshots are unchanged.
+    pub fn with_start(
+        song: Arc<Song>,
+        host_rate: u32,
+        loop_playback: bool,
+        start_order: usize,
+        start_row: usize,
+    ) -> Self {
         let timing = Timing::for_target(song.target);
         let freq_table = match song.target {
             Target::Th3V03 => freq::generate_freq_table(freq::REF_NOTE, freq::REF_V03),
@@ -257,6 +276,13 @@ impl Engine {
             .iter()
             .map(|s| resolved_sample_data(s, &profile, pcm_rate).into_owned())
             .collect();
+        // Clamp the requested start into the song's actual bounds.
+        let order = if song.orders.is_empty() {
+            0
+        } else {
+            start_order.min(song.orders.len() - 1)
+        };
+        let row = start_row.min(song.pattern_length.saturating_sub(1));
         Engine {
             song,
             timing,
@@ -265,15 +291,15 @@ impl Engine {
             wave_tables,
             samples,
             channels: [Channel::default(); 3],
-            order: 0,
-            row: 0,
+            order,
+            row,
             row_ticks_left: 0,
             cycle_acc: 0.0,
             dac: 0,
             finished: false,
             loop_playback,
-            cur_order: 0,
-            cur_row: 0,
+            cur_order: order,
+            cur_row: row,
         }
     }
 
@@ -463,5 +489,24 @@ mod tests {
         // Playback has advanced past row 0 at least once.
         let (order, row) = engine.position();
         assert!(order > 0 || row > 0, "position did not advance: {order}:{row}");
+    }
+
+    #[test]
+    fn with_start_begins_at_requested_position_and_clamps() {
+        let mut song = Song::new(Target::Th3V03);
+        song.orders = vec![[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+        // In-range start is honored exactly (no scan-back).
+        let engine = Engine::with_start(Arc::new(song.clone()), 44_100, true, 2, 5);
+        assert_eq!(engine.position(), (2, 5));
+        // Out-of-range order/row are clamped into bounds rather than panicking.
+        let clamped = Engine::with_start(Arc::new(song), 44_100, true, 99, 999);
+        assert_eq!(clamped.position(), (2, 63)); // last order, last row
+        // `new` is equivalent to starting at (0, 0).
+        let fresh = Engine::new(
+            Arc::new(Song::new(Target::Th3V03)),
+            44_100,
+            true,
+        );
+        assert_eq!(fresh.position(), (0, 0));
     }
 }

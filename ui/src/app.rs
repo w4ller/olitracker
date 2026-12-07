@@ -983,10 +983,28 @@ impl OliTrackerApp {
 
     // --- Audio (unchanged from milestone 2) -------------------------------
 
-    /// Snapshot the song into an `Arc` and start a looping cpal stream whose
-    /// callback owns the [`Engine`]. Any previous stream is dropped first, so
-    /// pressing Play while playing simply restarts preview.
+    /// Play from the very start of the song (order 0, row 0). Same as the Play
+    /// button and the Enter toggle.
     pub fn start_playback(&mut self) {
+        self.start_playback_at(0, 0);
+    }
+
+    /// Play from the pattern cursor: the shown order and the cursor row.
+    pub fn play_from_cursor(&mut self) {
+        let row = self.cursor.row;
+        self.start_playback_at(self.current_order, row);
+    }
+
+    /// Play from the first row of the order shown in the pattern window.
+    pub fn play_from_order_start(&mut self) {
+        self.start_playback_at(self.current_order, 0);
+    }
+
+    /// Snapshot the song into an `Arc` and start a looping cpal stream whose
+    /// callback owns the [`Engine`], beginning at `(start_order, start_row)`. Any
+    /// previous stream is dropped first, so pressing Play while playing simply
+    /// restarts preview at the new position.
+    fn start_playback_at(&mut self, start_order: usize, start_row: usize) {
         self.stream = None;
         self.audio_error = None;
 
@@ -1010,8 +1028,15 @@ impl OliTrackerApp {
         let config = supported.config();
         let channels = (config.channels as usize).max(1);
         // Run the engine at the device rate; per-variant timing constants still
-        // come from `Timing::for_target`.
-        let engine = Engine::new(Arc::new(self.song.clone()), config.sample_rate.0, true);
+        // come from `Timing::for_target`. Start at the requested cell so
+        // "play from cursor"/"play from order start" begin where the user asked.
+        let engine = Engine::with_start(
+            Arc::new(self.song.clone()),
+            config.sample_rate.0,
+            true,
+            start_order,
+            start_row,
+        );
         // Shared playhead the audio callback keeps up to date for the editor.
         let playhead = Arc::clone(&self.playhead);
         self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);

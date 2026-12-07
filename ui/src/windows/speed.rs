@@ -66,6 +66,20 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         if ui.button("Play").clicked() {
             app.start_playback();
         }
+        if ui
+            .button("Play here")
+            .on_hover_text("Play from the pattern cursor (shown order + cursor row).")
+            .clicked()
+        {
+            app.play_from_cursor();
+        }
+        if ui
+            .button("Play order")
+            .on_hover_text("Play from the first row of the order shown in the pattern window.")
+            .clicked()
+        {
+            app.play_from_order_start();
+        }
         if ui.button("Stop").clicked() {
             app.stop_playback();
         }
