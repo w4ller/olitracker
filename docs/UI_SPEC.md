@@ -1,0 +1,132 @@
+# UI specification
+
+egui/eframe frontend for olitracker. Fixed Furnace-like panels (no docking for
+now, decision 14). The model is `olitracker_core::song`; export is
+`olitracker_core::th3`. `core` stays headless and std-only.
+
+## Conventions
+
+- Notes are shown as musical names: `C-3`..`B-8`, `OFF` for note-off. They are
+  stored/edited as names, never as TH3 frequency counters (decision 16).
+- A cell field that is `None` is empty/inherited. The editor displays the
+  resolved/inherited value greyed, and an explicitly set value normally. There
+  are no separate "set" flags (decision 3).
+- Columns unsupported by the current target are greyed but never cleared
+  (decision 4). The set of supported columns comes from `TargetProfile`
+  (decision 11).
+- Undo/redo is snapshot-based at the song level (decision 13).
+- Keyboard is primary: arrow keys move, letters enter notes, Tab/shift-Tab move
+  across columns, Enter commits, Esc cancels.
+
+## Top menu
+
+- **Purpose:** global actions.
+- **Data read/written:** current song, save/load paths, audio stream.
+- **Actions:**
+  - *File:* New, Open `.olt`, Save, Save As, Export (opens the Export popup),
+    Quit.
+  - *Edit:* Undo, Redo, Cut/Copy/Paste (cell and block), Select All.
+  - *Settings:* shortcuts, theme, font, audio device, row highlight (added last,
+    decision 15).
+  - *Window:* show/hide each window; reset layout.
+  - *Help:* About, TH3 format link, variant→player matrix link.
+- **Not copied from Furnace:** file-format auto-update dialogs and the multi
+  format "save as module" matrix (we have exactly one format: `.olt`).
+
+## Orders window
+
+- **Purpose:** arrange patterns per channel per order.
+- **Data read/written:** `song.orders` — one column per channel, one pattern
+  index per channel (decision 5).
+- **Actions:** add/remove/reorder orders, edit a pattern index (digits), insert a
+  new pattern, play from order. Channel count comes from the target profile
+  (decision 11).
+- **Not copied from Furnace:** per-order tempo/name columns and multiple
+  subsongs (out of scope).
+
+## Pattern window
+
+- **Purpose:** edit the song grid.
+- **Data read/written:** `song.patterns`, `song.pattern_length` (1..256, global,
+  decision 6), `song.effect_columns` (default 1). Each cell: note, instrument,
+  volume, and `effect_columns` effects (type + parameter), each field `Option`
+  (`None` = empty/inherited, decision 3).
+- **Actions:** cursor navigation; note/instrument/volume/effect entry; `OFF` /
+  empty; row/block select, copy, paste, delete; insert/delete rows (global
+  length); column greying driven by the target profile; play-from-cursor.
+- **Not copied from Furnace:** multiple effect columns as a first-class export
+  feature — the editor can hold more than one (`effect_columns`), but the
+  engine and exporters read only the first column until effect ID 0x06+ is
+  ratified (decision 3, decision 7).
+
+## Instruments / Wavetables / Samples lists
+
+- **Purpose:** navigate the three flat named lists (decision 2).
+- **Data read/written:** `song.instruments`, `song.wavetables`, `song.samples`
+  (names only here).
+- **Actions:** select, add, duplicate, delete, rename, reorder (IDs are indices,
+  so reorder rewrites references). Double-click opens the corresponding editor.
+- **Not copied from Furnace:** folders/tags, macro envelopes, per-instrument
+  "amiga" flags — our instrument is just a reference + a fixed volume.
+
+## Instrument editor
+
+- **Purpose:** edit one instrument.
+- **Data read/written:** `Instrument { name, source, volume }`.
+- **Actions:** rename; pick source type (wavetable vs sample) and index; set the
+  fixed volume (a **default applied when a note is entered**; it never
+  multiplies or gates the cell volume — decision 1, Q3); preview the current
+  note.
+- **Not copied from Furnace:** macros, envelopes, arpeggio tables, FM/other
+  chip parameters.
+
+## Wavetable editor
+
+- **Purpose:** edit one wavetable.
+- **Data read/written:** `Wavetable { name, points }` — variable length/
+  resolution, editor starts at 256 points. Points are stored at **source
+  resolution** (e.g. `u16` normalized, or `u8` 0..=255 plus an explicit
+  resolution/max field), **not** pre-quantized to 0..=21 (decision 8).
+  `quantize_wavetable(points, target)` yields the exported 256 × 0..=21 and
+  feeds the preview too (decision 10).
+- **Actions:** freehand draw; presets (sine, saw, square, tri); WAV import;
+  zoom/pan; preview of the quantized result for the current target.
+- **Not copied from Furnace:** chip-specific wavetable packing and the hex-only
+  view — we offer both draw and an optional numeric/hex view.
+
+## Sample editor
+
+- **Purpose:** edit one sample.
+- **Data read/written:** `Sample { name, data, source, loop_start }`.
+  `source: Option<SourcePcm>` keeps the full-resolution mono data from WAV
+  import; when `Some` it is authoritative and `data` is a derived cache
+  produced by `quantize_sample(source, target)`; `None` only for legacy/demo
+  data where `data` is authoritative (decision 9).
+- **Actions:** WAV import (mono, resampled to the target rate); trim; loop start
+  (optional, forward only); preview the quantized result; show original vs
+  quantized waveform.
+- **Not copied from Furnace:** bit-depth/resample dialogs that mutate the source
+  in place — we keep the source and quantize as a derived view.
+
+## Speed / BPM + pattern length panel
+
+- **Purpose:** song-wide tempo and length.
+- **Data read/written:** `song.bpm`, `song.rows_per_beat`, `song.tempo_mode`
+  (Legacy/Exact), `song.pattern_length`; reads `Timing::effective_bpm_at` for
+  the "player ≈ BPM" label (which derives from the exact integer stored in the
+  bin, not the requested BPM).
+- **Actions:** set BPM, rows-per-beat, tempo mode, pattern length (with a real
+  resize that preserves data). No "speed" control (decision 7).
+- **Not copied from Furnace:** per-order speed/tempo and multiple timing
+  "clocks" — there is one global tempo and one global length.
+
+## Export popup
+
+- **Purpose:** write a TH3 `.bin`.
+- **Data read/written:** reads the song; writes one `.bin` per target; shows a
+  summary (used wavetables/samples, size) and the warnings from the exporter
+  (e.g. "0x05: volumes ignored in N cells", decision 4).
+- **Actions:** pick target, pick tempo mode, export, show size + warnings, reveal
+  the file.
+- **Not copied from Furnace:** the multi-format/streaming export queue — this is
+  a single TH3 export per target with a plain summary.
