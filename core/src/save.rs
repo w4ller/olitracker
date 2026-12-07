@@ -31,11 +31,11 @@
 //! # Numeric fields
 //!
 //! Numeric fields are upper-case hex unless noted otherwise: cell instrument and
-//! volume, `[instrument]` `volume` (4-bit, `$0..$F`), effect kind and param,
-//! `[orders]` pattern indices, and `[pattern <ch> <idx>]` indices. Written in
-//! decimal are wavetable `width`/`height`/`points`, sample `data`/`source` lists
-//! (and their `rate_hz`), `loop_start`, instrument `source` indices, and the
-//! `[song]` scalars (`bpm`, `rows_per_beat`, `pattern_length`, `effect_columns`,
+//! volume, `[instrument]` `volume` (4-bit, `$0..$F`) and `source` index, effect
+//! kind and param, `[orders]` pattern indices, and `[pattern <ch> <idx>]`
+//! indices. Written in decimal are wavetable `width`/`height`/`points`, sample
+//! `data`/`source` lists (and their `rate_hz`), `loop_start`, and the `[song]`
+//! scalars (`bpm`, `rows_per_beat`, `pattern_length`, `effect_columns`,
 //! `channels`).
 
 use std::fmt;
@@ -154,9 +154,10 @@ pub fn save_to_string(song: &Song) -> String {
     let mut out = String::new();
     out.push_str(&format!("{MAGIC} {VERSION}\n"));
     out.push_str("# olitracker project file. '#' starts a comment; blank lines are ignored.\n");
-    out.push_str("# Numeric fields are uppercase hex unless noted; cell instrument/volume,\n");
-    out.push_str("# instrument volume (4-bit $0..$F), effect kind/param, orders and pattern\n");
-    out.push_str("# indices are hex; wavetable points and sample data/source lists are decimal.\n");
+    out.push_str("# Numeric fields are uppercase hex unless noted. Hex: cell instrument/volume,\n");
+    out.push_str("# instrument volume (4-bit $0..$F) and source index, effect kind/param, orders,\n");
+    out.push_str("# pattern indices. Decimal: bpm, rows_per_beat, pattern_length, effect_columns,\n");
+    out.push_str("# channels, wavetable width/height/points, sample loop_start/rate_hz/data/source.\n");
 
     // Song.
     out.push_str("[song]\n");
@@ -213,8 +214,8 @@ pub fn save_to_string(song: &Song) -> String {
         out.push_str("[instrument]\n");
         out.push_str(&format!("name {}\n", ins.name));
         match ins.source {
-            InstrumentSource::Wavetable(i) => out.push_str(&format!("source wavetable {i}\n")),
-            InstrumentSource::Sample(i) => out.push_str(&format!("source sample {i}\n")),
+            InstrumentSource::Wavetable(i) => out.push_str(&format!("source wavetable {i:X}\n")),
+            InstrumentSource::Sample(i) => out.push_str(&format!("source sample {i:X}\n")),
         }
         out.push_str(&format!("volume {:02X}\n", ins.volume));
         out.push('\n');
@@ -774,8 +775,8 @@ impl Parser {
                 let idx_tok = toks
                     .next()
                     .ok_or_else(|| SaveError::new(line_no, "instrument source needs an index"))?;
-                let index: usize = idx_tok.parse().map_err(|_| {
-                    SaveError::new(line_no, format!("invalid source index `{idx_tok}`"))
+                let index: usize = usize::from_str_radix(idx_tok, 16).map_err(|_| {
+                    SaveError::new(line_no, format!("invalid source index `{idx_tok}` (hex)"))
                 })?;
                 b.source = Some(match kind.to_ascii_lowercase().as_str() {
                     "wavetable" | "wave" => InstrumentSource::Wavetable(index),

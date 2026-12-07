@@ -323,6 +323,51 @@ fn order_values_and_pattern_indices_are_hex_and_round_trip() {
     assert_eq!(loaded.patterns[0].len(), 11);
 }
 
+#[test]
+fn instrument_source_indices_are_hex_and_round_trip() {
+    // 12 wavetables/samples so source index 11 (0x0B) needs a hex digit.
+    let wavetables: Vec<Wavetable> = (0..12).map(|_| square_wave()).collect();
+    let samples: Vec<Sample> = (0..12)
+        .map(|k| Sample {
+            name: format!("s{k}"),
+            data: vec![0, 5],
+            source: None,
+            loop_start: None,
+        })
+        .collect();
+    let ins_wave = Instrument {
+        name: "w".into(),
+        source: InstrumentSource::Wavetable(11),
+        volume: 15,
+    };
+    let ins_sample = Instrument {
+        name: "s".into(),
+        source: InstrumentSource::Sample(11),
+        volume: 15,
+    };
+    let song = Song {
+        name: "hex3".into(),
+        author: String::new(),
+        target: Target::Th3V03,
+        bpm: 120,
+        rows_per_beat: 4,
+        tempo_mode: TempoMode::Legacy,
+        pattern_length: 1,
+        effect_columns: 1,
+        instruments: vec![ins_wave, ins_sample],
+        wavetables,
+        samples,
+        patterns: vec![vec![Pattern::new(1)], vec![Pattern::new(1)], vec![Pattern::new(1)]],
+        orders: vec![[0, 0, 0]],
+    };
+    let text = save_to_string(&song);
+    assert!(text.contains("source wavetable B"), "wavetable index must be hex:\n{text}");
+    assert!(text.contains("source sample B"), "sample index must be hex:\n{text}");
+    let loaded = load_from_str(&text).expect("load");
+    assert_eq!(loaded.instruments[0].source, InstrumentSource::Wavetable(11));
+    assert_eq!(loaded.instruments[1].source, InstrumentSource::Sample(11));
+}
+
 /// Demo song mirroring `examples/export_demo_variants.rs` (square wavetable only).
 fn demo_song(target: Target, tempo_mode: TempoMode) -> Song {
     let wave = square_wave();

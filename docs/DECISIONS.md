@@ -207,16 +207,16 @@ byte-identical.
     instruments, wavetables, samples included). `EXPORT` stays as-is and contains
     only what the song uses.
 
-    **Numeric conventions.** Numeric fields are upper-case hex unless noted
-    otherwise: the cell instrument and volume bytes, `[instrument]` `volume`,
-    effect kind and param, `[orders]` pattern indices, and the `[pattern <ch>
-    <idx>]` indices. Written in **decimal** are the wavetable
-    `width`/`height`/`points`, the sample `data` and `source` lists (and their
-    `rate_hz`), `loop_start`, instrument `source` indices, and the `[song]`
-    scalars (`bpm`, `rows_per_beat`, `pattern_length`, `effect_columns`,
-    `channels`). **Volume is 4-bit (`$0`..`$F`).** Future importer note: Furnace
-    per-cell volume `$00..$FF` maps to this 4-bit volume by taking the high
-    nibble (`v >> 4`).
+    **Numeric conventions.** Every index the editor shows is hex: the cell
+    instrument and volume bytes, `[instrument]` `volume` and `source` index
+    (wavetable/sample N), effect kind and param, `[orders]` pattern indices, and
+    the `[pattern <ch> <idx>]` indices. Written in **decimal** are the scalar
+    counts/timing and raw data: the wavetable `width`/`height`/`points`, the
+    sample `data` and `source` lists (and their `rate_hz`), `loop_start`, and the
+    `[song]` scalars (`bpm`, `rows_per_beat`, `pattern_length`,
+    `effect_columns`, `channels`). **Volume is 4-bit (`$0`..`$F`).** Future
+    importer note: Furnace per-cell volume `$00..$FF` maps to this 4-bit volume
+    by taking the high nibble (`v >> 4`).
 
 ## Assets
 
