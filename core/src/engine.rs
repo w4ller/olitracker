@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use crate::freq;
-use crate::song::{Song, Target, TempoMode, NOTE_PAUSE};
+use crate::song::{quantize_wavetable, Song, Target, TempoMode, NOTE_PAUSE, WAVE_LEN};
 use crate::volume::VOLUME_TABLE;
 
 /// Per-variant timing profile. Two independent cycle numbers live here and must
@@ -191,6 +191,10 @@ pub struct Engine {
     timing: Timing,
     host_rate: u32,
     freq_table: [u16; 97],
+    /// Per-wavetable quantized 256-cell preview data, computed once via
+    /// [`quantize_wavetable`] so preview equals export and the DAC tick loop stays
+    /// allocation- and math-free. Indexed by wavetable index.
+    wave_tables: Vec<[u8; WAVE_LEN]>,
     channels: [Channel; 3],
     order: usize,
     row: usize,
@@ -213,11 +217,21 @@ impl Engine {
             Target::Th3V04 => freq::generate_freq_table(freq::REF_NOTE, freq::REF_V04),
             Target::Th3V05 => freq::generate_freq_table(freq::REF_NOTE, freq::REF_V05),
         };
+        // Quantize every wavetable once (the same `quantize_wavetable` the
+        // exporters use) so the audio preview matches the exported bytes; the DAC
+        // tick loop then just indexes this cache.
+        let profile = song.target.profile();
+        let wave_tables: Vec<[u8; WAVE_LEN]> = song
+            .wavetables
+            .iter()
+            .map(|w| quantize_wavetable(w, &profile))
+            .collect();
         Engine {
             song,
             timing,
             host_rate,
             freq_table,
+            wave_tables,
             channels: [Channel::default(); 3],
             order: 0,
             row: 0,
@@ -279,7 +293,8 @@ impl Engine {
         let ch2_pcm = self.ch2_is_pcm();
         for ch in 0..3 {
             let is_pcm = ch == 2 && ch2_pcm;
-            let amp = Self::channel_amplitude(&self.song, &mut self.channels[ch], is_pcm);
+            let amp =
+                Self::channel_amplitude(&self.song, &self.wave_tables, &mut self.channels[ch], is_pcm);
             let vol = self.channels[ch].volume.min(15) as usize;
             mix += VOLUME_TABLE[vol][amp as usize] as u16;
         }
@@ -287,7 +302,12 @@ impl Engine {
         self.dac = mix.min(63) as u8;
     }
 
-    fn channel_amplitude(song: &Song, c: &mut Channel, is_pcm: bool) -> u8 {
+    fn channel_amplitude(
+        song: &Song,
+        waves: &[[u8; WAVE_LEN]],
+        c: &mut Channel,
+        is_pcm: bool,
+    ) -> u8 {
         if is_pcm {
             c.pcm_pos = c.pcm_pos.wrapping_add(c.pcm_inc);
             let idx = (c.pcm_pos >> 16) as usize;
@@ -301,8 +321,13 @@ impl Engine {
         } else {
             c.phase = c.phase.wrapping_add(c.freq);
             let idx = (c.phase >> 8) as usize;
-            if let Some(w) = song.wavetable_of(c.instrument) {
-                return w.data[idx].min(crate::song::WAVE_MAX);
+            // Index the pre-quantized preview cache (computed once with
+            // `quantize_wavetable`, so preview == export). Values are already in
+            // 0..=per_channel_max, no further clamp needed.
+            if let Some(widx) = song.wavetable_index_of(c.instrument) {
+                if let Some(wave) = waves.get(widx) {
+                    return wave[idx];
+                }
             }
             0
         }

@@ -182,15 +182,112 @@ impl Pattern {
     }
 }
 
-/// A wavetable: a 256-byte waveform stored at DAC-native resolution (0..=21).
+/// A wavetable: `width` source-resolution points, each in `0..=height`.
 ///
-/// Step 3 keeps the wavetable data exactly as before; source-resolution points
-/// and `quantize_wavetable` are introduced in a later step. Instruments
-/// reference wavetables by index.
+/// Points are stored at **source resolution**, not pre-quantized to the 6-bit DAC
+/// range. `height` is the amplitude resolution: a point value runs `0..=height`,
+/// so the default/standard table (height 21) stores DAC-native `0..=21` values,
+/// identical to the historical representation. The editor may use any `width`
+/// and `height`; [`quantize_wavetable`] resamples the width to the fixed 256
+/// export/preview resolution and rescales the height to the target's per-channel
+/// DAC maximum (decision 8), for **both** preview and export (decision 10).
+///
+/// Invariant: `points.len() == width` and every point is `<= height`, enforced by
+/// [`Wavetable::new`]. Instruments reference wavetables by index.
 #[derive(Clone, Debug)]
 pub struct Wavetable {
     pub name: String,
-    pub data: Box<[u8; WAVE_LEN]>,
+    /// Number of source points (equal to `points.len()`).
+    pub width: usize,
+    /// Amplitude resolution: every point is in `0..=height` (standard = 21).
+    pub height: u16,
+    /// Source-resolution points, each `0..=height`; length == `width`.
+    pub points: Vec<u16>,
+}
+
+impl Wavetable {
+    /// Standard DAC-native height: `0..=21`, i.e. [`WAVE_MAX`] amplitude steps per
+    /// channel (the default/standard wavetable resolution).
+    pub const STANDARD_HEIGHT: u16 = WAVE_MAX as u16;
+
+    /// Construct a wavetable, validating the invariant `points.len() == width`
+    /// and that every point is within `0..=height`. Returns `Err` when either is
+    /// violated (never panics on user input).
+    pub fn new(
+        name: impl Into<String>,
+        width: usize,
+        height: u16,
+        points: Vec<u16>,
+    ) -> Result<Self, String> {
+        if points.len() != width {
+            return Err(format!(
+                "wavetable width {width} != points.len() {}",
+                points.len()
+            ));
+        }
+        if let Some(&p) = points.iter().find(|&&p| p > height) {
+            return Err(format!("wavetable point {p} exceeds height {height}"));
+        }
+        Ok(Wavetable {
+            name: name.into(),
+            width,
+            height,
+            points,
+        })
+    }
+
+    /// Build the standard `256 x 21` wavetable from 256 DAC-native values
+    /// (`0..=21`). This is used by [`Song::new`] and every demo/fixture builder
+    /// and maps 1:1 onto the historical `Box<[u8; 256]>` representation.
+    ///
+    /// Panics if `points.len() != WAVE_LEN`: these are code-defined fixtures, not
+    /// user input (variable width goes through [`Wavetable::new`]).
+    pub fn standard(name: impl Into<String>, points: &[u8]) -> Self {
+        assert_eq!(
+            points.len(),
+            WAVE_LEN,
+            "standard wavetable needs exactly {WAVE_LEN} points"
+        );
+        let points: Vec<u16> = points.iter().map(|&p| p as u16).collect();
+        Wavetable::new(name, WAVE_LEN, Self::STANDARD_HEIGHT, points)
+            .expect("standard wavetable points are within 0..=21")
+    }
+}
+
+/// Resample a wavetable to the fixed 256-cell export/preview resolution and
+/// rescale its amplitude to the target's per-channel DAC maximum. This is the
+/// single quantizer used by **both** the exporters and the audio preview
+/// (decision 10), so what is heard equals what is exported.
+///
+/// **Resampling (width -> 256):** nearest-neighbour, integer-only. Output cell
+/// `o` (0..256) reads source point `s = o * width / 256` (integer floor). A
+/// 256-wide table therefore maps one-to-one (`s == o`) and is reproduced
+/// exactly; a shorter table repeats each point `256 / width` times (a 32-point
+/// table repeats each point 8 times), and a wider table decimates.
+///
+/// **Rescaling (height -> per_channel_max):** round-to-nearest (`p * max /
+/// height`, half up), done in integers as `(2*p*max + height) / (2*height)` and
+/// clamped to `0..=max`. A table whose height already equals the target max is
+/// left unchanged.
+///
+/// *Identity guarantee:* when `width == 256` and `height == profile.per_channel_max`
+/// (the standard `256 x 21` table for a 21-max target) the 256 input points are
+/// returned verbatim, so the demo exports stay byte-identical.
+pub fn quantize_wavetable(wave: &Wavetable, profile: &TargetProfile) -> [u8; WAVE_LEN] {
+    let max = profile.per_channel_max as u32;
+    let mut out = [0u8; WAVE_LEN];
+    if wave.height == 0 || wave.width == 0 || max == 0 {
+        return out;
+    }
+    let height = wave.height as u32;
+    for (o, slot) in out.iter_mut().enumerate() {
+        let s = o * wave.width / WAVE_LEN;
+        let p = wave.points.get(s).copied().unwrap_or(0) as u32;
+        // round-half-up of p * max / height, clamped to 0..=max.
+        let scaled = (2 * p * max + height) / (2 * height);
+        *slot = scaled.min(max) as u8;
+    }
+    out
 }
 
 /// A PCM sample, already quantized to 0..=21 (DAC native). `loop_start = None`
@@ -267,10 +364,7 @@ impl Song {
                 source: InstrumentSource::Wavetable(0),
                 volume: 15,
             }],
-            wavetables: vec![Wavetable {
-                name: "square".into(),
-                data: Box::new(wave),
-            }],
+            wavetables: vec![Wavetable::standard("square", &wave)],
             samples: Vec::new(),
             patterns: vec![vec![Pattern::new(64)], vec![Pattern::new(64)], vec![Pattern::new(64)]],
             orders: vec![[0, 0, 0]],
@@ -281,6 +375,17 @@ impl Song {
     pub fn wavetable_of(&self, i: usize) -> Option<&Wavetable> {
         match self.instruments.get(i)?.source {
             InstrumentSource::Wavetable(idx) => self.wavetables.get(idx),
+            InstrumentSource::Sample(_) => None,
+        }
+    }
+
+    /// Resolve instrument `i`'s wavetable **index**, if it references one.
+    ///
+    /// The engine pre-quantizes every wavetable once (via [`quantize_wavetable`])
+    /// and indexes that cache with this, instead of recomputing per DAC tick.
+    pub fn wavetable_index_of(&self, i: usize) -> Option<usize> {
+        match self.instruments.get(i)?.source {
+            InstrumentSource::Wavetable(idx) => Some(idx),
             InstrumentSource::Sample(_) => None,
         }
     }
@@ -359,5 +464,69 @@ mod tests {
         // Unknown indices resolve to None rather than panicking.
         assert!(song.wavetable_of(9).is_none());
         assert!(song.sample_of(9).is_none());
+    }
+
+    #[test]
+    fn quantize_standard_wavetable_is_identity() {
+        // A 256 x 21 table quantized for a 21-max target is returned verbatim.
+        let points: Vec<u8> = (0..WAVE_LEN).map(|i| (i % 22) as u8).collect();
+        let wave = Wavetable::standard("identity", &points);
+        let out = quantize_wavetable(&wave, &Target::Th3V03.profile());
+        assert_eq!(WAVE_LEN, 256);
+        assert_eq!(wave.height as u8, WAVE_MAX);
+        for (i, &p) in points.iter().enumerate() {
+            assert_eq!(out[i], p, "identity broken at cell {i}");
+        }
+    }
+
+    #[test]
+    fn quantize_short_width_resamples_deterministically() {
+        // 32 -> 256 nearest-neighbour repeats each point 256/32 = 8 times.
+        let points: Vec<u16> = (0..32).map(|i| (i % 22) as u16).collect();
+        let wave = Wavetable::new("short", 32, WAVE_MAX as u16, points.clone()).unwrap();
+        let out = quantize_wavetable(&wave, &Target::Th3V03.profile());
+        for o in 0..WAVE_LEN {
+            assert_eq!(out[o], points[o / 8] as u8, "resample mismatch at cell {o}");
+        }
+    }
+
+    #[test]
+    fn quantize_rescales_height_within_range() {
+        // Height 63 -> max 21: every value in 0..=21, endpoints preserved.
+        let p63: Vec<u16> = (0..WAVE_LEN).map(|i| ((i * 63) / 255) as u16).collect();
+        let w63 = Wavetable::new("h63", WAVE_LEN, 63, p63).unwrap();
+        let out63 = quantize_wavetable(&w63, &Target::Th3V03.profile()); // max 21
+        assert_eq!(out63[0], 0, "low endpoint must map to 0");
+        assert_eq!(out63[WAVE_LEN - 1], WAVE_MAX, "high endpoint must reach max");
+        assert!(out63.iter().all(|&v| v <= WAVE_MAX), "value above max 21");
+
+        // Height 21 -> max 31: every value in 0..=31, endpoints preserved.
+        let profile31 = TargetProfile {
+            channels: 3,
+            dac_bits: 6,
+            per_channel_max: 31,
+            supports_volume: true,
+            supports_instrument: true,
+            supports_effects: true,
+            allowed_effects: &[],
+        };
+        let p21: Vec<u16> = (0..WAVE_LEN).map(|i| ((i * 21) / 255) as u16).collect();
+        let w21 = Wavetable::new("h21", WAVE_LEN, WAVE_MAX as u16, p21).unwrap();
+        let out21 = quantize_wavetable(&w21, &profile31); // max 31
+        assert_eq!(out21[0], 0, "low endpoint must map to 0");
+        assert_eq!(out21[WAVE_LEN - 1], 31, "high endpoint must reach max 31");
+        assert!(out21.iter().all(|&v| v <= 31), "value above max 31");
+    }
+
+    #[test]
+    fn wavetable_constructor_validates_invariant() {
+        // points.len() != width is rejected.
+        assert!(Wavetable::new("bad", 4, 21, vec![0, 1, 2]).is_err());
+        // A point above height is rejected.
+        assert!(Wavetable::new("bad", 3, 21, vec![0, 22, 3]).is_err());
+        // A valid table is accepted, with width == points.len().
+        let ok = Wavetable::new("ok", 3, 21, vec![0, 21, 7]).unwrap();
+        assert_eq!(ok.width, ok.points.len());
+        assert_eq!(ok.width, 3);
     }
 }

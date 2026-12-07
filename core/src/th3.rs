@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use crate::engine::Timing;
 use crate::freq;
-use crate::song::{Song, Target, MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_MAX};
+use crate::song::{quantize_wavetable, Song, Target, MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_MAX};
 use crate::volume::VOLUME_TABLE;
 
 const RECORD_STRIDE: usize = 4;
@@ -356,6 +356,7 @@ pub fn export_v03(song: &Song) -> Result<Vec<u8>, String> {
     if song.target != Target::Th3V03 {
         return Err("song target is not Th3V03".into());
     }
+    let profile = song.target.profile();
     let (notes, volumes, instruments) = scan(song);
     let tempo = build_tempo_table(song);
     let bp = build_patterns(song, |ch, pidx| {
@@ -406,10 +407,12 @@ pub fn export_v03(song: &Song) -> Result<Vec<u8>, String> {
         patch16be(&mut out, *pos, *off as u16);
     }
 
-    // Wavetable block (256 bytes per used instrument).
+    // Wavetable block (256 bytes per used instrument), quantized to the target
+    // profile (resample width->256, rescale height->per-channel max). For the
+    // standard 256 x 21 tables this is the identity, so demo bytes are unchanged.
     for &i in &instruments {
         match song.wavetable_of(i) {
-            Some(w) => out.extend_from_slice(w.data.as_ref()),
+            Some(w) => out.extend_from_slice(&quantize_wavetable(w, &profile)),
             // Fallback of the reference exporter: full-scale square wave.
             None => out.extend((0..256).map(|j| if j < 128 { 0xFF } else { 0x00 })),
         }
@@ -586,6 +589,7 @@ pub fn export_v04(song: &Song) -> Result<Vec<u8>, String> {
     if song.target != Target::Th3V04 {
         return Err("song target is not Th3V04".into());
     }
+    let profile = song.target.profile();
     let (notes, volumes, instruments, samples) = scan_v04(song);
     let tempo = build_tempo_table(song);
     let bp = build_patterns(song, |ch, pidx| {
@@ -638,11 +642,12 @@ pub fn export_v04(song: &Song) -> Result<Vec<u8>, String> {
         patch16be(&mut out, *pos, *off as u16);
     }
 
-    // Wavetable block (256 bytes per used instrument). Missing data falls back to
-    // the reference exporter's full-scale square wave.
+    // Wavetable block (256 bytes per used instrument), quantized to the target
+    // profile. Missing data falls back to the reference exporter's full-scale
+    // square wave.
     for &i in &instruments {
         match song.wavetable_of(i) {
-            Some(w) => out.extend_from_slice(w.data.as_ref()),
+            Some(w) => out.extend_from_slice(&quantize_wavetable(w, &profile)),
             None => out.extend((0..256).map(|j| if j < 128 { 0xFF } else { 0x00 })),
         }
     }
@@ -774,6 +779,7 @@ pub fn export_v05(song: &Song) -> Result<Vec<u8>, String> {
     if song.target != Target::Th3V05 {
         return Err("song target is not Th3V05".into());
     }
+    let profile = song.target.profile();
     let (notes, channel_ins) = scan_v05(song);
     let tempo = build_tempo_table(song);
     let bp = build_patterns(song, |ch, pidx| {
@@ -822,11 +828,12 @@ pub fn export_v05(song: &Song) -> Result<Vec<u8>, String> {
         patch16be(&mut out, *pos, *off as u16);
     }
 
-    // Wavetables: exactly 3 * 256 bytes, one per channel. Missing instrument ->
-    // the reference exporter's full-scale 0/21 square (0x15 / 0x00).
+    // Wavetables: exactly 3 * 256 bytes, one per channel, quantized to the target
+    // profile. Missing instrument -> the reference exporter's full-scale 0/21
+    // square (0x15 / 0x00).
     for ch in 0..3 {
         match channel_ins[ch].and_then(|i| song.wavetable_of(i)) {
-            Some(w) => out.extend_from_slice(w.data.as_ref()),
+            Some(w) => out.extend_from_slice(&quantize_wavetable(w, &profile)),
             None => out.extend((0..256).map(|j| if j < 128 { WAVE_MAX } else { 0x00 })),
         }
     }
