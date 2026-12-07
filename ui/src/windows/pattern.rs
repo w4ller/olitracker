@@ -12,7 +12,7 @@
 use eframe::egui;
 use olitracker_core::song::NOTE_PAUSE;
 
-use super::{take_hex, take_key, take_key_mod, take_note};
+use super::{take_hex, take_key, take_key_mod, take_note, take_text};
 use crate::app::{EditFocus, FieldKind, OliTrackerApp};
 
 /// Background of the cursor's field.
@@ -156,10 +156,18 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
     if take_key(ctx, egui::Key::Backtick) {
         app.enter_off();
     }
-    if take_key(ctx, egui::Key::OpenBracket) {
+    // Octave: numpad "/" (down) and "*" (up) are primary (Italian keyboard);
+    // `[` / `]` stay as secondary. egui 0.27 has no numpad key variants, so `/`
+    // and `*` arrive as text events; `Key::Slash` also covers the main-keyboard
+    // `/`. Using `|` (not `||`) so every source is consumed even if one matched.
+    let octave_down = take_key(ctx, egui::Key::Slash)
+        | take_text(ctx, "/")
+        | take_key(ctx, egui::Key::OpenBracket);
+    if octave_down {
         app.octave_down();
     }
-    if take_key(ctx, egui::Key::CloseBracket) {
+    let octave_up = take_text(ctx, "*") | take_key(ctx, egui::Key::CloseBracket);
+    if octave_up {
         app.octave_up();
     }
 

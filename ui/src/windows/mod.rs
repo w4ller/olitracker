@@ -97,6 +97,24 @@ pub(crate) fn note_semitone(key: egui::Key) -> Option<u8> {
     })
 }
 
+/// Consume (remove) one `Event::Text` equal to `ch` from this frame's input,
+/// returning whether it was present. Used for numpad punctuation (`/`, `*`)
+/// which egui 0.27 delivers as text events (it has no distinct numpad key
+/// variants), so a numpad key press is not lost.
+pub(crate) fn take_text(ctx: &egui::Context, ch: &str) -> bool {
+    ctx.input_mut(|i| {
+        let mut found = false;
+        i.events.retain(|e| match e {
+            egui::Event::Text(t) if t == ch => {
+                found = true;
+                false
+            }
+            _ => true,
+        });
+        found
+    })
+}
+
 /// Consume the first piano-style note key pressed this frame and return its
 /// semitone offset from the base octave (`0..=24`; see [`note_semitone`]). The
 /// lower row is the base octave, the upper row is one octave above it.
