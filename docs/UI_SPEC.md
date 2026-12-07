@@ -147,3 +147,26 @@ now, decision 14). The model is `olitracker_core::song`; export is
   the file.
 - **Not copied from Furnace:** the multi-format/streaming export queue — this is
   a single TH3 export per target with a plain summary.
+
+## Code layout (ui)
+
+The eframe frontend is split into modules (step 8a). `ui/src/main.rs` only starts
+eframe; state + layout live in `app`, each panel/menu in `windows`:
+
+- `app.rs` — `OliTrackerApp` (song, selection, placeholder undo stack, audio
+  stream/error, window visibility, path dialog, status) and `update`, which
+  builds the fixed panel layout (top menu + transport, left orders/lists, right
+  editors, central pattern, bottom status) and delegates to the modules below.
+  Also holds the unchanged cpal playback helpers and the atomic `.olt` save.
+- `windows/menu.rs` — File / Edit / Settings / Window / Help + About.
+- `windows/speed.rs` — transport bar (target, BPM, tempo mode, pattern length,
+  Play/Stop, "player ≈ BPM", audio-error line); unchanged from milestone 2.
+- `windows/orders.rs`, `windows/pattern.rs`, `windows/lists.rs` — main windows.
+- `windows/instrument_editor.rs`, `windows/wavetable_editor.rs`,
+  `windows/sample_editor.rs` — the three editors.
+- `windows/export_popup.rs` — TH3 export popup.
+
+Steps after 8a fill in the editing behaviour behind these placeholders. There is
+no file-dialog dependency: Open / Save As use a path text field in a modal
+`egui::Window` (a new crate needs approval first).
+

@@ -146,6 +146,20 @@
       `order_values_and_pattern_indices_are_hex_and_round_trip`,
       `instrument_source_indices_are_hex_and_round_trip`. No `.bin`/snapshot
       change (67 core tests, warning-free).
+- [x] UI step 8a: split `ui/src/main.rs` into `app.rs` + `windows/` and add the
+      top menu (no new editing features). `app::OliTrackerApp` owns the song, a
+      placeholder `Selection`/`UndoStack`, the cpal `stream`/`audio_error`, and
+      the window-visibility flags; `update` builds a fixed Furnace-like layout
+      (top menu + transport top panel, left orders/lists, right editors, central
+      pattern, bottom status) with no docking. Transport moved verbatim into
+      `windows/speed.rs`. File menu: New/Open/Save/Save As/Export/Quit; Edit
+      (Undo/Redo disabled), Settings (disabled), Window (show/hide each window +
+      reset), Help (About). Open/Save use `core::save` + `std::fs`; Save is
+      atomic (temp file in the same dir + rename). No file-dialog dependency:
+      Open/Save As use a path text field in a modal `egui::Window`. Placeholders:
+      orders/pattern/lists/instrument/wavetable/sample editors + export popup.
+      Core/engine/player/TH3/root 2 untouched; no `.bin` change; workspace builds
+      warning-free.
 
 ## In progress
 
