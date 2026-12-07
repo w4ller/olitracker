@@ -89,6 +89,20 @@
       both use it; the engine caches a pre-quantized `Vec<[u8;256]>`. 4 new lib
       tests. No `.bin`/snapshot change (38 tests, warning-free). Commits
       `71e4f3b` (core src) + `4b834b5` (builders) + `bfa14da` (docs).
+- [x] `core::song` sample source + quantize (step 5): `Sample { name, data,
+      source: Option<SourcePcm>, loop_start }` with a new std-only `SourcePcm {
+      rate_hz: u32, samples: Vec<i16> }` (full-resolution mono from WAV import).
+      When `source` is `Some` it is authoritative and `data` is a derived cache;
+      `None` (legacy/demo) keeps `data` authoritative and exported unchanged.
+      `quantize_sample(&SourcePcm, &TargetProfile, target_rate) -> Vec<u8>`
+      resamples the rate (nearest-neighbour, `out_len = len*target_rate/rate_hz`)
+      and normalizes signed i16 → `0..=max` (round-half-up; silence → `round(max/2)`
+      = 11/21, 16/31). `resolved_sample_data(...) -> Cow<[u8]>` is the single
+      resolver used by both the 0x04 exporter and the engine preview at the same
+      `target_rate = Timing::pcm_tick_rate()` (5000 Hz for 0x04), so preview ==
+      export. The engine caches a per-index `Vec<Vec<u8>>`. 6 new lib tests + new
+      `tests/sample_source.rs` (3). No `.bin`/snapshot change (47 tests,
+      warning-free).
 
 ## In progress
 

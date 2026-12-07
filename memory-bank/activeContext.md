@@ -189,6 +189,37 @@ variant-aware (0x03/0x04/0x05). 0x03 stays byte-identical (snapshot green).
   `4b834b5` (examples/tests builders) + `bfa14da` (docs: DECISIONS #8 / UI_SPEC).
   38 tests green, warning-free.
 
+## Sample source + quantize (step 5 done)
+
+- `core::song::Sample` is now `{ name, data: Vec<u8>, source:
+  Option<SourcePcm>, loop_start: Option<u16> }`. New std-only
+  `SourcePcm { rate_hz: u32, samples: Vec<i16> }` keeps the full-resolution mono
+  source from WAV import. When `source` is `Some` it is **authoritative** and
+  `data` is a derived cache; when `None` (legacy/demo) `data` is authoritative
+  and exported unchanged.
+- `quantize_sample(&SourcePcm, &TargetProfile, target_rate) -> Vec<u8>` (PCM
+  counterpart of `quantize_wavetable`): nearest-neighbour length resample
+  (`out_len = len*target_rate/rate_hz`, floor; index `o*len/out_len`) + signed→
+  unsigned normalize `-32768..=32767 → 0..=max` round-half-up
+  (`(2*q*max + 65535)/(2*65535)`, `q = p+32768`), clamped. Endpoints
+  `-32768→0`, `32767→max`; **silence (`0`) → `round(max/2)`** = 11 (max 21) /
+  16 (max 31), the DAC-centered convention. Guards: empty/zero-rate → empty;
+  zero max → zeros of `out_len`.
+- Single resolver `resolved_sample_data(&Sample, &TargetProfile, target_rate) ->
+  Cow<[u8]>` = `quantize_sample(source,…)` when `Some`, else `data` verbatim.
+  Both the 0x04 exporter (`export_v04`) and the engine preview use it at the
+  **same `target_rate = Timing::pcm_tick_rate()`** (= `1e6/tick_cycles`, **5000
+  Hz** for 0x04), so preview == export for `source`-bearing samples. The engine
+  caches a per-index `Vec<Vec<u8>>` (via `Song::sample_index_of`) at construction.
+- `source = None` path is unchanged: `resolved_sample_data` returns `data`
+  borrowed, so the PCM fixture and every demo bin stay byte-identical.
+- 6 new lib tests (silence→middle 21/31, endpoints+monotonic, in-range+
+  deterministic 21/31, resample length 44100/22050/88200, guards,
+  resolved-prefers-source) + new `tests/sample_source.rs` (3: source=None
+  verbatim, source=Some in-range+deterministic+length 4410@44100→500@5000,
+  silence→11). DECISIONS #9/#10 + UI_SPEC updated. 47 tests green, warning-free,
+  no `.bin` changed.
+
 ## Not verified yet (needs the user)
 
 - **Audio was not smoke-tested here** (no desktop session). Run
