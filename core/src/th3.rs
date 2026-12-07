@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use crate::engine::Timing;
 use crate::freq;
-use crate::song::{InstrumentData, Song, Target, MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_MAX};
+use crate::song::{Song, Target, MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_MAX};
 use crate::volume::VOLUME_TABLE;
 
 const RECORD_STRIDE: usize = 4;
@@ -103,11 +103,7 @@ fn scan(song: &Song) -> (Vec<u8>, Vec<u8>, Vec<usize>) {
                 }
                 if let Some(i) = cell.instrument {
                     let i = i as usize;
-                    let is_wave = matches!(
-                        song.instruments.get(i).map(|x| &x.data),
-                        Some(InstrumentData::Wavetable(_))
-                    );
-                    if is_wave && !instruments.contains(&i) {
+                    if song.is_wavetable_instrument(i) && !instruments.contains(&i) {
                         instruments.push(i);
                     }
                 }
@@ -412,10 +408,10 @@ pub fn export_v03(song: &Song) -> Result<Vec<u8>, String> {
 
     // Wavetable block (256 bytes per used instrument).
     for &i in &instruments {
-        match song.instruments.get(i).map(|x| &x.data) {
-            Some(InstrumentData::Wavetable(w)) => out.extend_from_slice(w.as_ref()),
+        match song.wavetable_of(i) {
+            Some(w) => out.extend_from_slice(w.data.as_ref()),
             // Fallback of the reference exporter: full-scale square wave.
-            _ => out.extend((0..256).map(|j| if j < 128 { 0xFF } else { 0x00 })),
+            None => out.extend((0..256).map(|j| if j < 128 { 0xFF } else { 0x00 })),
         }
     }
 
@@ -441,7 +437,7 @@ pub fn export_v03(song: &Song) -> Result<Vec<u8>, String> {
 /// - Wavetable instruments are collected for all three channels (they can also
 ///   be referenced from channel 2 via the `sampleIdx | 0x80` bit).
 /// - `Sample` instruments are collected only when used on channel 2 (the PCM
-///   channel); every instrument carrying [`InstrumentData::Sample`] is a PCM
+///   channel); every instrument carrying [`crate::song::InstrumentSource::Sample`] is a PCM
 ///   sample in this model.
 /// - Volume 15 is always forced (the reference exporter always does this).
 fn scan_v04(song: &Song) -> (Vec<u8>, Vec<u8>, Vec<usize>, Vec<usize>) {
@@ -468,18 +464,12 @@ fn scan_v04(song: &Song) -> (Vec<u8>, Vec<u8>, Vec<usize>, Vec<usize>) {
                 }
                 if let Some(i) = cell.instrument {
                     let i = i as usize;
-                    match song.instruments.get(i).map(|x| &x.data) {
-                        Some(InstrumentData::Wavetable(_)) => {
-                            if !wave_ins.contains(&i) {
-                                wave_ins.push(i);
-                            }
+                    if song.is_wavetable_instrument(i) {
+                        if !wave_ins.contains(&i) {
+                            wave_ins.push(i);
                         }
-                        Some(InstrumentData::Sample(_)) => {
-                            if ch == 2 && !samples.contains(&i) {
-                                samples.push(i);
-                            }
-                        }
-                        _ => {}
+                    } else if song.is_sample_instrument(i) && ch == 2 && !samples.contains(&i) {
+                        samples.push(i);
                     }
                 }
             }
@@ -568,18 +558,14 @@ fn encode_pattern_v04(
             };
             if let Some(i) = cell.instrument {
                 let i = i as usize;
-                match song.instruments.get(i).map(|x| &x.data) {
-                    Some(InstrumentData::Wavetable(_)) => {
-                        if let Some(pos) = used_instruments.iter().position(|&x| x == i) {
-                            cur_sample = 0x80 | pos;
-                        }
+                if song.is_wavetable_instrument(i) {
+                    if let Some(pos) = used_instruments.iter().position(|&x| x == i) {
+                        cur_sample = 0x80 | pos;
                     }
-                    Some(InstrumentData::Sample(_)) => {
-                        if let Some(pos) = used_samples.iter().position(|&x| x == i) {
-                            cur_sample = pos;
-                        }
+                } else if song.is_sample_instrument(i) {
+                    if let Some(pos) = used_samples.iter().position(|&x| x == i) {
+                        cur_sample = pos;
                     }
-                    _ => {}
                 }
             }
             if let Some(v) = cell.volume {
@@ -655,9 +641,9 @@ pub fn export_v04(song: &Song) -> Result<Vec<u8>, String> {
     // Wavetable block (256 bytes per used instrument). Missing data falls back to
     // the reference exporter's full-scale square wave.
     for &i in &instruments {
-        match song.instruments.get(i).map(|x| &x.data) {
-            Some(InstrumentData::Wavetable(w)) => out.extend_from_slice(w.as_ref()),
-            _ => out.extend((0..256).map(|j| if j < 128 { 0xFF } else { 0x00 })),
+        match song.wavetable_of(i) {
+            Some(w) => out.extend_from_slice(w.data.as_ref()),
+            None => out.extend((0..256).map(|j| if j < 128 { 0xFF } else { 0x00 })),
         }
     }
 
@@ -681,12 +667,12 @@ pub fn export_v04(song: &Song) -> Result<Vec<u8>, String> {
 
     // Sample directory + data. Each entry is (dataOffset BE16 relative to the
     // sample data block, length BE16, loopStart BE16; 0xFFFF = one-shot).
-    // `InstrumentData::Sample` bytes are already quantized to 0..=21 (DAC native),
+    // `Sample` bytes are already quantized to 0..=21 (DAC native),
     // so they are written as-is (no 8-bit -> DAC normalization at export time).
     let mut sample_dir: Vec<(u16, u16, u16)> = Vec::new();
     let mut sample_data: Vec<u8> = Vec::new();
     for &i in &samples {
-        if let Some(InstrumentData::Sample(s)) = song.instruments.get(i).map(|x| &x.data) {
+        if let Some(s) = song.sample_of(i) {
             let len = s.data.len().min(MAX_SAMPLE_LEN);
             let offset = sample_data.len();
             let loop_start = s.loop_start.unwrap_or(0xFFFF);
@@ -728,11 +714,7 @@ fn scan_v05(song: &Song) -> (Vec<u8>, [Option<usize>; 3]) {
                 }
                 if let Some(i) = cell.instrument {
                     let i = i as usize;
-                    let is_wave = matches!(
-                        song.instruments.get(i).map(|x| &x.data),
-                        Some(InstrumentData::Wavetable(_))
-                    );
-                    if is_wave && channel_ins[ch].is_none() {
+                    if song.is_wavetable_instrument(i) && channel_ins[ch].is_none() {
                         channel_ins[ch] = Some(i);
                     }
                 }
@@ -843,12 +825,9 @@ pub fn export_v05(song: &Song) -> Result<Vec<u8>, String> {
     // Wavetables: exactly 3 * 256 bytes, one per channel. Missing instrument ->
     // the reference exporter's full-scale 0/21 square (0x15 / 0x00).
     for ch in 0..3 {
-        match channel_ins[ch]
-            .and_then(|i| song.instruments.get(i))
-            .map(|x| &x.data)
-        {
-            Some(InstrumentData::Wavetable(w)) => out.extend_from_slice(w.as_ref()),
-            _ => out.extend((0..256).map(|j| if j < 128 { WAVE_MAX } else { 0x00 })),
+        match channel_ins[ch].and_then(|i| song.wavetable_of(i)) {
+            Some(w) => out.extend_from_slice(w.data.as_ref()),
+            None => out.extend((0..256).map(|j| if j < 128 { WAVE_MAX } else { 0x00 })),
         }
     }
 

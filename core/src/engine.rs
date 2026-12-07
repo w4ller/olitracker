@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use crate::freq;
-use crate::song::{InstrumentData, Song, Target, TempoMode, NOTE_PAUSE};
+use crate::song::{Song, Target, TempoMode, NOTE_PAUSE};
 use crate::volume::VOLUME_TABLE;
 
 /// Per-variant timing profile. Two independent cycle numbers live here and must
@@ -256,10 +256,8 @@ impl Engine {
         if !self.song.target.has_pcm_channel() {
             return false;
         }
-        matches!(
-            self.song.instruments.get(self.channels[2].instrument).map(|i| &i.data),
-            Some(InstrumentData::Sample(_))
-        )
+        self.song
+            .is_sample_instrument(self.channels[2].instrument)
     }
 
     /// Measured CPU cycles between two DAC writes for the current channel-2 mode.
@@ -293,22 +291,18 @@ impl Engine {
         if is_pcm {
             c.pcm_pos = c.pcm_pos.wrapping_add(c.pcm_inc);
             let idx = (c.pcm_pos >> 16) as usize;
-            if let Some(inst) = song.instruments.get(c.instrument) {
-                if let InstrumentData::Sample(s) = &inst.data {
-                    if idx < s.data.len() {
-                        return s.data[idx].min(crate::song::WAVE_MAX);
-                    }
-                    // TODO(loop): wrap to loop_start when set; verify against main_pcm_loop.asm.
+            if let Some(s) = song.sample_of(c.instrument) {
+                if idx < s.data.len() {
+                    return s.data[idx].min(crate::song::WAVE_MAX);
                 }
+                // TODO(loop): wrap to loop_start when set; verify against main_pcm_loop.asm.
             }
             0
         } else {
             c.phase = c.phase.wrapping_add(c.freq);
             let idx = (c.phase >> 8) as usize;
-            if let Some(inst) = song.instruments.get(c.instrument) {
-                if let InstrumentData::Wavetable(w) = &inst.data {
-                    return w[idx].min(crate::song::WAVE_MAX);
-                }
+            if let Some(w) = song.wavetable_of(c.instrument) {
+                return w.data[idx].min(crate::song::WAVE_MAX);
             }
             0
         }

@@ -182,25 +182,53 @@ impl Pattern {
     }
 }
 
+/// A wavetable: a 256-byte waveform stored at DAC-native resolution (0..=21).
+///
+/// Step 3 keeps the wavetable data exactly as before; source-resolution points
+/// and `quantize_wavetable` are introduced in a later step. Instruments
+/// reference wavetables by index.
 #[derive(Clone, Debug)]
-pub struct SampleData {
+pub struct Wavetable {
+    pub name: String,
+    pub data: Box<[u8; WAVE_LEN]>,
+}
+
+/// A PCM sample, already quantized to 0..=21 (DAC native). `loop_start = None`
+/// is a one-shot sample. Instruments reference samples by index.
+#[derive(Clone, Debug)]
+pub struct Sample {
+    pub name: String,
     /// Quantized to 0..=21 (DAC native), max [`MAX_SAMPLE_LEN`] bytes.
     pub data: Vec<u8>,
     /// Forward loop start, None = one-shot.
     pub loop_start: Option<u16>,
 }
 
-#[derive(Clone, Debug)]
-pub enum InstrumentData {
-    /// 256-byte wavetable, values 0..=21.
-    Wavetable(Box<[u8; WAVE_LEN]>),
-    Sample(SampleData),
+/// Which flat list an instrument draws its waveform from, plus the index into
+/// that list.
+///
+/// The exporters keep emitting one wavetable block per *used instrument*
+/// (resolving this reference), so the TH3 byte layout is unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstrumentSource {
+    /// Index into [`Song::wavetables`].
+    Wavetable(usize),
+    /// Index into [`Song::samples`].
+    Sample(usize),
 }
 
+/// An instrument: a name, a reference to a wavetable or a sample, and a fixed
+/// default volume.
+///
+/// `volume` is only a **default the editor applies when a note is entered**; it
+/// never multiplies or gates the per-cell volume, so neither the preview nor the
+/// exporter changes because of it.
 #[derive(Clone, Debug)]
 pub struct Instrument {
     pub name: String,
-    pub data: InstrumentData,
+    pub source: InstrumentSource,
+    /// Default volume applied on note entry (0..=15), editor-only.
+    pub volume: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -212,6 +240,10 @@ pub struct Song {
     pub tempo_mode: TempoMode,
     pub pattern_length: usize,
     pub instruments: Vec<Instrument>,
+    /// Flat list of wavetables referenced by instruments.
+    pub wavetables: Vec<Wavetable>,
+    /// Flat list of PCM samples referenced by instruments.
+    pub samples: Vec<Sample>,
     /// patterns[channel][pattern_index].
     pub patterns: Vec<Vec<Pattern>>,
     /// orders[order][channel] = pattern index (always 3 channels).
@@ -232,11 +264,49 @@ impl Song {
             pattern_length: 64,
             instruments: vec![Instrument {
                 name: "square".into(),
-                data: InstrumentData::Wavetable(Box::new(wave)),
+                source: InstrumentSource::Wavetable(0),
+                volume: 15,
             }],
+            wavetables: vec![Wavetable {
+                name: "square".into(),
+                data: Box::new(wave),
+            }],
+            samples: Vec::new(),
             patterns: vec![vec![Pattern::new(64)], vec![Pattern::new(64)], vec![Pattern::new(64)]],
             orders: vec![[0, 0, 0]],
         }
+    }
+
+    /// Resolve instrument `i`'s wavetable, if it references one.
+    pub fn wavetable_of(&self, i: usize) -> Option<&Wavetable> {
+        match self.instruments.get(i)?.source {
+            InstrumentSource::Wavetable(idx) => self.wavetables.get(idx),
+            InstrumentSource::Sample(_) => None,
+        }
+    }
+
+    /// Resolve instrument `i`'s PCM sample, if it references one.
+    pub fn sample_of(&self, i: usize) -> Option<&Sample> {
+        match self.instruments.get(i)?.source {
+            InstrumentSource::Sample(idx) => self.samples.get(idx),
+            InstrumentSource::Wavetable(_) => None,
+        }
+    }
+
+    /// True when instrument `i` is a wavetable instrument.
+    pub fn is_wavetable_instrument(&self, i: usize) -> bool {
+        matches!(
+            self.instruments.get(i).map(|x| x.source),
+            Some(InstrumentSource::Wavetable(_))
+        )
+    }
+
+    /// True when instrument `i` is a PCM sample instrument.
+    pub fn is_sample_instrument(&self, i: usize) -> bool {
+        matches!(
+            self.instruments.get(i).map(|x| x.source),
+            Some(InstrumentSource::Sample(_))
+        )
     }
 }
 
@@ -274,5 +344,20 @@ mod tests {
         assert!(Target::Th3V04.has_pcm_channel());
         assert!(!Target::Th3V03.has_pcm_channel());
         assert!(!Target::Th3V05.has_pcm_channel());
+    }
+
+    #[test]
+    fn new_song_wires_instrument_to_wavetable() {
+        let song = Song::new(Target::Th3V03);
+        assert_eq!(song.instruments.len(), 1);
+        assert_eq!(song.wavetables.len(), 1);
+        assert!(song.samples.is_empty());
+        assert!(song.is_wavetable_instrument(0));
+        assert!(!song.is_sample_instrument(0));
+        assert!(song.wavetable_of(0).is_some());
+        assert!(song.sample_of(0).is_none());
+        // Unknown indices resolve to None rather than panicking.
+        assert!(song.wavetable_of(9).is_none());
+        assert!(song.sample_of(9).is_none());
     }
 }
