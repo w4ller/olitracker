@@ -3,7 +3,8 @@
 //! One column per channel, one pattern index per cell (hex). Clicking a row shows
 //! it in the pattern window; clicking a cell then typing hex edits its pattern
 //! index (clamped to an existing pattern). Buttons add / duplicate / remove an
-//! order and create a new pattern. All edits push an undo snapshot.
+//! order and create a new pattern. All edits push an undo snapshot. The order (and
+//! its cells) currently sounding during playback is highlighted green.
 
 use eframe::egui;
 
@@ -12,6 +13,8 @@ use crate::app::{EditFocus, OliTrackerApp};
 
 /// Background of the orders edit cursor cell.
 const CURSOR_BG: egui::Color32 = egui::Color32::from_rgb(52, 82, 132);
+/// Background of the order row that is currently playing.
+const PLAY_BG: egui::Color32 = egui::Color32::from_rgb(28, 66, 38);
 
 /// Render the orders grid into the given UI (inside the left side panel).
 pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
@@ -47,6 +50,8 @@ pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
     let current = app.current_order;
     let cursor = app.order_cursor;
     let focus_orders = app.focus == EditFocus::Orders;
+    // Order currently playing back, if any (shared with the audio callback).
+    let playing_order = app.playing_position().map(|(order, _)| order);
 
     egui::ScrollArea::vertical()
         .max_height(220.0)
@@ -61,10 +66,24 @@ pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
                     ui.end_row();
 
                     for (o, order) in orders.iter().enumerate() {
-                        if ui
-                            .selectable_label(o == current, format!("{o:02X}"))
-                            .clicked()
-                        {
+                        let is_playing = playing_order == Some(o);
+                        // Order index: bold when it is the shown order, green when
+                        // it is the order currently playing back.
+                        let mut ord_rt = egui::RichText::new(format!("{o:02X}")).monospace();
+                        if o == current {
+                            ord_rt = ord_rt.strong();
+                        }
+                        if is_playing {
+                            ord_rt = ord_rt
+                                .color(egui::Color32::LIGHT_GREEN)
+                                .background_color(PLAY_BG);
+                        }
+                        let ord_resp = ui.add(
+                            egui::Label::new(ord_rt)
+                                .selectable(false)
+                                .sense(egui::Sense::click()),
+                        );
+                        if ord_resp.clicked() {
                             app.focus = EditFocus::Orders;
                             app.select_order(o);
                         }
@@ -73,6 +92,10 @@ pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
                             let mut rt = egui::RichText::new(format!("{idx:02X}")).monospace();
                             if focus_orders && cursor == (o, ch) {
                                 rt = rt.background_color(CURSOR_BG);
+                            } else if is_playing {
+                                rt = rt
+                                    .color(egui::Color32::LIGHT_GREEN)
+                                    .background_color(PLAY_BG);
                             }
                             let resp = ui.add(
                                 egui::Label::new(rt).selectable(false).sense(egui::Sense::click()),

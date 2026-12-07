@@ -48,6 +48,16 @@ fn note_name(n: u8) -> String {
 
 /// Render the pattern area into the given UI (inside the central panel).
 pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
+    // Follow the playing order while playing (toolbar toggle, on by default). This
+    // only switches which order is shown; the edit cursor is untouched, so
+    // turning follow off lets you keep editing a different order during playback.
+    if app.follow_playback {
+        if let Some((order, _row)) = app.playing_position() {
+            if order < app.song.orders.len() && order != app.current_order {
+                app.current_order = order;
+            }
+        }
+    }
     handle_input(app, ui.ctx());
     pattern_toolbar(app, ui);
     ui.separator();
@@ -76,6 +86,8 @@ fn pattern_toolbar(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         }
         ui.separator();
         ui.label(format!("order {:02X}", app.current_order));
+        ui.checkbox(&mut app.follow_playback, "follow")
+            .on_hover_text("While playing, keep the pattern window on the playing order.");
         ui.separator();
         ui.label(format!("oct {}", app.octave));
         if ui.small_button("oct-").clicked() {
@@ -293,14 +305,16 @@ fn pattern_grid(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
             egui::Grid::new("pattern_grid").show(ui, |ui| {
-                // Channel header row.
+                // Channel header row: CHn + the pattern index shown/played here.
                 ui.label("");
                 for ch in 0..channels {
                     for local in 0..fpc {
                         if local == 0 {
-                            ui.label(
-                                egui::RichText::new(format!("CH{}", ch + 1)).small().strong(),
-                            );
+                            let header = match app.pattern_of(ch) {
+                                Some(idx) => format!("CH{} {:02X}", ch + 1, idx),
+                                None => format!("CH{} --", ch + 1),
+                            };
+                            ui.label(egui::RichText::new(header).small().strong());
                         } else {
                             ui.label("");
                         }

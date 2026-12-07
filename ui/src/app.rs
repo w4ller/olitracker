@@ -223,6 +223,10 @@ pub struct OliTrackerApp {
     pub pattern_len_edit: u32,
     /// Which order the pattern window shows (and the orders edit cursor row).
     pub current_order: usize,
+    /// When true and playing, the pattern window follows the playing order (and
+    /// reports the playing pattern index in its header). On by default; toggled in
+    /// the pattern toolbar.
+    pub follow_playback: bool,
     /// Orders window cursor `(order, channel)` for hex pattern-index entry.
     pub order_cursor: (usize, usize),
     /// Live playback position packed as `order << 16 | row`, or [`PLAYHEAD_IDLE`].
@@ -261,6 +265,7 @@ impl Default for OliTrackerApp {
             edit_mode: true,
             pattern_len_edit,
             current_order: 0,
+            follow_playback: true,
             order_cursor: (0, 0),
             playhead: Arc::new(AtomicUsize::new(PLAYHEAD_IDLE)),
         }
@@ -348,6 +353,7 @@ impl OliTrackerApp {
         self.anchor = None;
         self.clipboard.clear();
         self.current_order = 0;
+        self.follow_playback = true;
         self.order_cursor = (0, 0);
         self.edit_mode = true;
         self.pattern_len_edit = self.song.pattern_length as u32;
