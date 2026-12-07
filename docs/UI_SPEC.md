@@ -39,7 +39,17 @@ now, decision 14). The model is `olitracker_core::song`; export is
     selects all; Ctrl+Z / Ctrl+Y undo/redo. In egui 0.27 copy/cut/paste arrive as
     `Event::Copy`/`Event::Cut`/`Event::Paste`, not key events.
   - **Transport:** Enter toggles playback (Play from song start when stopped,
-    Stop when playing). Esc is unassigned.
+    Stop when playing). Esc is unassigned. The transport bar also has **Play
+    here** (from the pattern cursor: shown order + cursor row) and **Play order**
+    (from the first row of the shown order); both start the engine at that
+    position via `Engine::with_start` (no scan-back).
+  - **Note entry:** typing a note also stamps the **selected instrument** into the
+    cell and, when the cell volume is empty, that instrument's default volume
+    (decision 1; editor-only, never gates export).
+  - **Focus:** clicking anywhere in the **Pattern** or **Orders** grid clears any
+    egui text-field/DragValue focus (BPM, pattern length, …) so the tracker
+    shortcuts resume immediately; pressing Enter/Escape inside those fields also
+    drops focus.
   - egui 0.27 has no distinct numpad key variants, so numpad `/` and `*` are
     delivered as text events and handled there; `Key::Slash` covers the
     main-keyboard `/`.
@@ -78,9 +88,12 @@ now, decision 14). The model is `olitracker_core::song`; export is
   decision 6), `song.effect_columns` (default 1). Each cell: note, instrument,
   volume, and `effect_columns` effects (type + parameter), each field `Option`
   (`None` = empty/inherited, decision 3).
-- **Actions:** cursor navigation; note/instrument/volume/effect entry; `OFF` /
-  empty; row/block select, copy, paste, delete; insert/delete rows (global
-  length); column greying driven by the target profile; play-from-cursor.
+- **Actions:** cursor navigation; note/instrument/volume/effect entry (a typed
+  note stamps the selected instrument + default volume, see conventions);
+  `OFF` / empty; row/block select, copy, paste, delete; **insert row** / **delete
+  row** via the `+row`/`-row` toolbar buttons (shift the rows, keep the global
+  length — `Song::insert_row`/`Song::delete_row`); effect-column count via the
+  `fx cols` control; column greying driven by the target profile; play-from-cursor.
 - **Playback follow:** while playing, the window follows the playing order by
   default (toolbar `follow` toggle) and each channel header shows that channel's
   pattern index (`CHn XX`). The sounding row is highlighted; turning follow off
@@ -102,8 +115,14 @@ now, decision 14). The model is `olitracker_core::song`; export is
 - **Purpose:** navigate the three flat named lists (decision 2).
 - **Data read/written:** `song.instruments`, `song.wavetables`, `song.samples`
   (names only here).
-- **Actions:** select, add, duplicate, delete, rename, reorder (IDs are indices,
-  so reorder rewrites references). Double-click opens the corresponding editor.
+- **Actions:** select (clicking drives the editors), add, duplicate, delete,
+  rename. IDs are indices, shown in hex. Deleting an item that is still referenced
+  opens a confirmation listing its users (instruments referencing a
+  wavetable/sample; cell count for an instrument); on confirm the references are
+  reindexed so the song stays consistent (`Song::{remove_wavetable,
+  remove_sample, remove_instrument}`, gated by the pure `users_of_wavetable` /
+  `users_of_sample` / `cell_count_using_instrument`). Reorder is not implemented
+  yet.
 - **Not copied from Furnace:** folders/tags, macro envelopes, per-instrument
   "amiga" flags — our instrument is just a reference + a fixed volume.
 
@@ -111,10 +130,13 @@ now, decision 14). The model is `olitracker_core::song`; export is
 
 - **Purpose:** edit one instrument.
 - **Data read/written:** `Instrument { name, source, volume }`.
-- **Actions:** rename; pick source type (wavetable vs sample) and index; set the
-  fixed volume (a **default applied when a note is entered**; it never
-  multiplies or gates the cell volume — decision 1, Q3); preview the current
-  note.
+- **Actions:** rename (`TextEdit`, undo per commit); pick source type (radio
+  wavetable vs sample) and index (combo by hex id + name); set the fixed volume
+  `0..=$F` (a **default applied when a note is entered**; it never multiplies or
+  gates the cell volume — decision 1, Q3); preview = a small waveform of the
+  resolved source (`quantize_wavetable` / `resolved_sample_data`, same as export)
+  plus the note under the pattern cursor. Audible single-note audition is **not
+  implemented yet** (needs a second audio stream).
 - **Not copied from Furnace:** macros, envelopes, arpeggio tables, FM/other
   chip parameters.
 
@@ -174,8 +196,12 @@ now, decision 14). The model is `olitracker_core::song`; export is
   (e.g. "0x05: volumes ignored in N cells", decision 4). Effect warnings come from
   `th3::ExportReport` (`ignored_extra_columns`, `ignored_unsupported`) and are
   advisory counts, never errors.
-- **Actions:** pick target, pick tempo mode, export, show size + warnings, reveal
-  the file.
+- **Actions:** one row per TH3 target (0x03/0x04/0x05) showing exported size and
+  the warnings; a tempo-mode selector (Legacy/Exact, applied to a **clone** so
+  exporting never edits the project); a summary of used wavetable/sample
+  instruments; and an **Export** button per row that writes `<project>_vXX.bin`
+  next to the project with the **same atomic writer as Save**. The committed demo
+  `.bin` files are never touched.
 - **Not copied from Furnace:** the multi-format/streaming export queue — this is
   a single TH3 export per target with a plain summary.
 
@@ -199,16 +225,23 @@ eframe; state + layout live in `app`, each panel/menu in `windows`:
 
 Steps after 8a fill in the editing behaviour behind these placeholders. Step 8b
 made the **Pattern** and **Orders** windows editable (grid, keyboard/mouse cursor,
-block copy/cut/paste, snapshot undo/redo, real pattern-length resize); the lists,
-the three editors and the export popup are still placeholders. The step-8b fixes
-added: repaint-while-playing (smooth playhead), a deferred pattern-length resize
-(the DragValue buffer is committed once on release so intermediate values never
-truncate rows), one-octave-apart note rows (default octave 3), numpad `/`/`*`
+block copy/cut/paste, snapshot undo/redo, real pattern-length resize); the step-8b
+fixes added: repaint-while-playing (smooth playhead), a deferred pattern-length
+resize (the DragValue buffer is committed once on release so intermediate values
+never truncate rows), one-octave-apart note rows (default octave 3), numpad `/`/`*`
 octave via text events, Tab = `OFF`, Enter toggling playback, Space toggling edit
 mode, clipboard via `Event::Copy`/`Cut`/`Paste`, and the playing-order highlight +
-follow. Pattern editing helpers live on the model (`Song::{row, row_mut,
-set_pattern_length, add_pattern, order_pattern}`, `Row::is_empty`); the sounding
-row comes from a read-only `Engine::position()` shared through an `AtomicUsize` by
-the audio callback. There is no file-dialog dependency: Open / Save As use a path
-text field in a modal `egui::Window` (a new crate needs approval first).
+follow. Step 8c then implemented: note entry that stamps the selected instrument +
+default volume; **play from cursor** / **play from order start** (`Engine::with_start`);
+**insert/delete row** (`Song::insert_row`/`delete_row`); real **lists** editing
+(add/duplicate/delete/rename, referenced-delete confirmation, reindex-safe
+`Song::remove_*`); the **instrument editor**; the working **export popup**
+(per-target rows + atomic `.bin` write); and the **effect-column count** control
+(confirmed lossy shrink). The **wavetable** and **sample** editors are still
+placeholders. Pattern editing helpers live on the model (`Song::{row, row_mut,
+set_pattern_length, insert_row, delete_row, add_pattern, order_pattern}`,
+`Row::is_empty`); the sounding row comes from a read-only `Engine::position()`
+shared through an `AtomicUsize` by the audio callback. There is no file-dialog
+dependency: Open / Save As use a path text field in a modal `egui::Window` (a new
+crate needs approval first).
 

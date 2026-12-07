@@ -211,6 +211,42 @@
         toggle) + per-channel pattern index in the Pattern header.
       - Workspace builds warning-free; 90 tests pass; no `Cargo.toml`/`lock` change;
         no `.bin`/snapshot change; player/TH3/timing/root 2 untouched.
+- [x] UI step 8c (no new dependencies): richer editing across the windows.
+      - Note entry stamps the selected instrument + its default volume when the cell
+        volume is empty (decision 1, editor-only; `note_entry_writes_instrument_and_default_volume`).
+      - Play from cursor / play from order start: new `Engine::with_start(song, rate,
+        loop, order, row)` (clamps into range, no scan-back; `new` delegates to it).
+        Transport gained **Play here** / **Play order**
+        (`start_playback` -> `start_playback_at(order,row)`);
+        `with_start_begins_at_requested_position_and_clamps`.
+      - Insert/delete row in the Pattern window (`+row`/`-row`): `Song::insert_row` /
+        `delete_row` shift every channel's rows at the shown order and keep the
+        global length, reporting dropped/removed non-empty rows
+        (`insert_and_delete_row_shift_across_channels_keeping_length`).
+      - Lists are editable: add/duplicate/delete/rename (hex ids). Deleting a
+        referenced item opens a confirmation listing its users; confirm reindexes
+        (`Song::{users_of_wavetable, users_of_sample, cell_count_using_instrument,
+        remove_instrument, remove_wavetable, remove_sample}`), tested in core and at
+        the app level (`delete_referenced_wavetable_requires_confirmation`).
+      - Instrument editor: rename, source type (wavetable/sample) + index, default
+        volume `0..=$F`, and a waveform preview of the resolved source + the cursor
+        note (audible audition is still a placeholder).
+      - Export popup: one row per TH3 target with size + `ExportReport` warnings, a
+        tempo-mode selector (applied to a clone), used wavetable/sample counts, and
+        an Export button that writes `<project>_vXX.bin` next to the project using
+        the same atomic writer as Save (`atomic_write_bytes`);
+        `export_writes_bin_without_touching_project`.
+      - Effect-column count control (`fx cols`): grow applies immediately; a lossy
+        shrink is confirmed via `Song::effects_lost_if_reduced_to`
+        (`request_effect_columns_confirms_only_when_data_would_be_lost`).
+      - Focus addendum: clicking anywhere in the Pattern/Orders grid surrenders egui
+        focus (so shortcuts resume after editing BPM/pattern length), and Enter/Esc
+        inside the BPM/pattern-length fields drops focus; gating is the pure
+        `should_blur_on_key` (`blur_on_key_gating`).
+      - Committed per item (`4f57155`, `fe382ae`, `2dbf31a`, `da2c84f`, `86856c8`,
+        `293d978`, `658120f`, `899eefa`). Workspace builds warning-free; no
+        `Cargo.toml`/`lock` change; no `.bin`/snapshot change; player/TH3/timing/
+        root 2 untouched.
 
 ## In progress
 

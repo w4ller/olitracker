@@ -245,7 +245,36 @@ variant-aware (0x03/0x04/0x05). 0x03 stays byte-identical (snapshot green).
   column-0 BPM honored / column-1 not, column-0 break truncates / column-1 not).
   DECISIONS #3/#4 + UI_SPEC updated. 53 tests green, warning-free, no `.bin` change.
 
-## Not verified yet (needs the user)
+## UI step 8c (done)
+
+Richer editing across the windows, no new dependencies (commits `4f57155`,
+`fe382ae`, `2dbf31a`, `da2c84f`, `86856c8`, `293d978`, `658120f`, `899eefa`):
+
+- Note entry stamps the selected instrument + its default volume when the cell
+  volume is empty (decision 1, editor-only).
+- `Engine::with_start(song, host_rate, loop, order, row)` (clamps into range, no
+  scan-back); `new` delegates to it. Transport: Play / **Play here** (cursor) /
+  **Play order** / Stop via `start_playback_at`.
+- `Song::insert_row` / `delete_row` (shift all channels at the shown order, keep
+  the global length, return dropped/removed non-empty count); `+row`/`-row`
+  buttons.
+- Lists editable (add/duplicate/delete/rename, hex ids). Referenced delete opens a
+  `ConfirmDialog` listing the users, then reindexes via
+  `Song::{remove_instrument, remove_wavetable, remove_sample}` (pure pre-checks
+  `users_of_wavetable` / `users_of_sample` / `cell_count_using_instrument`).
+- Instrument editor: name, source type + index, default volume `0..=$F`, waveform
+  preview of the resolved source + cursor note (audible audition still a
+  placeholder).
+- Export popup: one row per TH3 target (size + `ExportReport` warnings), tempo
+  selector on a clone, used wavetable/sample counts, Export writes
+  `<project>_vXX.bin` next to the project via the shared `atomic_write_bytes`.
+- Effect-column count `fx cols`: grow immediate, lossy shrink confirmed via
+  `effects_lost_if_reduced_to`.
+- Focus addendum: clicking the Pattern/Orders grid surrenders egui focus; Enter/Esc
+  in BPM/pattern-length drops focus (gate `should_blur_on_key`).
+- Wavetable and sample editors remain placeholders. No `.bin`/snapshot change;
+  player/TH3/timing/root 2 untouched.
+
 ## Not verified yet (needs the user)
 
 - **Audio was not smoke-tested here** (no desktop session). Run
