@@ -39,8 +39,10 @@ fn pcm_song(sample: Sample) -> Song {
 
     Song {
         name: "sample_src".into(),
+        author: String::new(),
         target: Target::Th3V04,
         bpm: 120,
+        rows_per_beat: 4,
         tempo_mode: TempoMode::Legacy,
         pattern_length: 16,
         effect_columns: 1,

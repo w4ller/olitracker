@@ -43,6 +43,26 @@ impl Target {
         }
     }
 
+    /// Stable name used in `.olt` project files (see [`crate::save`]).
+    pub fn name(self) -> &'static str {
+        match self {
+            Target::Th3V03 => "Th3V03",
+            Target::Th3V04 => "Th3V04",
+            Target::Th3V05 => "Th3V05",
+        }
+    }
+
+    /// Parse a stored target name. Accepts the canonical `Th3V03` spelling plus
+    /// the shorthand `0x03` / `v03` / `03` forms (case-insensitive).
+    pub fn from_name(s: &str) -> Option<Target> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "th3v03" | "0x03" | "v03" | "03" => Some(Target::Th3V03),
+            "th3v04" | "0x04" | "v04" | "04" => Some(Target::Th3V04),
+            "th3v05" | "0x05" | "v05" | "05" => Some(Target::Th3V05),
+            _ => None,
+        }
+    }
+
     /// Capability profile derived from the target (see [`TargetProfile`]).
     ///
     /// This is a *view* over the fixed variants; it does not affect the byte
@@ -479,8 +499,14 @@ pub struct Instrument {
 #[derive(Clone, Debug)]
 pub struct Song {
     pub name: String,
+    /// Free-text author/credit line. Stored in `.olt` (decision 16); never read
+    /// by the exporters or the engine, so it has no effect on `.bin` output.
+    pub author: String,
     pub target: Target,
     pub bpm: u16,
+    /// Rows per beat for the tempo panel (decision 7). Stored in `.olt`; it does
+    /// not change the frozen `samples_per_row` / export bytes yet.
+    pub rows_per_beat: u16,
     /// How `samples_per_row` is derived (only affects the TH3 tempo table).
     pub tempo_mode: TempoMode,
     pub pattern_length: usize,
@@ -507,8 +533,10 @@ impl Song {
         }
         Song {
             name: "untitled".into(),
+            author: String::new(),
             target,
             bpm: 120,
+            rows_per_beat: 4,
             tempo_mode: TempoMode::Legacy,
             pattern_length: 64,
             effect_columns: 1,

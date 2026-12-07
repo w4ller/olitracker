@@ -185,12 +185,27 @@ byte-identical.
 ## Save format
 
 16. **Text, extension `.olt`, versioned, diff-friendly.** Implemented **std-only
-    in `core`** (no `serde`), so `core` stays dependency-free (Q4). Notes are
-    stored as musical names (`C-3`, `B-2`, `C#4`, `OFF`), never as frequency
-    counters. One single marker for an empty cell. Unknown fields are ignored; a
-    newer format version reports a clear error. `SAVE` stores the whole project
-    (unused instruments, wavetables, samples included). `EXPORT` stays as-is and
-    contains only what the song uses.
+    in `core`** (`core::save`, no `serde`), so `core` stays dependency-free (Q4).
+    Header is `olitracker <version>`; then fixed-order sections — `[song]`,
+    `[wavetable]`, `[sample]`, `[instrument]`, `[orders]`, `[pattern ch idx]` — one
+    `key value` per line, `#` comments and blank lines ignored, lists wrapped to a
+    fixed count per line. `[song]` keys: `title`, `author`, `target` (by name),
+    `bpm`, `rows_per_beat`, `tempo_mode` (via `name()`/`from_name()`),
+    `pattern_length`, `effect_columns`, `channels` (derived from the target).
+    Wavetables store `width`/`height`/`points`; samples store `loop_start` plus
+    `source` (rate_hz + i16 list) when present, else the u8 `data`; instruments
+    store `source` (`wavetable N` | `sample N`) and `volume`; orders are one line
+    of per-channel pattern indices; patterns are one block per pattern, one row
+    per line, each channel cell as `NOTE INS VOL FX...`. Notes are stored as
+    musical names using the existing note model — `C-3` is the player's reference
+    note (`36` = `freq::REF_NOTE`), pitch class `n % 12`, octave `n / 12`, so the
+    model covers `C-0`..`B-7` plus `OFF` (`96`) — never as frequency counters. A
+    **fully empty cell** is the single marker `...`; inside a partial cell an empty
+    field is `---` (note), `..` (instrument/volume) or `....` (effect), numeric
+    bytes in upper-case hex. Unknown keys/sections are ignored; a newer format
+    version reports a clear error with its line number (no panics). `SAVE` stores
+    the whole project (unused instruments, wavetables, samples included). `EXPORT`
+    stays as-is and contains only what the song uses.
 
 ## Assets
 

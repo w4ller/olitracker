@@ -6,11 +6,13 @@
 //! - [`engine`]: 6-bit DAC synthesis engine (mirrors the 6809 players)
 //! - [`metronome`]: ideal row clock (musical tempo) on the CPU-cycle timebase
 //! - [`th3`]: TH3 binary exporter (byte-compatible with the olitracker3v exporters)
+//! - [`save`]: `.olt` project save/load (versioned, std-only text format)
 //! - [`wav`]: minimal WAV writer used by headless tests
 
 pub mod engine;
 pub mod freq;
 pub mod metronome;
+pub mod save;
 pub mod song;
 pub mod th3;
 pub mod volume;

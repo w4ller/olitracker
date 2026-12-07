@@ -6,8 +6,10 @@ now, decision 14). The model is `olitracker_core::song`; export is
 
 ## Conventions
 
-- Notes are shown as musical names: `C-3`..`B-8`, `OFF` for note-off. They are
-  stored/edited as names, never as TH3 frequency counters (decision 16).
+- Notes are shown as musical names: `C-0`..`B-7`, `OFF` for note-off, matching the
+  model (0..=95 semitone, 96 = OFF; `C-3` = note `36` = the player's reference note,
+  `freq::REF_NOTE`). They are stored/edited as names, never as TH3 frequency
+  counters (decision 16).
 - A cell field that is `None` is empty/inherited. The editor displays the
   resolved/inherited value greyed, and an explicitly set value normally. There
   are no separate "set" flags (decision 3).

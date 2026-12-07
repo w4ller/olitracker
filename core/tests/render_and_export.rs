@@ -38,8 +38,10 @@ fn demo_song() -> Song {
 
     Song {
         name: "demo".into(),
+        author: String::new(),
         target: Target::Th3V03,
         bpm: 120,
+        rows_per_beat: 4,
         tempo_mode: TempoMode::Legacy,
         pattern_length: 16,
         effect_columns: 1,

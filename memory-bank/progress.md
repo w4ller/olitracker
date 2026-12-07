@@ -117,6 +117,24 @@
       (4). DECISIONS #3/#4 + UI_SPEC updated. No `.bin`/snapshot change (53 tests,
       warning-free).
 
+- [x] Song save/load (`.olt` text, std-only in `core`; step 7): new `core::save`
+      (`VERSION = 1`, magic `olitracker`, fixed-order sections `[song]`,
+      `[wavetable]`, `[sample]`, `[instrument]`, `[orders]`, `[pattern ch idx]`)
+      with `save_to_string` / `load_from_str` / `save_to_file` / `load_from_file`.
+      `SaveError { line, message }` carries 1-based line numbers and never panics
+      on user input. Unknown keys/sections ignored; a newer version is rejected.
+      Notes use musical names on the existing model (`C-3 = 36 = freq::REF_NOTE`,
+      `OFF = 96`, model `C-0`..`B-7`); a fully empty cell is `...`, partial-cell
+      empties are `---` / `..` / `....`; bytes are upper-case hex. `Song` gained
+      `author` + `rows_per_beat` (initialized in `Song::new`, builders updated).
+      `SAVE` stores the whole project; `EXPORT` unchanged. New `tests/save.rs`
+      (11): full round-trip, `save∘load∘save` stability, tempo-mode spellings,
+      bad magic / newer version / bad note / bad instrument index / bad order
+      index / truncated file (each with a line number), unknown keys ignored, and
+      export-equality for the demo songs (v03/v04/v05 x Legacy/Exact + PCM v04).
+      DECISIONS #16 + UI_SPEC note range updated. No `.bin`/snapshot change (64
+      core tests, warning-free).
+
 ## In progress
 
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
@@ -128,7 +146,6 @@
 - [ ] Milestone 4: wavetable editor (hex + drawable waveform).
 - [ ] Milestone 5: sample editor (load/trim/resample/quantize 0..=21).
 - [ ] Milestone 6: hardware/DCmoto playback tests for 0x04/0x05 (exporters + byte-level tests done).
-- [ ] Song save/load (`.olt` text, std-only in `core`; see DECISIONS #16).
 - [ ] CoCo target preset (needs CoCo player addresses first; new variant 0x06+).
 - [ ] Toolchain: move to rustc >= 1.85 (removes the pinned dependencies and
       allows eframe 0.29+ with `DragValue::range`).

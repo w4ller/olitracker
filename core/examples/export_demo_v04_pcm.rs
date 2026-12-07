@@ -76,8 +76,10 @@ fn demo_pcm_song(tempo_mode: TempoMode) -> Song {
 
     Song {
         name: "demo_pcm".into(),
+        author: String::new(),
         target: Target::Th3V04,
         bpm: 120,
+        rows_per_beat: 4,
         tempo_mode,
         pattern_length: 16,
         effect_columns: 1,
