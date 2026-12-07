@@ -134,6 +134,19 @@ fn pattern_toolbar(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
             app.delete_row();
         }
         ui.separator();
+        // Effect-column count. Reducing below a column that holds data asks for
+        // confirmation (Song::effects_lost_if_reduced_to); growing is immediate.
+        let mut cols = app.song.effect_columns as u32;
+        let fx_resp = ui.add(
+            egui::DragValue::new(&mut cols)
+                .clamp_range(1..=8u32)
+                .prefix("fx cols "),
+        );
+        if fx_resp.changed() {
+            app.focus = EditFocus::Pattern;
+            app.request_effect_columns(cols as usize);
+        }
+        ui.separator();
         match app.playing_position() {
             Some((order, row)) => {
                 ui.colored_label(

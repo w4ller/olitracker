@@ -189,7 +189,6 @@ pub enum ConfirmAction {
     DeleteInstrument(usize),
     /// Reduce the effect-column count to `n` (constructed by the effect-column
     /// control; kept here so confirmations share one modal).
-    #[allow(dead_code)]
     SetEffectColumns(usize),
 }
 
@@ -1013,8 +1012,40 @@ impl OliTrackerApp {
         });
     }
 
-    // --- Lists editing (instruments / wavetables / samples) ---------------
+    /// Request a new effect-column count. Growing (or a lossless shrink) applies
+    /// immediately; a shrink that would drop non-empty effects in higher columns
+    /// opens a confirmation first (see [`Song::effects_lost_if_reduced_to`]).
+    pub fn request_effect_columns(&mut self, new: usize) {
+        let new = new.max(1);
+        if new == self.song.effect_columns {
+            return;
+        }
+        if new < self.song.effect_columns {
+            let lost = self.song.effects_lost_if_reduced_to(new);
+            if lost > 0 {
+                self.confirm = Some(ConfirmDialog {
+                    title: "Reduce effect columns".to_owned(),
+                    message: format!(
+                        "Reducing effect columns to {new} drops {lost} non-empty \
+                         effect(s) in the higher column(s). Reduce anyway?"
+                    ),
+                    action: ConfirmAction::SetEffectColumns(new),
+                });
+                return;
+            }
+        }
+        // Grow, or shrink with nothing to lose: apply now.
+        self.push_undo();
+        let lost = self.song.set_effect_columns(new);
+        self.clamp_cursor();
+        self.status = Some(if lost > 0 {
+            format!("effect columns set to {new}: {lost} effect(s) dropped")
+        } else {
+            format!("effect columns set to {new}")
+        });
+    }
 
+    // --- Lists editing (instruments / wavetables / samples) ---------------
     /// A fresh standard square wavetable (used for new wavetables).
     fn square_wavetable(name: String) -> Wavetable {
         let mut wave = [0u8; WAVE_LEN];
@@ -2072,6 +2103,42 @@ mod tests {
         assert_eq!(app.song.target, target_before);
 
         let _ = std::fs::remove_file(&bin_path);
+    }
+
+    #[test]
+    fn request_effect_columns_confirms_only_when_data_would_be_lost() {
+        use olitracker_core::song::Effect;
+        let mut app = blank();
+        app.song.set_effect_columns(2);
+        assert_eq!(app.song.effect_columns, 2);
+
+        // Growing applies immediately, no dialog.
+        app.request_effect_columns(3);
+        assert!(app.confirm.is_none());
+        assert_eq!(app.song.effect_columns, 3);
+
+        // Put an effect in column 2; shrinking to 1 would drop it -> confirm.
+        let pat = app.pattern_of(0).unwrap();
+        app.song
+            .row_mut(0, pat, 0)
+            .unwrap()
+            .set_effect(2, Some(Effect { kind: 0x0D, param: 0 }));
+        app.request_effect_columns(1);
+        assert!(app.confirm.is_some(), "lossy shrink must confirm");
+        assert_eq!(app.song.effect_columns, 3, "not applied before confirming");
+
+        // Confirming applies the shrink and drops the column-2 effect.
+        let action = app.confirm.take().unwrap().action;
+        app.run_confirm(action);
+        assert_eq!(app.song.effect_columns, 1);
+
+        // A lossless shrink (column 1 empty) applies immediately.
+        app.request_effect_columns(2);
+        assert!(app.confirm.is_none());
+        assert_eq!(app.song.effect_columns, 2);
+        app.request_effect_columns(1);
+        assert!(app.confirm.is_none(), "empty column 1 shrink is lossless");
+        assert_eq!(app.song.effect_columns, 1);
     }
 
     #[test]
