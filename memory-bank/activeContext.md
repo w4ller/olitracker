@@ -133,6 +133,20 @@ variant-aware (0x03/0x04/0x05). 0x03 stays byte-identical (snapshot green).
   structure + exact sample bytes, snapshots, tempo-only diff.
 - Tests: `export_variants` adds 7 + `export_v04_pcm` adds 3 -> 31 green total.
 
+## UI plan and target profile (steps 1-2 done)
+
+- `docs/DECISIONS.md` + `docs/UI_SPEC.md` written (from the approved plan, with
+  corrections): Option-based cells kept (no `Cell` rewrite, no `*_set` flags);
+  instrument volume is an editor default only; wavetable points stored at
+  **source resolution** and quantized by `quantize_wavetable`; samples keep
+  `source: Option<SourcePcm>` authoritative; `.olt` is std-only text; WAV import
+  std-only; `TargetProfile` is derived from `Target`.
+- `core::song`: additive `Target::profile() -> TargetProfile` (channels,
+  dac_bits, per_channel_max, supports_volume/instrument/effects, allowed_effects)
+  + `EFFECT_BREAK = 0x0D` / `EFFECT_BPM = 0xF0`. 0x03/0x04 have volume+instrument;
+  0x05 has neither (fixed per-channel instrument) but honors break/BPM. No
+  exporter/byte change; snapshot tests green (33 core tests).
+
 ## Not verified yet (needs the user)
 
 - **Audio was not smoke-tested here** (no desktop session). Run
@@ -173,10 +187,15 @@ The machine has rustc/cargo **1.75.0** (no rustup); both crates declare
 ## Open decisions
 
 - Effect set for the tracker UI: start with 0x0D (break) and 0xF0 (BPM),
-  which are the only ones the players understand today.
+  which are the only ones the players understand today. Decided (see
+  `docs/DECISIONS.md` #3/#6): effect columns are editor/storage only; the
+  exporter and engine read only the first column until effect ID 0x06 is
+  ratified.
 - Live song edits while previewing: currently the engine holds a snapshot and
   the stream is rebuilt on Play; a command channel / `Arc<Mutex>` hot-reload is
   postponed to milestone 3 (pattern editor).
-- Song file format: MessagePack via rmp-serde planned (serde not added yet).
+- Song file format: decided (`docs/DECISIONS.md` #16) — hand-rolled, std-only,
+  versioned text `.olt` in `core` (no serde). The earlier MessagePack/rmp-serde
+  idea is dropped.
 
 

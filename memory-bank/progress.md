@@ -61,6 +61,14 @@
         with sample dir (offset 0, len 64, loop `0xFFFF`) + data block, guarding
         the PCM path (`export_v04_pcm` tests: structure + exact sample bytes,
         snapshots, tempo-only diff).
+- [x] UI plan docs (steps 1-2): `docs/DECISIONS.md` (17 decisions, corrected) +
+      `docs/UI_SPEC.md` (one section per window). Option-based cells (no Cell
+      rewrite, no `*_set` flags), source-resolution wavetables + `quantize_wavetable`,
+      samples keep `source: Option<SourcePcm>` authoritative, `.olt` std-only text,
+      WAV import std-only, derived `TargetProfile`.
+- [x] `core::song`: additive `TargetProfile` + `Target::profile()` and effect ID
+      consts (`EFFECT_BREAK = 0x0D`, `EFFECT_BPM = 0xF0`); 2 unit tests. No byte
+      change (snapshot tests green, 33 core tests).
 
 ## In progress
 
@@ -73,7 +81,7 @@
 - [ ] Milestone 4: wavetable editor (hex + drawable waveform).
 - [ ] Milestone 5: sample editor (load/trim/resample/quantize 0..=21).
 - [ ] Milestone 6: hardware/DCmoto playback tests for 0x04/0x05 (exporters + byte-level tests done).
-- [ ] Song save/load (serde + rmp-serde).
+- [ ] Song save/load (`.olt` text, std-only in `core`; see DECISIONS #16).
 - [ ] CoCo target preset (needs CoCo player addresses first; new variant 0x06+).
 - [ ] Toolchain: move to rustc >= 1.85 (removes the pinned dependencies and
       allows eframe 0.29+ with `DragValue::range`).

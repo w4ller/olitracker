@@ -9,6 +9,11 @@ pub const NOTE_PAUSE: u8 = 96;
 /// DAC amplitude steps per channel: 3 channels * 21 = 63 = 6-bit DAC full scale.
 pub const WAVE_MAX: u8 = 21;
 
+/// Effect ID: pattern break (stops the order scan / ends the row run).
+pub const EFFECT_BREAK: u8 = 0x0D;
+/// Effect ID: BPM change (only honored on channel 0 by the exporters).
+pub const EFFECT_BPM: u8 = 0xF0;
+
 /// Export target / format variant. One tracker project has exactly one target.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Target {
@@ -37,6 +42,77 @@ impl Target {
             Target::Th3V05 => 0x05,
         }
     }
+
+    /// Capability profile derived from the target (see [`TargetProfile`]).
+    ///
+    /// This is a *view* over the fixed variants; it does not affect the byte
+    /// layout or the exporters. The editor uses it to grey out unsupported
+    /// columns and the exporter uses it to report what it drops. `channels`
+    /// mirrors [`Target::channel_count`] today; a future 2-/4-channel variant
+    /// would carry its own profile without changing the model shape.
+    pub fn profile(self) -> TargetProfile {
+        let allowed_effects: &'static [u8] = &[EFFECT_BREAK, EFFECT_BPM];
+        match self {
+            // 0x03: 3 wavetable channels + volume + per-cell instruments.
+            Target::Th3V03 => TargetProfile {
+                channels: 3,
+                dac_bits: 6,
+                per_channel_max: WAVE_MAX,
+                supports_volume: true,
+                supports_instrument: true,
+                supports_effects: true,
+                allowed_effects,
+            },
+            // 0x04: 2 wavetable + 1 PCM channel; volume + per-cell instruments.
+            Target::Th3V04 => TargetProfile {
+                channels: 3,
+                dac_bits: 6,
+                per_channel_max: WAVE_MAX,
+                supports_volume: true,
+                supports_instrument: true,
+                supports_effects: true,
+                allowed_effects,
+            },
+            // 0x05: 3 wavetable channels, no volume column, one fixed instrument
+            // per channel (not selectable per cell). Break/BPM are still honored
+            // via the shared tempo table.
+            Target::Th3V05 => TargetProfile {
+                channels: 3,
+                dac_bits: 6,
+                per_channel_max: WAVE_MAX,
+                supports_volume: false,
+                supports_instrument: false,
+                supports_effects: true,
+                allowed_effects,
+            },
+        }
+    }
+}
+
+/// Capability description of an export target, derived by [`Target::profile`].
+///
+/// Describes what a target can express, so the editor can grey out unsupported
+/// columns (without ever deleting their data) and the exporter can report what
+/// it drops. Channels are a profile property rather than a constant so future
+/// 2- and 4-channel variants fit without reshaping the model. This struct never
+/// affects the frozen TH3 byte layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetProfile {
+    /// Total DAC channels (wavetable + PCM).
+    pub channels: usize,
+    /// DAC resolution in bits (6 for the Thomson DAC).
+    pub dac_bits: u8,
+    /// Maximum amplitude step per channel ([`WAVE_MAX`] = 21; `3 * 21 = 63`).
+    pub per_channel_max: u8,
+    /// Whether a per-cell volume column can be set.
+    pub supports_volume: bool,
+    /// Whether an instrument can be selected per cell (0x05 fixes one per
+    /// channel instead).
+    pub supports_instrument: bool,
+    /// Whether effect columns are honored at all (break / BPM).
+    pub supports_effects: bool,
+    /// Effect IDs the exporter understands for this target.
+    pub allowed_effects: &'static [u8],
 }
 
 /// How the exporter turns a song BPM into the per-row tick count
@@ -161,5 +237,42 @@ impl Song {
             patterns: vec![vec![Pattern::new(64)], vec![Pattern::new(64)], vec![Pattern::new(64)]],
             orders: vec![[0, 0, 0]],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_matches_legacy_helpers() {
+        for t in [Target::Th3V03, Target::Th3V04, Target::Th3V05] {
+            let p = t.profile();
+            assert_eq!(p.channels, t.channel_count(), "channels must mirror channel_count()");
+            assert_eq!(p.supports_volume, t.has_volume(), "volume flag must mirror has_volume()");
+            assert_eq!(p.dac_bits, 6);
+            assert_eq!(p.per_channel_max, WAVE_MAX);
+            assert!(p.supports_effects);
+            assert!(p.allowed_effects.contains(&EFFECT_BREAK));
+            assert!(p.allowed_effects.contains(&EFFECT_BPM));
+        }
+    }
+
+    #[test]
+    fn profile_capability_flags_per_variant() {
+        // 0x03 / 0x04: per-cell volume and instrument.
+        for t in [Target::Th3V03, Target::Th3V04] {
+            let p = t.profile();
+            assert!(p.supports_volume);
+            assert!(p.supports_instrument);
+        }
+        // 0x05: no volume column, instrument fixed per channel.
+        let p = Target::Th3V05.profile();
+        assert!(!p.supports_volume);
+        assert!(!p.supports_instrument);
+        // PCM distinction stays on the enum, not the profile.
+        assert!(Target::Th3V04.has_pcm_channel());
+        assert!(!Target::Th3V03.has_pcm_channel());
+        assert!(!Target::Th3V05.has_pcm_channel());
     }
 }
