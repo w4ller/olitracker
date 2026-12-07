@@ -67,19 +67,33 @@ byte-identical.
 
 ## Wavetables and samples
 
-8. **Wavetables — source resolution.** Length and resolution are variable in the
-   model; the editor starts at 256 points. Wavetable points are stored at
-   **source resolution** (e.g. `u16` normalized, or `u8` 0..=255 plus an
-   explicit resolution/max field), **not** pre-quantized to 0..=21.
+8. **Wavetables — variable width and height, source resolution.** A wavetable is
+   `Wavetable { name, width: usize, height: u16, points: Vec<u16> }` where every
+   point is in `0..=height` and `points.len() == width` (enforced by
+   `Wavetable::new`). The standard/default is **256 wide x height 21**
+   (`Wavetable::standard`, `height == WAVE_MAX == 21`), which stores DAC-native
+   `0..=21` values — the same bytes as the old `Box<[u8; 256]>`.
 
-   Quantization to the DAC range happens only in
-   `quantize_wavetable(points, target)` → `[0..=21; ...]`, used by **both**
-   preview and export. The exporter resamples/pads/clamps to exactly 256 points
-   (0x05: `3 * 256`).
+   Quantization happens only in `quantize_wavetable(&wavetable, &profile) ->
+   [u8; 256]`, used by **both** preview ([`Engine`]) and export, so what is heard
+   equals what is exported (decision 10):
 
-   *Identity guarantee:* for every legacy value `v` in `0..=21`,
-   `quantize_wavetable(upscale(v)) == v`, so demos converted to the new
-   representation stay byte-identical (guarded by a unit test).
+   - **Resampling width → 256:** nearest-neighbour, integer-only. Output cell `o`
+     reads source point `s = o * width / 256` (integer floor). A 256-wide table
+     maps one-to-one (`s == o`) and is reproduced exactly; a 32-wide table
+     repeats each point 8 times; wider tables decimate.
+   - **Rescaling height → `profile.per_channel_max`:** round-to-nearest (half up),
+     done in integers as `(2*p*max + height) / (2*height)`, clamped to `0..=max`.
+
+   *Identity guarantee:* when `width == 256` and `height == profile.per_channel_max`
+   (the standard `256 x 21` table for a 21-max target) `quantize_wavetable`
+   returns the 256 points verbatim, so the demo exports stay byte-identical. The
+   exporter still emits exactly 256 bytes per used instrument (0x05: `3 * 256`),
+   and quantization touches only the wavetable data. Guarded by unit tests
+   (`quantize_standard_wavetable_is_identity`,
+   `quantize_short_width_resamples_deterministically`,
+   `quantize_rescales_height_within_range`,
+   `wavetable_constructor_validates_invariant`) and by the byte-snapshot suites.
 
 9. **Samples — source is authoritative.** `Sample.source: Option<SourcePcm>`
    holds the full-resolution mono source retained from WAV import. When `Some`,

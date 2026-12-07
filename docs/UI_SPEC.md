@@ -83,16 +83,23 @@ now, decision 14). The model is `olitracker_core::song`; export is
 ## Wavetable editor
 
 - **Purpose:** edit one wavetable.
-- **Data read/written:** `Wavetable { name, points }` — variable length/
-  resolution, editor starts at 256 points. Points are stored at **source
-  resolution** (e.g. `u16` normalized, or `u8` 0..=255 plus an explicit
-  resolution/max field), **not** pre-quantized to 0..=21 (decision 8).
-  `quantize_wavetable(points, target)` yields the exported 256 × 0..=21 and
-  feeds the preview too (decision 10).
-- **Actions:** freehand draw; presets (sine, saw, square, tri); WAV import;
-  zoom/pan; preview of the quantized result for the current target.
+- **Data read/written:** `Wavetable { name, width, height, points }` where each
+  point is in `0..=height` and `points.len() == width`. Length (width) and
+  amplitude resolution (height) are variable; the default/standard is
+  **256 wide x height 21** (`Wavetable::standard`), i.e. DAC-native `0..=21`
+  points (decision 8). `quantize_wavetable(&wavetable, &profile)` yields the
+  exported/preview `[0..=21; 256]` — nearest-neighbour width resample +
+  round-half-up height rescale — and feeds both preview and export
+  (decision 10).
+- **Actions:** edit `name`; edit **Width** and **Height** (defaults 256 / 21);
+  choose a numeric view (**Dec/Hex**) to inspect and enter points; freehand
+  draw; presets (sine, saw, square, tri) built via `Wavetable::standard`; WAV
+  import; preview of the quantized result for the current target. Width/height
+  edits must preserve the `points.len() == width` and `point <= height`
+  invariants (`Wavetable::new` rejects violations).
 - **Not copied from Furnace:** chip-specific wavetable packing and the hex-only
-  view — we offer both draw and an optional numeric/hex view.
+  view — we offer both draw and an optional numeric Dec/Hex view. **FM and
+  WaveTools are not in scope for now**: a wavetable is a plain point array.
 
 ## Sample editor
 
