@@ -59,6 +59,22 @@ fn pattern_toolbar(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.heading("Pattern");
         ui.separator();
+        // Edit-mode indicator (Space toggles it): a visible colour change so the
+        // user knows whether keys will write to the grid. Clickable too.
+        let (edit_label, edit_color) = if app.edit_mode {
+            ("EDIT ON", egui::Color32::LIGHT_GREEN)
+        } else {
+            ("EDIT OFF", egui::Color32::from_rgb(214, 120, 60))
+        };
+        if ui
+            .add(egui::Button::new(
+                egui::RichText::new(edit_label).color(edit_color).strong(),
+            ))
+            .clicked()
+        {
+            app.edit_mode = !app.edit_mode;
+        }
+        ui.separator();
         ui.label(format!("order {:02X}", app.current_order));
         ui.separator();
         ui.label(format!("oct {}", app.octave));
@@ -103,8 +119,9 @@ fn pattern_toolbar(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
     });
     ui.label(
         egui::RichText::new(
-            "arrows move · tab/shift-tab column · letters = notes · hex = ins/vol/fx · \
-             ` = OFF · del clears · ctrl+c/x/v/a · ctrl+z/y undo/redo",
+            "arrows move · tab = OFF · letters = notes · hex = ins/vol/fx · \
+             del clears · enter play/stop · space edit on/off · ctrl+c/x/v/a · \
+             ctrl+z/y undo/redo",
         )
         .small()
         .weak(),
@@ -129,7 +146,7 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
     if take_key_mod(ctx, egui::Modifiers::SHIFT, egui::Key::Tab) {
         // Shift+Tab: intentionally unassigned.
     } else if take_key(ctx, egui::Key::Tab) {
-        app.enter_off();
+        app.try_enter_off();
     }
     if take_key(ctx, egui::Key::ArrowUp) {
         app.move_row(-1, shift);
@@ -154,7 +171,7 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
     }
 
     if take_key(ctx, egui::Key::Delete) {
-        app.delete();
+        app.try_delete();
     }
     // Octave: numpad "/" (down) and "*" (up) are primary (Italian keyboard);
     // `[` / `]` stay as secondary. egui 0.27 has no numpad key variants, so `/`
@@ -189,18 +206,17 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
         return;
     }
 
-    // Data entry: notes on the note field, hex on the byte/effect fields.
+    // Data entry: notes on the note field, hex on the byte/effect fields. The
+    // `try_*` helpers honor edit mode (OFF => key is consumed but nothing written).
     match app.field_kind(app.cursor_local()) {
         FieldKind::Note => {
             if let Some(semitone) = take_note(ctx) {
-                if let Some(note) = app.note_for_semitone(semitone) {
-                    app.enter_note(note);
-                }
+                app.try_enter_note(semitone);
             }
         }
         _ => {
             if let Some(digit) = take_hex(ctx) {
-                app.enter_hex(digit);
+                app.try_enter_hex(digit);
             }
         }
     }

@@ -593,6 +593,39 @@ impl OliTrackerApp {
         }
     }
 
+    /// Enter a note from a piano semitone offset (`0..=24`), honoring edit mode.
+    /// When edit mode is OFF nothing is written: note keys only preview the sound
+    /// (not implemented yet, so they are a no-op) while the cursor still moves.
+    pub fn try_enter_note(&mut self, semitone: u8) {
+        if !self.edit_mode {
+            return;
+        }
+        if let Some(note) = self.note_for_semitone(semitone) {
+            self.enter_note(note);
+        }
+    }
+
+    /// Enter one hex nibble, honoring edit mode (no write when OFF).
+    pub fn try_enter_hex(&mut self, digit: u8) {
+        if self.edit_mode {
+            self.enter_hex(digit);
+        }
+    }
+
+    /// Write OFF/note-off to the cursor row, honoring edit mode.
+    pub fn try_enter_off(&mut self) {
+        if self.edit_mode {
+            self.enter_off();
+        }
+    }
+
+    /// Clear the cursor field / block, honoring edit mode.
+    pub fn try_delete(&mut self) {
+        if self.edit_mode {
+            self.delete();
+        }
+    }
+
     /// Enter `note` (0..=95) into the cursor cell, snapshotting for undo.
     pub fn enter_note(&mut self, note: u8) {
         self.edit_current_cell(|row| row.note = Some(note));
@@ -1023,6 +1056,11 @@ impl eframe::App for OliTrackerApp {
                     self.start_playback();
                 }
             }
+            // Space toggles Edit mode. Consumed so it never activates a focused
+            // button; the pattern toolbar shows EDIT ON / OFF with a colour change.
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+                self.edit_mode = !self.edit_mode;
+            }
         }
 
         // Menu bar (always visible).
@@ -1389,6 +1427,28 @@ mod tests {
         app.octave = 7;
         assert_eq!(app.note_for_semitone(24), None); // 7*12 + 24 = 108
         assert_eq!(app.note_for_semitone(11), Some(95));
+    }
+
+    #[test]
+    fn edit_mode_off_blocks_note_and_hex_writes() {
+        let mut app = blank();
+        app.edit_mode = false;
+        // Note key (Z = semitone 0) does not write while OFF.
+        app.try_enter_note(0);
+        assert_eq!(note_at(&app, 0), None);
+        assert!(!app.undo.can_undo(), "no snapshot pushed when OFF");
+
+        // Hex entry does not write while OFF.
+        app.cursor = PatternCursor { row: 0, field: 1 };
+        app.try_enter_hex(0x5);
+        let pat = app.pattern_of(0).unwrap();
+        assert_eq!(app.song.row(0, pat, 0).unwrap().instrument, None);
+
+        // Turning edit mode back on restores writes (Z at base octave 3 => C-3).
+        app.edit_mode = true;
+        app.cursor = PatternCursor { row: 0, field: 0 };
+        app.try_enter_note(0);
+        assert_eq!(note_at(&app, 0), Some(36));
     }
 }
 
