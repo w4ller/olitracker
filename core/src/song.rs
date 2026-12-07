@@ -290,15 +290,112 @@ pub fn quantize_wavetable(wave: &Wavetable, profile: &TargetProfile) -> [u8; WAV
     out
 }
 
-/// A PCM sample, already quantized to 0..=21 (DAC native). `loop_start = None`
-/// is a one-shot sample. Instruments reference samples by index.
+/// Full-resolution mono PCM source, exactly as left by WAV import.
+///
+/// Samples are kept at source resolution (signed 16-bit, mono) and are **not**
+/// pre-quantized to the DAC range. When a [`Sample`] carries `Some(SourcePcm)`
+/// the source is authoritative and the DAC bytes are derived on demand by
+/// [`quantize_sample`]; `Sample::data` is then only a cache. This type is
+/// std-only (no audio-decoder dependency).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourcePcm {
+    /// Source sample rate in Hz (e.g. 44100).
+    pub rate_hz: u32,
+    /// Full-resolution mono samples, signed 16-bit.
+    pub samples: Vec<i16>,
+}
+
+/// A PCM sample. `loop_start = None` is a one-shot sample. Instruments
+/// reference samples by index.
+///
+/// The effective DAC bytes used by the exporter and the preview are chosen by
+/// [`resolved_sample_data`]: when [`Sample::source`] is `Some` the source is
+/// authoritative and the bytes are derived with [`quantize_sample`]; when it is
+/// `None` (legacy/demo data) `data` is authoritative and exported unchanged.
 #[derive(Clone, Debug)]
 pub struct Sample {
     pub name: String,
     /// Quantized to 0..=21 (DAC native), max [`MAX_SAMPLE_LEN`] bytes.
+    ///
+    /// When [`Sample::source`] is `Some` this is a **derived cache** (refresh it
+    /// with [`quantize_sample`]); when `None` it is authoritative.
     pub data: Vec<u8>,
+    /// Full-resolution mono source (authoritative when `Some`).
+    pub source: Option<SourcePcm>,
     /// Forward loop start, None = one-shot.
     pub loop_start: Option<u16>,
+}
+
+/// Resample a full-resolution mono source to `target_rate` and normalize it to
+/// the target's per-channel DAC range (`0..=profile.per_channel_max`).
+///
+/// This is the PCM counterpart of [`quantize_wavetable`] and the single
+/// quantizer used by **both** the 0x04 exporter and the audio preview
+/// (decision 10), so what is heard equals what is exported. `target_rate` is the
+/// DAC PCM tick rate the stored bytes will be stepped at (see
+/// [`crate::engine::Timing::pcm_tick_rate`]: 5000 Hz for 0x04), shared by both
+/// call sites so their bytes are identical.
+///
+/// **Resampling (source rate -> `target_rate`):** length-only, nearest-
+/// neighbour, integer-only. The output has `out_len = samples.len() *
+/// target_rate / rate_hz` (integer floor) samples; output index `o` reads source
+/// index `i = o * samples.len() / out_len` (integer floor). When `target_rate ==
+/// rate_hz` the length is unchanged and the mapping is the identity.
+///
+/// **Normalization (signed i16 -> `0..=max`):** the signed range
+/// `-32768..=32767` maps linearly onto `0..=max` (round-half-up, integers:
+/// `(2*q*max + span) / (2*span)` with `q = p + 32768`, `span = 65535`), clamped
+/// to `0..=max`. By this convention a **silent** source (`p == 0`) maps to the
+/// middle level `round(max/2)` (11 for max 21, 16 for max 31); `-32768 -> 0` and
+/// `32767 -> max`. A mid-scale value for silence matches the DAC's centered
+/// convention (cf. [`crate::engine::Engine::next_sample`], which maps DAC `0..63`
+/// around 0.0).
+///
+/// *Guards:* an empty source, or a zero `rate_hz`/`target_rate`, yields an empty
+/// vector; a zero `per_channel_max` yields `out_len` zeros.
+pub fn quantize_sample(source: &SourcePcm, profile: &TargetProfile, target_rate: u32) -> Vec<u8> {
+    let in_len = source.samples.len();
+    if in_len == 0 || source.rate_hz == 0 || target_rate == 0 {
+        return Vec::new();
+    }
+    let out_len = ((in_len as u64 * target_rate as u64) / source.rate_hz as u64) as usize;
+    if out_len == 0 {
+        return Vec::new();
+    }
+    let max = profile.per_channel_max as i64;
+    if max <= 0 {
+        return vec![0u8; out_len];
+    }
+    // -32768..=32767 -> q in 0..=65535; span = 65535 (max signed distance).
+    const MID: i64 = 32768;
+    const SPAN: i64 = 65535;
+    let mut out = Vec::with_capacity(out_len);
+    for o in 0..out_len {
+        let s = o * in_len / out_len;
+        let q = source.samples[s] as i64 + MID; // 0..=65535
+        // round-half-up of q * max / SPAN, clamped to 0..=max.
+        let scaled = (2 * q * max + SPAN) / (2 * SPAN);
+        out.push(scaled.clamp(0, max) as u8);
+    }
+    out
+}
+
+/// Effective DAC bytes for a sample at export/preview time (decision 10).
+///
+/// When [`Sample::source`] is `Some`, the source is authoritative and the bytes
+/// are derived with [`quantize_sample`] at `target_rate`; otherwise `data` is
+/// authoritative (legacy/demo) and returned unchanged (no clone). Both the
+/// exporters and the audio preview go through this so what is heard equals what
+/// is exported.
+pub fn resolved_sample_data<'a>(
+    sample: &'a Sample,
+    profile: &TargetProfile,
+    target_rate: u32,
+) -> std::borrow::Cow<'a, [u8]> {
+    match &sample.source {
+        Some(src) => std::borrow::Cow::Owned(quantize_sample(src, profile, target_rate)),
+        None => std::borrow::Cow::Borrowed(&sample.data),
+    }
 }
 
 /// Which flat list an instrument draws its waveform from, plus the index into
@@ -394,6 +491,18 @@ impl Song {
     pub fn sample_of(&self, i: usize) -> Option<&Sample> {
         match self.instruments.get(i)?.source {
             InstrumentSource::Sample(idx) => self.samples.get(idx),
+            InstrumentSource::Wavetable(_) => None,
+        }
+    }
+
+    /// Resolve instrument `i`'s PCM sample **index**, if it references one.
+    ///
+    /// The engine pre-resolves every sample's effective DAC bytes once (via
+    /// [`resolved_sample_data`]) and indexes that cache with this, instead of
+    /// re-quantizing per PCM tick.
+    pub fn sample_index_of(&self, i: usize) -> Option<usize> {
+        match self.instruments.get(i)?.source {
+            InstrumentSource::Sample(idx) => Some(idx),
             InstrumentSource::Wavetable(_) => None,
         }
     }
@@ -528,5 +637,130 @@ mod tests {
         let ok = Wavetable::new("ok", 3, 21, vec![0, 21, 7]).unwrap();
         assert_eq!(ok.width, ok.points.len());
         assert_eq!(ok.width, 3);
+    }
+
+    // A `TargetProfile` with an arbitrary per-channel maximum, for exercising
+    // `quantize_sample` at max levels other than the 21 used by the real targets.
+    fn profile_max(max: u8) -> TargetProfile {
+        TargetProfile {
+            channels: 3,
+            dac_bits: 6,
+            per_channel_max: max,
+            supports_volume: true,
+            supports_instrument: true,
+            supports_effects: true,
+            allowed_effects: &[],
+        }
+    }
+
+    #[test]
+    fn quantize_sample_silence_maps_to_middle() {
+        // A silent source (all zero) maps to round(max/2): 11 for max 21, 16 for 31
+        // (DAC-centered convention, matching the decaying-tone fixture center 10.5).
+        let src = SourcePcm {
+            rate_hz: 5000,
+            samples: vec![0i16; 16],
+        };
+        let out21 = quantize_sample(&src, &Target::Th3V03.profile(), 5000);
+        assert_eq!(out21.len(), 16);
+        assert!(
+            out21.iter().all(|&b| b == 11),
+            "silence must map to 11 for max 21: {out21:?}"
+        );
+        let out31 = quantize_sample(&src, &profile_max(31), 5000);
+        assert!(
+            out31.iter().all(|&b| b == 16),
+            "silence must map to 16 for max 31: {out31:?}"
+        );
+    }
+
+    #[test]
+    fn quantize_sample_endpoints_and_monotonic() {
+        // Full signed extremes land on 0 and max; the ramp stays non-decreasing.
+        let src = SourcePcm {
+            rate_hz: 5000,
+            samples: vec![i16::MIN, -1, 0, 1, i16::MAX],
+        };
+        let out = quantize_sample(&src, &Target::Th3V03.profile(), 5000);
+        assert_eq!(out[0], 0, "i16::MIN must map to 0");
+        assert_eq!(*out.last().unwrap(), WAVE_MAX, "i16::MAX must map to max");
+        assert!(
+            out.windows(2).all(|w| w[0] <= w[1]),
+            "output must be monotonic non-decreasing: {out:?}"
+        );
+    }
+
+    #[test]
+    fn quantize_sample_within_range_and_deterministic() {
+        // A full-scale ramp quantized at max 21 and max 31 stays in range and is
+        // reproducible across calls.
+        let samples: Vec<i16> = (0..64)
+            .map(|i| ((i as f64 / 63.0) * 65535.0 - 32768.0).round() as i16)
+            .collect();
+        let src = SourcePcm { rate_hz: 5000, samples };
+        for max in [21u8, 31u8] {
+            let profile = profile_max(max);
+            let a = quantize_sample(&src, &profile, 5000);
+            let b = quantize_sample(&src, &profile, 5000);
+            assert_eq!(a, b, "quantize_sample must be deterministic");
+            assert!(a.iter().all(|&v| v <= max), "value above max {max}: {a:?}");
+        }
+    }
+
+    #[test]
+    fn quantize_sample_resamples_to_target_rate() {
+        // 480 source samples @44100 -> @44100 identity (480), @22050 = 240,
+        // @88200 = 960. Length is len * target_rate / rate_hz (integer floor).
+        let samples: Vec<i16> = (0..480).map(|i| ((i as i32 - 240) * 120) as i16).collect();
+        let src = SourcePcm { rate_hz: 44100, samples };
+        let profile = Target::Th3V03.profile();
+        assert_eq!(quantize_sample(&src, &profile, 44100).len(), 480);
+        assert_eq!(quantize_sample(&src, &profile, 22050).len(), 240);
+        assert_eq!(quantize_sample(&src, &profile, 88200).len(), 960);
+    }
+
+    #[test]
+    fn quantize_sample_guards() {
+        let profile = Target::Th3V03.profile();
+        let empty = SourcePcm { rate_hz: 44100, samples: Vec::new() };
+        assert!(quantize_sample(&empty, &profile, 5000).is_empty());
+        let zero_rate = SourcePcm { rate_hz: 0, samples: vec![0, 1, 2] };
+        assert!(quantize_sample(&zero_rate, &profile, 5000).is_empty());
+        let src = SourcePcm { rate_hz: 44100, samples: vec![0, 1, 2] };
+        assert!(quantize_sample(&src, &profile, 0).is_empty());
+        // Down-resampling below one sample yields an empty vector.
+        assert!(quantize_sample(&src, &profile, 5000).is_empty());
+        // Zero per-channel max yields zeros of the resampled length.
+        let native = SourcePcm { rate_hz: 5000, samples: vec![5, 6, 7] };
+        assert_eq!(quantize_sample(&native, &profile_max(0), 5000), vec![0u8; 3]);
+    }
+
+    #[test]
+    fn resolved_sample_data_prefers_source_then_data() {
+        // None -> data is authoritative and returned unchanged.
+        let data = vec![1u8, 2, 3, 21];
+        let none = Sample {
+            name: "d".into(),
+            data: data.clone(),
+            source: None,
+            loop_start: None,
+        };
+        let resolved = resolved_sample_data(&none, &Target::Th3V03.profile(), 5000);
+        assert_eq!(&resolved[..], &data[..]);
+
+        // Some -> the source drives the output; stale `data` is ignored.
+        let src = SourcePcm { rate_hz: 5000, samples: vec![i16::MAX; 3] };
+        let some = Sample {
+            name: "s".into(),
+            data: vec![0, 0, 0],
+            source: Some(src),
+            loop_start: None,
+        };
+        let resolved = resolved_sample_data(&some, &Target::Th3V03.profile(), 5000);
+        assert_eq!(
+            &resolved[..],
+            &[WAVE_MAX, WAVE_MAX, WAVE_MAX][..],
+            "source must drive the output, not the stale data cache"
+        );
     }
 }

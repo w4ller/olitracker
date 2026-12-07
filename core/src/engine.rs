@@ -10,7 +10,9 @@
 use std::sync::Arc;
 
 use crate::freq;
-use crate::song::{quantize_wavetable, Song, Target, TempoMode, NOTE_PAUSE, WAVE_LEN};
+use crate::song::{
+    quantize_wavetable, resolved_sample_data, Song, Target, TempoMode, NOTE_PAUSE, WAVE_LEN,
+};
 use crate::volume::VOLUME_TABLE;
 
 /// Per-variant timing profile. Two independent cycle numbers live here and must
@@ -95,6 +97,16 @@ impl Timing {
     /// reports the PCM loop; use [`Timing::tick_cycles_for`] for the exact clock.
     pub fn tick_rate(&self) -> f64 {
         1_000_000.0 / self.tick_cycles
+    }
+
+    /// Integer DAC tick rate in Hz of the PCM MainLoop (`1 MHz / tick_cycles`,
+    /// rounded). This is the rate a stored PCM byte is stepped at on the root
+    /// note, so it is the `target_rate` used to derive a sample's DAC bytes from
+    /// its [`crate::song::SourcePcm`] in **both** export and preview
+    /// ([`crate::song::quantize_sample`]), keeping heard == exported. 0x04
+    /// measures 200-cycle ticks, so this is 5000 Hz.
+    pub fn pcm_tick_rate(&self) -> u32 {
+        (1_000_000.0 / self.tick_cycles).round() as u32
     }
 
     /// DAC tick clock (cycles) for a channel-2 mode. 0x03/0x05 have a single
@@ -195,6 +207,11 @@ pub struct Engine {
     /// [`quantize_wavetable`] so preview equals export and the DAC tick loop stays
     /// allocation- and math-free. Indexed by wavetable index.
     wave_tables: Vec<[u8; WAVE_LEN]>,
+    /// Per-sample effective DAC bytes, resolved once via [`resolved_sample_data`]
+    /// (source quantized at the PCM tick rate, or `data` verbatim) so preview
+    /// equals export and the tick loop has no per-tick math/allocation. Indexed by
+    /// sample index.
+    samples: Vec<Vec<u8>>,
     channels: [Channel; 3],
     order: usize,
     row: usize,
@@ -226,12 +243,22 @@ impl Engine {
             .iter()
             .map(|w| quantize_wavetable(w, &profile))
             .collect();
+        // Resolve every sample's effective DAC bytes once (the same
+        // `resolved_sample_data` the 0x04 exporter uses, at the same PCM tick
+        // rate) so preview equals export without per-tick quantization.
+        let pcm_rate = timing.pcm_tick_rate();
+        let samples: Vec<Vec<u8>> = song
+            .samples
+            .iter()
+            .map(|s| resolved_sample_data(s, &profile, pcm_rate).into_owned())
+            .collect();
         Engine {
             song,
             timing,
             host_rate,
             freq_table,
             wave_tables,
+            samples,
             channels: [Channel::default(); 3],
             order: 0,
             row: 0,
@@ -293,8 +320,13 @@ impl Engine {
         let ch2_pcm = self.ch2_is_pcm();
         for ch in 0..3 {
             let is_pcm = ch == 2 && ch2_pcm;
-            let amp =
-                Self::channel_amplitude(&self.song, &self.wave_tables, &mut self.channels[ch], is_pcm);
+            let amp = Self::channel_amplitude(
+                &self.song,
+                &self.wave_tables,
+                &self.samples,
+                &mut self.channels[ch],
+                is_pcm,
+            );
             let vol = self.channels[ch].volume.min(15) as usize;
             mix += VOLUME_TABLE[vol][amp as usize] as u16;
         }
@@ -305,15 +337,20 @@ impl Engine {
     fn channel_amplitude(
         song: &Song,
         waves: &[[u8; WAVE_LEN]],
+        samples: &[Vec<u8>],
         c: &mut Channel,
         is_pcm: bool,
     ) -> u8 {
         if is_pcm {
             c.pcm_pos = c.pcm_pos.wrapping_add(c.pcm_inc);
             let idx = (c.pcm_pos >> 16) as usize;
-            if let Some(s) = song.sample_of(c.instrument) {
-                if idx < s.data.len() {
-                    return s.data[idx].min(crate::song::WAVE_MAX);
+            // Read the pre-resolved effective bytes (source quantized at the PCM
+            // tick rate, or `data` verbatim) so preview == export.
+            if let Some(sidx) = song.sample_index_of(c.instrument) {
+                if let Some(data) = samples.get(sidx) {
+                    if idx < data.len() {
+                        return data[idx].min(crate::song::WAVE_MAX);
+                    }
                 }
                 // TODO(loop): wrap to loop_start when set; verify against main_pcm_loop.asm.
             }

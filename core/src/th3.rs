@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 
 use crate::engine::Timing;
 use crate::freq;
-use crate::song::{quantize_wavetable, Song, Target, MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_MAX};
+use crate::song::{
+    quantize_wavetable, resolved_sample_data, Song, Target, MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_MAX,
+};
 use crate::volume::VOLUME_TABLE;
 
 const RECORD_STRIDE: usize = 4;
@@ -672,17 +674,20 @@ pub fn export_v04(song: &Song) -> Result<Vec<u8>, String> {
 
     // Sample directory + data. Each entry is (dataOffset BE16 relative to the
     // sample data block, length BE16, loopStart BE16; 0xFFFF = one-shot).
-    // `Sample` bytes are already quantized to 0..=21 (DAC native),
-    // so they are written as-is (no 8-bit -> DAC normalization at export time).
+    // The effective bytes come from `resolved_sample_data`: when the sample has a
+    // `SourcePcm` it is quantized at the PCM tick rate (the same path and rate the
+    // engine preview uses), otherwise `data` is authoritative and written as-is.
+    let pcm_rate = Timing::for_target(Target::Th3V04).pcm_tick_rate();
     let mut sample_dir: Vec<(u16, u16, u16)> = Vec::new();
     let mut sample_data: Vec<u8> = Vec::new();
     for &i in &samples {
         if let Some(s) = song.sample_of(i) {
-            let len = s.data.len().min(MAX_SAMPLE_LEN);
+            let resolved = resolved_sample_data(s, &profile, pcm_rate);
+            let len = resolved.len().min(MAX_SAMPLE_LEN);
             let offset = sample_data.len();
             let loop_start = s.loop_start.unwrap_or(0xFFFF);
             sample_dir.push((offset as u16, len as u16, loop_start));
-            sample_data.extend_from_slice(&s.data[..len]);
+            sample_data.extend_from_slice(&resolved[..len]);
         }
     }
     for (offset, length, loop_start) in &sample_dir {
