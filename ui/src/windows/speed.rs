@@ -52,8 +52,16 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
             .add(egui::DragValue::new(&mut len).clamp_range(1..=256).prefix("pattern length "))
             .changed()
         {
-            // TODO(ui): resize existing patterns preserving data.
-            app.song.pattern_length = len as usize;
+            // Real resize: preserve rows that fit, pad when growing, and report
+            // how many non-empty rows a shrink dropped.
+            app.push_undo();
+            let lost = app.song.set_pattern_length(len as usize);
+            app.clamp_cursor();
+            app.status = Some(if lost > 0 {
+                format!("pattern length {len}: {lost} row(s) of data dropped")
+            } else {
+                format!("pattern length {len}")
+            });
         }
 
         ui.separator();

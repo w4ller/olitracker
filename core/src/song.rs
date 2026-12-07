@@ -238,6 +238,16 @@ impl Row {
         row.set_effect(0, Some(Effect { kind, param }));
         row
     }
+
+    /// True when the cell carries no data at all: no note, instrument or volume
+    /// and every effect slot is empty. Used by the editor to count rows that a
+    /// pattern-length shrink would drop (see [`Song::set_pattern_length`]).
+    pub fn is_empty(&self) -> bool {
+        self.note.is_none()
+            && self.instrument.is_none()
+            && self.volume.is_none()
+            && self.effects.iter().all(|e| e.is_none())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -644,6 +654,72 @@ impl Song {
         }
         lost
     }
+
+    /// Resolve which pattern channel `ch` plays at `order`, if in range and the
+    /// referenced pattern actually exists. Returns `None` for a bad order,
+    /// channel or pattern index, so callers never panic on edited indices.
+    pub fn order_pattern(&self, order: usize, ch: usize) -> Option<usize> {
+        let idx = *self.orders.get(order)?.get(ch)? as usize;
+        if idx < self.patterns.get(ch)?.len() {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    /// Read-only access to a cell by (channel, pattern index, row), or `None`
+    /// when any index is out of range. Keeps the editor free of panics.
+    pub fn row(&self, ch: usize, pattern: usize, row: usize) -> Option<&Row> {
+        self.patterns.get(ch)?.get(pattern)?.rows.get(row)
+    }
+
+    /// Mutable access to a cell by (channel, pattern index, row), or `None`.
+    pub fn row_mut(&mut self, ch: usize, pattern: usize, row: usize) -> Option<&mut Row> {
+        self.patterns.get_mut(ch)?.get_mut(pattern)?.rows.get_mut(row)
+    }
+
+    /// Resize every pattern (all channels) to `new_len` rows, preserving the
+    /// rows that still fit and padding with empty rows when growing. Also stores
+    /// the new [`Song::pattern_length`]. Returns the number of **non-empty** rows
+    /// that were dropped because they fell past the new end (0 when growing).
+    ///
+    /// This keeps the invariant the reader/exporter rely on: every pattern has
+    /// exactly `pattern_length` rows. Only editor rows are touched, so the TH3
+    /// export bytes do not change. `new_len` is clamped to at least 1.
+    pub fn set_pattern_length(&mut self, new_len: usize) -> usize {
+        let new_len = new_len.max(1);
+        let mut lost = 0;
+        for channel in &mut self.patterns {
+            for pattern in channel.iter_mut() {
+                if pattern.rows.len() > new_len {
+                    lost += pattern.rows[new_len..]
+                        .iter()
+                        .filter(|row| !row.is_empty())
+                        .count();
+                    pattern.rows.truncate(new_len);
+                } else if pattern.rows.len() < new_len {
+                    pattern.rows.resize(new_len, Row::default());
+                }
+            }
+        }
+        self.pattern_length = new_len;
+        lost
+    }
+
+    /// Append one fresh pattern (all-empty, `pattern_length` rows) to **every**
+    /// channel and return its new pattern index. Channels are first padded so the
+    /// stored pattern lists stay rectangular (the shape the `.olt` reader and the
+    /// exporters assume); existing data is never removed.
+    pub fn add_pattern(&mut self) -> usize {
+        let idx = self.patterns.iter().map(Vec::len).max().unwrap_or(0);
+        for channel in &mut self.patterns {
+            while channel.len() < idx {
+                channel.push(Pattern::new(self.pattern_length));
+            }
+            channel.push(Pattern::new(self.pattern_length));
+        }
+        idx
+    }
 }
 
 #[cfg(test)]
@@ -965,5 +1041,82 @@ mod tests {
         // The 1-column minimum is enforced: 0 clamps to 1.
         assert_eq!(song.set_effect_columns(0), 0);
         assert_eq!(song.effect_columns, 1);
+    }
+
+    #[test]
+    fn row_is_empty_only_when_all_fields_empty() {
+        let mut row = Row::default();
+        assert!(row.is_empty());
+        row.note = Some(36);
+        assert!(!row.is_empty());
+        row.note = None;
+        row.effects.resize(2, None);
+        assert!(row.is_empty());
+        row.set_effect(1, Some(Effect { kind: EFFECT_BREAK, param: 0 }));
+        assert!(!row.is_empty());
+    }
+
+    #[test]
+    fn set_pattern_length_preserves_and_reports_loss() {
+        let mut song = Song::new(Target::Th3V03); // 64 rows per pattern
+        // Shrinking an empty song drops no data.
+        assert_eq!(song.set_pattern_length(8), 0);
+        assert_eq!(song.pattern_length, 8);
+        assert!(song
+            .patterns
+            .iter()
+            .flatten()
+            .all(|p| p.rows.len() == 8));
+
+        // Growing pads with empty rows and keeps existing data.
+        song.patterns[0][0].rows[5].note = Some(40);
+        assert_eq!(song.set_pattern_length(16), 0);
+        assert_eq!(song.patterns[0][0].rows.len(), 16);
+        assert_eq!(song.patterns[0][0].rows[5].note, Some(40));
+        assert!(song.patterns[0][0].rows[15].is_empty());
+
+        // A non-empty row past the new end is reported as lost on shrink.
+        song.patterns[0][0].rows[9].instrument = Some(1);
+        assert_eq!(song.set_pattern_length(8), 1);
+        assert_eq!(song.pattern_length, 8);
+        assert!(song.patterns.iter().flatten().all(|p| p.rows.len() == 8));
+        // Row 5 survived the shrink.
+        assert_eq!(song.patterns[0][0].rows[5].note, Some(40));
+
+        // Below 1 is clamped to 1; the note at row 5 now falls past the end.
+        assert_eq!(song.set_pattern_length(0), 1);
+        assert_eq!(song.pattern_length, 1);
+        assert!(song.patterns.iter().flatten().all(|p| p.rows.len() == 1));
+    }
+
+    #[test]
+    fn add_pattern_keeps_channels_rectangular() {
+        let mut song = Song::new(Target::Th3V03);
+        song.set_pattern_length(12);
+        let before = song.patterns[0].len();
+        let idx = song.add_pattern();
+        assert_eq!(idx, before);
+        for ch in 0..3 {
+            assert_eq!(song.patterns[ch].len(), before + 1, "channel {ch}");
+            assert_eq!(song.patterns[ch][idx].rows.len(), song.pattern_length);
+            assert!(song.patterns[ch][idx].rows.iter().all(Row::is_empty));
+        }
+    }
+
+    #[test]
+    fn order_pattern_and_row_access_are_bounds_checked() {
+        let mut song = Song::new(Target::Th3V03);
+        assert_eq!(song.order_pattern(0, 0), Some(0));
+        assert_eq!(song.order_pattern(9, 0), None);
+        assert_eq!(song.order_pattern(0, 9), None);
+        // Writing through row_mut is visible through row.
+        song.row_mut(0, 0, 3).unwrap().note = Some(36);
+        assert_eq!(song.row(0, 0, 3).unwrap().note, Some(36));
+        assert!(song.row(0, 0, 999).is_none());
+        assert!(song.row_mut(0, 99, 0).is_none());
+
+        // An out-of-range pattern index referenced by an order resolves to None.
+        song.orders[0][0] = 200;
+        assert_eq!(song.order_pattern(0, 0), None);
     }
 }

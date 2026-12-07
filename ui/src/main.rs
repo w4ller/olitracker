@@ -1,12 +1,14 @@
 //! olitracker-ui: egui/eframe frontend entry point.
 //!
-//! Step 8a restructures the UI into modules with a top menu, but adds no editing
-//! features yet. The application state and the fixed Furnace-like panel layout
-//! live in [`app`]; each panel/menu is a submodule of [`windows`]:
+//! The application state and the fixed Furnace-like panel layout live in [`app`];
+//! each panel/menu is a submodule of [`windows`]. Step 8a split the original
+//! single-file UI into these modules and added the top menu; step 8b made the
+//! Pattern and Orders windows editable.
 //!
 //! - `menu`: File / Edit / Settings / Window / Help
-//! - `speed`: transport bar (target, BPM, tempo mode, Play/Stop) - unchanged
-//! - `orders`, `pattern`, `lists`: main windows (stubs for now)
+//! - `speed`: transport bar (target, BPM, tempo mode, Play/Stop, pattern length)
+//! - `orders`, `pattern`: editable order grid and pattern grid
+//! - `lists`: instruments/wavetables/samples navigation (placeholder editing)
 //! - `instrument_editor`, `wavetable_editor`, `sample_editor`: placeholders
 //! - `export_popup`: TH3 export popup (placeholder)
 

@@ -1,17 +1,19 @@
 //! Application state and the top-level frame layout for olitracker-ui.
 //!
-//! Step 8a restructures the milestone-2 single-file UI into modules and adds a
-//! top menu, **without** adding any editing features. [`OliTrackerApp`] owns the
-//! song, the current selections, a (placeholder) snapshot undo stack and the live
-//! audio stream. [`OliTrackerApp::update`] builds the fixed Furnace-like layout
-//! from egui top/side/central panels (no docking) and delegates each area to a
-//! module under [`crate::windows`].
+//! Step 8a restructured the milestone-2 single-file UI into modules and added a
+//! top menu; step 8b made the Pattern and Orders windows editable. [`OliTrackerApp`]
+//! owns the song, the pattern/orders cursors and block selection, a snapshot undo
+//! stack and the live audio stream. [`OliTrackerApp::update`] builds the fixed
+//! Furnace-like layout from egui top/side/central panels (no docking) and
+//! delegates each area to a module under [`crate::windows`].
 //!
 //! Transport behaviour (target/BPM/tempo/pattern-length/Play/Stop, the "player ≈
-//! BPM" label and the audio-error line) is byte-for-byte the milestone-2 code,
-//! moved into [`crate::windows::speed`].
+//! BPM" label and the audio-error line) lives in [`crate::windows::speed`]; the
+//! pattern-length control now resizes patterns for real via
+//! [`olitracker_core::song::Song::set_pattern_length`].
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -19,34 +21,108 @@ use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
 use eframe::egui;
 use olitracker_core::engine::Engine;
 use olitracker_core::save;
-use olitracker_core::song::{Pattern, Song, Target};
+use olitracker_core::song::{Pattern, Row, Song, Target, NOTE_PAUSE};
 
 use crate::windows;
 
-/// Snapshot-based undo/redo (decision 13). Placeholder for now: it can report its
-/// depth but is never pushed/popped yet, and the Edit menu keeps Undo/Redo
-/// disabled.
-#[derive(Default)]
+/// Snapshot-based undo/redo (decision 13). Each entry is a full [`Song`] clone
+/// taken just before an edit; undo/redo swap the live song with a snapshot.
 pub struct UndoStack {
-    /// Previous song states, newest last (empty until step 8b wires edits).
-    snapshots: Vec<Song>,
+    /// Previous song states, oldest first.
+    undo: Vec<Song>,
+    /// States undone and available to redo, newest last.
+    redo: Vec<Song>,
 }
 
-impl UndoStack {
-    /// Number of stored undo states (always 0 until edits are wired).
-    pub fn depth(&self) -> usize {
-        self.snapshots.len()
+/// Maximum number of undo snapshots kept (bounded so a long session cannot grow
+/// without limit). Oldest entries are dropped first.
+const UNDO_LIMIT: usize = 200;
+
+impl Default for UndoStack {
+    fn default() -> Self {
+        UndoStack {
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
     }
 }
 
-/// Current selection per window. Placeholder: only the editors/lists read it in
-/// this step (no editing).
+impl UndoStack {
+    /// Push the current song as an undo snapshot and clear the redo stack.
+    pub fn push(&mut self, song: &Song) {
+        self.undo.push(song.clone());
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    /// Whether there is an undo snapshot available.
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    /// Whether there is a redo state available.
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Pop the last snapshot, pushing `current` onto the redo stack.
+    pub fn undo(&mut self, current: &Song) -> Option<Song> {
+        let prev = self.undo.pop()?;
+        self.redo.push(current.clone());
+        Some(prev)
+    }
+
+    /// Pop the last undone state, pushing `current` back onto the undo stack.
+    pub fn redo(&mut self, current: &Song) -> Option<Song> {
+        let next = self.redo.pop()?;
+        self.undo.push(current.clone());
+        Some(next)
+    }
+
+    /// Number of stored undo states.
+    pub fn depth(&self) -> usize {
+        self.undo.len()
+    }
+}
+
+/// Which window currently receives keyboard editing input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EditFocus {
+    Pattern,
+    Orders,
+}
+
+/// Pattern cursor: a row plus a linear field index that runs across every channel
+/// (`channel * fields_per_channel + local field`). The local field order is note,
+/// instrument, volume, then `kind`/`param` of each effect column.
+#[derive(Clone, Copy, Default)]
+pub struct PatternCursor {
+    pub row: usize,
+    pub field: usize,
+}
+
+/// The kind of value a pattern field holds, resolved from its local index.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FieldKind {
+    Note,
+    Instrument,
+    Volume,
+    EffectKind(usize),
+    EffectParam(usize),
+}
+
+/// Current selection per window. The instrument/wavetable/sample indices are
+/// navigation state for the lists/editors; the pattern uses its own cursor and
+/// block anchor (see [`OliTrackerApp::cursor`] / [`OliTrackerApp::anchor`]).
 #[derive(Clone, Copy, Default)]
 pub struct Selection {
     pub instrument: usize,
     pub wavetable: usize,
     pub sample: usize,
 }
+
 
 /// Which windows are visible. All start visible so the milestone-2 layout is
 /// preserved; the Window menu toggles them and "Reset layout" turns all back on.
@@ -104,9 +180,9 @@ pub struct PathDialog {
 pub struct OliTrackerApp {
     /// The edited song (the model is `olitracker_core::song`).
     pub song: Song,
-    /// Current selection (placeholder until editors exist).
+    /// Current selection for the lists/editors.
     pub selection: Selection,
-    /// Undo/redo stack (placeholder, decision 13).
+    /// Undo/redo stack (snapshot based, decision 13).
     pub undo: UndoStack,
     /// Active cpal output stream; `Some` while previewing. Dropping it stops audio.
     pub stream: Option<cpal::Stream>,
@@ -116,7 +192,7 @@ pub struct OliTrackerApp {
     pub windows: WindowVisibility,
     /// Open path-entry dialog, if any (Open / Save As).
     pub dialog: Option<PathDialog>,
-    /// Last status message (save/open results), shown in the status bar.
+    /// Last status message (save/open/edit results), shown in the status bar.
     pub status: Option<String>,
     /// Current project path for Save (None until opened/saved once).
     pub path: Option<PathBuf>,
@@ -124,6 +200,32 @@ pub struct OliTrackerApp {
     pub quit_requested: bool,
     /// Whether the About window is open (Help → About).
     pub show_about: bool,
+
+    // --- Pattern / orders editing state ---
+    /// Which window gets keyboard editing input.
+    pub focus: EditFocus,
+    /// Pattern-window cursor (row + linear field).
+    pub cursor: PatternCursor,
+    /// Block-selection anchor as `(row, channel)`; `None` when collapsed.
+    pub anchor: Option<(usize, usize)>,
+    /// Copied cell block (rows of channels), filled by Copy/Cut.
+    pub clipboard: Vec<Vec<Row>>,
+    /// Base octave for piano note entry (`0..=7`).
+    pub octave: u8,
+    /// Which order the pattern window shows (and the orders edit cursor row).
+    pub current_order: usize,
+    /// Orders window cursor `(order, channel)` for hex pattern-index entry.
+    pub order_cursor: (usize, usize),
+    /// Live playback position packed as `order << 16 | row`, or [`PLAYHEAD_IDLE`].
+    pub playhead: Arc<AtomicUsize>,
+}
+
+/// Sentinel stored in [`OliTrackerApp::playhead`] when playback is not running.
+pub const PLAYHEAD_IDLE: usize = usize::MAX;
+
+/// Pack an `(order, row)` playhead into one `usize` (`order << 16 | row`).
+pub fn pack_position(order: usize, row: usize) -> usize {
+    (order << 16) | (row & 0xFFFF)
 }
 
 impl Default for OliTrackerApp {
@@ -140,6 +242,14 @@ impl Default for OliTrackerApp {
             path: None,
             quit_requested: false,
             show_about: false,
+            focus: EditFocus::Pattern,
+            cursor: PatternCursor::default(),
+            anchor: None,
+            clipboard: Vec::new(),
+            octave: 4,
+            current_order: 0,
+            order_cursor: (0, 0),
+            playhead: Arc::new(AtomicUsize::new(PLAYHEAD_IDLE)),
         }
     }
 }
@@ -153,6 +263,7 @@ impl OliTrackerApp {
         self.path = None;
         self.selection = Selection::default();
         self.undo = UndoStack::default();
+        self.reset_edit_state();
         self.status = Some("New project".to_owned());
     }
 
@@ -210,8 +321,471 @@ impl OliTrackerApp {
         self.path = Some(path.to_path_buf());
         self.selection = Selection::default();
         self.undo = UndoStack::default();
+        self.reset_edit_state();
         self.status = Some(format!("Opened {}", path.display()));
         Ok(())
+    }
+
+    // --- Pattern / orders editing ----------------------------------------
+
+    /// Reset the cursor/selection/playhead state after the song is replaced.
+    fn reset_edit_state(&mut self) {
+        self.focus = EditFocus::Pattern;
+        self.cursor = PatternCursor::default();
+        self.anchor = None;
+        self.clipboard.clear();
+        self.current_order = 0;
+        self.order_cursor = (0, 0);
+        self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);
+    }
+
+    /// Number of fields per channel: note, instrument, volume, then a kind/param
+    /// pair per effect column.
+    pub fn fields_per_channel(&self) -> usize {
+        3 + 2 * self.song.effect_columns.max(1)
+    }
+
+    /// Total number of editable fields across all channels for one row.
+    pub fn total_fields(&self) -> usize {
+        let channels = self.song.target.channel_count();
+        (channels * self.fields_per_channel()).max(1)
+    }
+
+    /// Resolve a local field index (`0..fields_per_channel`) to its kind.
+    pub fn field_kind(&self, local: usize) -> FieldKind {
+        match local {
+            0 => FieldKind::Note,
+            1 => FieldKind::Instrument,
+            2 => FieldKind::Volume,
+            n => {
+                let rest = n - 3;
+                let col = rest / 2;
+                if rest % 2 == 0 {
+                    FieldKind::EffectKind(col)
+                } else {
+                    FieldKind::EffectParam(col)
+                }
+            }
+        }
+    }
+
+    /// Channel the cursor sits on (derived from the linear field index).
+    pub fn cursor_channel(&self) -> usize {
+        (self.cursor.field / self.fields_per_channel())
+            .min(self.song.target.channel_count().saturating_sub(1))
+    }
+
+    /// Local field index of the cursor within its channel.
+    pub fn cursor_local(&self) -> usize {
+        self.cursor.field % self.fields_per_channel()
+    }
+
+    /// Pattern index that channel `ch` plays at the shown order, if any.
+    pub fn pattern_of(&self, ch: usize) -> Option<usize> {
+        self.song.order_pattern(self.current_order, ch)
+    }
+
+    /// Live playing position `(order, row)`, or `None` when stopped.
+    pub fn playing_position(&self) -> Option<(usize, usize)> {
+        let v = self.playhead.load(Ordering::Relaxed);
+        if v == PLAYHEAD_IDLE {
+            None
+        } else {
+            Some((v >> 16, v & 0xFFFF))
+        }
+    }
+
+    /// Effective channel count (from the target).
+    pub fn channel_count(&self) -> usize {
+        self.song.target.channel_count()
+    }
+
+    /// Clamp the cursor/order selections into the current song bounds.
+    pub fn clamp_cursor(&mut self) {
+        let len = self.song.pattern_length.max(1);
+        self.cursor.row = self.cursor.row.min(len - 1);
+        let total = self.total_fields();
+        self.cursor.field = self.cursor.field.min(total - 1);
+        if self.song.orders.is_empty() {
+            self.current_order = 0;
+        } else {
+            self.current_order = self.current_order.min(self.song.orders.len() - 1);
+        }
+        let channels = self.channel_count().max(1);
+        self.order_cursor.0 = self
+            .order_cursor
+            .0
+            .min(self.song.orders.len().saturating_sub(1));
+        self.order_cursor.1 = self.order_cursor.1.min(channels - 1);
+    }
+
+    /// Push the current song onto the undo stack (call before mutating it).
+    pub fn push_undo(&mut self) {
+        self.undo.push(&self.song);
+    }
+
+    /// Undo the last edit, if any.
+    pub fn undo_edit(&mut self) {
+        if let Some(prev) = self.undo.undo(&self.song) {
+            self.song = prev;
+            self.clamp_cursor();
+            self.status = Some("Undo".to_owned());
+        }
+    }
+
+    /// Redo the last undone edit, if any.
+    pub fn redo_edit(&mut self) {
+        if let Some(next) = self.undo.redo(&self.song) {
+            self.song = next;
+            self.clamp_cursor();
+            self.status = Some("Redo".to_owned());
+        }
+    }
+
+    /// Inclusive selection bounds `((row0, row1), (channel0, channel1))`. A
+    /// collapsed anchor yields the cursor's single cell.
+    pub fn selection_bounds(&self) -> ((usize, usize), (usize, usize)) {
+        let row = self.cursor.row;
+        let channel = self.cursor_channel();
+        match self.anchor {
+            Some((arow, ach)) => (
+                (row.min(arow), row.max(arow)),
+                (channel.min(ach), channel.max(ach)),
+            ),
+            None => ((row, row), (channel, channel)),
+        }
+    }
+
+    /// Whether the selection currently spans more than one cell.
+    pub fn has_block_selection(&self) -> bool {
+        let ((r0, r1), (c0, c1)) = self.selection_bounds();
+        r0 != r1 || c0 != c1
+    }
+
+    /// Move the cursor by whole rows. `extend` grows a block selection.
+    pub fn move_row(&mut self, delta: isize, extend: bool) {
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some((self.cursor.row, self.cursor_channel()));
+            }
+        } else {
+            self.anchor = None;
+        }
+        let len = self.song.pattern_length.max(1) as isize;
+        self.cursor.row = (self.cursor.row as isize + delta).clamp(0, len - 1) as usize;
+    }
+
+    /// Move the cursor across fields, wrapping to the adjacent row at the ends
+    /// when `wrap` is set (Tab / Shift-Tab).
+    pub fn move_field(&mut self, delta: isize, wrap: bool) {
+        self.anchor = None;
+        let total = self.total_fields() as isize;
+        let len = self.song.pattern_length.max(1) as isize;
+        let mut f = self.cursor.field as isize + delta;
+        if wrap {
+            if f < 0 {
+                if self.cursor.row > 0 {
+                    self.cursor.row -= 1;
+                }
+                f = total - 1;
+            } else if f >= total {
+                if (self.cursor.row as isize) + 1 < len {
+                    self.cursor.row += 1;
+                }
+                f = 0;
+            }
+        }
+        self.cursor.field = f.clamp(0, total - 1) as usize;
+    }
+
+    /// Move the cursor by whole channels (Shift+Left/Right block selection),
+    /// keeping the local field.
+    pub fn move_channel(&mut self, delta: isize, extend: bool) {
+        let local = self.cursor_local();
+        let channels = self.channel_count() as isize;
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some((self.cursor.row, self.cursor_channel()));
+            }
+        } else {
+            self.anchor = None;
+        }
+        let ch = (self.cursor_channel() as isize + delta).clamp(0, channels - 1) as usize;
+        self.cursor.field = ch * self.fields_per_channel() + local;
+    }
+
+    /// Place the cursor at `(row, field)`; `extend` keeps the current anchor.
+    pub fn set_cursor(&mut self, row: usize, field: usize, extend: bool) {
+        let len = self.song.pattern_length.max(1);
+        let total = self.total_fields();
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some((self.cursor.row, self.cursor_channel()));
+            }
+        } else {
+            self.anchor = None;
+        }
+        self.cursor.row = row.min(len - 1);
+        self.cursor.field = field.min(total - 1);
+    }
+
+    /// Decrease the note-entry octave (floor 0).
+    pub fn octave_down(&mut self) {
+        self.octave = self.octave.saturating_sub(1);
+    }
+
+    /// Increase the note-entry octave (ceiling 7).
+    pub fn octave_up(&mut self) {
+        self.octave = (self.octave + 1).min(7);
+    }
+
+    /// Enter `note` (0..=95) into the cursor cell, snapshotting for undo.
+    pub fn enter_note(&mut self, note: u8) {
+        self.edit_current_cell(|row| row.note = Some(note));
+    }
+
+    /// Enter a note-off/pause ([`NOTE_PAUSE`]) into the cursor cell.
+    pub fn enter_off(&mut self) {
+        self.edit_current_cell(|row| row.note = Some(NOTE_PAUSE));
+    }
+
+    /// Enter one hex nibble into the cursor field (instrument, volume or effect).
+    /// Values shift left by four bits per keystroke, like a tracker byte field.
+    pub fn enter_hex(&mut self, digit: u8) {
+        let digit = digit & 0x0F;
+        match self.field_kind(self.cursor_local()) {
+            FieldKind::Instrument => self.edit_current_cell(|row| {
+                let cur = row.instrument.unwrap_or(0);
+                row.instrument = Some((cur << 4) | digit);
+            }),
+            FieldKind::Volume => self.edit_current_cell(|row| {
+                let cur = row.volume.unwrap_or(0);
+                row.volume = Some(((cur << 4) | digit).min(15));
+            }),
+            FieldKind::EffectKind(col) => self.edit_current_cell(|row| {
+                let mut effect = row.effect_at(col).unwrap_or_default();
+                effect.kind = (effect.kind << 4) | digit;
+                row.set_effect(col, Some(effect));
+            }),
+            FieldKind::EffectParam(col) => self.edit_current_cell(|row| {
+                let mut effect = row.effect_at(col).unwrap_or_default();
+                effect.param = (effect.param << 4) | digit;
+                row.set_effect(col, Some(effect));
+            }),
+            FieldKind::Note => {}
+        }
+    }
+
+    /// Clear the cursor field, or the selected block when one is active.
+    pub fn delete(&mut self) {
+        if self.has_block_selection() {
+            self.clear_block();
+            return;
+        }
+        match self.field_kind(self.cursor_local()) {
+            FieldKind::Note => self.edit_current_cell(|row| row.note = None),
+            FieldKind::Instrument => self.edit_current_cell(|row| row.instrument = None),
+            FieldKind::Volume => self.edit_current_cell(|row| row.volume = None),
+            FieldKind::EffectKind(col) | FieldKind::EffectParam(col) => {
+                self.edit_current_cell(|row| row.set_effect(col, None))
+            }
+        }
+    }
+
+    /// Copy the selected block (whole cells) into the clipboard.
+    pub fn copy_selection(&mut self) {
+        let ((row0, row1), (ch0, ch1)) = self.selection_bounds();
+        let mut clip = Vec::with_capacity(row1 - row0 + 1);
+        for row in row0..=row1 {
+            let mut chan_row = Vec::with_capacity(ch1 - ch0 + 1);
+            for ch in ch0..=ch1 {
+                chan_row.push(self.row_at(row, ch).cloned().unwrap_or_default());
+            }
+            clip.push(chan_row);
+        }
+        self.clipboard = clip;
+        self.status = Some(format!("Copied {}x{}", row1 - row0 + 1, ch1 - ch0 + 1));
+    }
+
+    /// Cut the selected block: copy then clear it.
+    pub fn cut_selection(&mut self) {
+        self.copy_selection();
+        self.clear_block();
+    }
+
+    /// Paste the clipboard with its top-left at the cursor, clipped to bounds.
+    pub fn paste_clipboard(&mut self) {
+        if self.clipboard.is_empty() {
+            return;
+        }
+        let clip = self.clipboard.clone();
+        let base_row = self.cursor.row;
+        let base_ch = self.cursor_channel();
+        let len = self.song.pattern_length;
+        let channels = self.channel_count();
+        self.push_undo();
+        for (di, chan_row) in clip.iter().enumerate() {
+            let row = base_row + di;
+            if row >= len {
+                break;
+            }
+            for (dj, cell) in chan_row.iter().enumerate() {
+                let ch = base_ch + dj;
+                if ch >= channels {
+                    break;
+                }
+                if let Some(pat) = self.pattern_of(ch) {
+                    if let Some(target) = self.song.row_mut(ch, pat, row) {
+                        *target = cell.clone();
+                    }
+                }
+            }
+        }
+        self.status = Some("Pasted".to_owned());
+    }
+
+    /// Select the whole pattern (all rows and channels).
+    pub fn select_all(&mut self) {
+        self.anchor = Some((0, 0));
+        self.cursor.row = self.song.pattern_length.saturating_sub(1);
+        let last_ch = self.channel_count().saturating_sub(1);
+        self.cursor.field = last_ch * self.fields_per_channel();
+        self.focus = EditFocus::Pattern;
+    }
+
+    /// Read a cell row in the currently shown order.
+    fn row_at(&self, row: usize, ch: usize) -> Option<&Row> {
+        let pat = self.pattern_of(ch)?;
+        self.song.row(ch, pat, row)
+    }
+
+    /// Apply a mutation to the cursor cell, snapshotting the song first.
+    fn edit_current_cell(&mut self, mutate: impl FnOnce(&mut Row)) {
+        let ch = self.cursor_channel();
+        let row = self.cursor.row;
+        let Some(pat) = self.pattern_of(ch) else {
+            return;
+        };
+        self.push_undo();
+        if let Some(cell) = self.song.row_mut(ch, pat, row) {
+            mutate(cell);
+        }
+    }
+
+    /// Clear every whole cell in the current selection, snapshotting first.
+    fn clear_block(&mut self) {
+        let ((row0, row1), (ch0, ch1)) = self.selection_bounds();
+        self.push_undo();
+        for row in row0..=row1 {
+            for ch in ch0..=ch1 {
+                if let Some(pat) = self.pattern_of(ch) {
+                    if let Some(cell) = self.song.row_mut(ch, pat, row) {
+                        *cell = Row::default();
+                    }
+                }
+            }
+        }
+        self.status = Some("Cleared".to_owned());
+    }
+
+    // --- Orders editing ---------------------------------------------------
+
+    /// Select an order row (shown in the pattern window and grid focus).
+    pub fn select_order(&mut self, order: usize) {
+        if self.song.orders.is_empty() {
+            return;
+        }
+        self.current_order = order.min(self.song.orders.len() - 1);
+        self.order_cursor.0 = self.current_order;
+        self.anchor = None;
+    }
+
+    /// Move the orders edit cursor by rows (also switches the shown order).
+    pub fn order_move_row(&mut self, delta: isize) {
+        let n = self.song.orders.len().max(1) as isize;
+        let o = (self.order_cursor.0 as isize + delta).clamp(0, n - 1) as usize;
+        self.order_cursor.0 = o;
+        self.current_order = o;
+        self.anchor = None;
+    }
+
+    /// Move the orders edit cursor across channels.
+    pub fn order_move_channel(&mut self, delta: isize) {
+        let n = self.channel_count().max(1) as isize;
+        let ch = (self.order_cursor.1 as isize + delta).clamp(0, n - 1) as usize;
+        self.order_cursor.1 = ch;
+    }
+
+    /// Enter one hex nibble into the cursor order cell's pattern index, clamped to
+    /// an existing pattern for that channel.
+    pub fn enter_order_hex(&mut self, digit: u8) {
+        let digit = digit & 0x0F;
+        let (order, ch) = self.order_cursor;
+        if ch >= self.channel_count() {
+            return;
+        }
+        let max = self
+            .song
+            .patterns
+            .get(ch)
+            .map(|p| p.len())
+            .unwrap_or(1)
+            .saturating_sub(1);
+        let Some(cur) = self.song.orders.get(order).map(|o| o[ch]) else {
+            return;
+        };
+        let value = (((cur as usize) << 4) | digit as usize).min(max) as u8;
+        self.push_undo();
+        if let Some(o) = self.song.orders.get_mut(order) {
+            o[ch] = value;
+        }
+    }
+
+    /// Append a new empty order (pattern 0 on every channel) and select it.
+    pub fn add_order(&mut self) {
+        self.push_undo();
+        self.song.orders.push([0, 0, 0]);
+        self.current_order = self.song.orders.len() - 1;
+        self.order_cursor = (self.current_order, 0);
+        self.status = Some("Added order".to_owned());
+    }
+
+    /// Duplicate the selected order immediately after it.
+    pub fn duplicate_order(&mut self) {
+        let order = self.current_order;
+        let Some(copy) = self.song.orders.get(order).copied() else {
+            return;
+        };
+        self.push_undo();
+        self.song.orders.insert(order + 1, copy);
+        self.current_order = order + 1;
+        self.order_cursor = (self.current_order, 0);
+        self.status = Some("Duplicated order".to_owned());
+    }
+
+    /// Remove the selected order (keeping at least one).
+    pub fn remove_order(&mut self) {
+        if self.song.orders.len() <= 1 {
+            return;
+        }
+        let order = self.current_order.min(self.song.orders.len() - 1);
+        self.push_undo();
+        self.song.orders.remove(order);
+        self.current_order = order.min(self.song.orders.len() - 1);
+        self.order_cursor = (self.current_order, 0);
+        self.status = Some("Removed order".to_owned());
+    }
+
+    /// Create a new pattern (appended to every channel) and point the cursor
+    /// order cell at it.
+    pub fn create_pattern(&mut self) {
+        self.push_undo();
+        let idx = self.song.add_pattern();
+        let (order, ch) = self.order_cursor;
+        if let Some(o) = self.song.orders.get_mut(order) {
+            o[ch] = idx as u8;
+        }
+        self.status = Some(format!("New pattern {idx:02X}"));
     }
 
     /// Render the path-entry dialog (if open) and act on OK/Cancel.
@@ -324,11 +898,14 @@ impl OliTrackerApp {
         // Run the engine at the device rate; per-variant timing constants still
         // come from `Timing::for_target`.
         let engine = Engine::new(Arc::new(self.song.clone()), config.sample_rate.0, true);
+        // Shared playhead the audio callback keeps up to date for the editor.
+        let playhead = Arc::clone(&self.playhead);
+        self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);
 
         let built = match format {
-            SampleFormat::F32 => build_stream::<f32>(&device, &config, engine, channels),
-            SampleFormat::I16 => build_stream::<i16>(&device, &config, engine, channels),
-            SampleFormat::U16 => build_stream::<u16>(&device, &config, engine, channels),
+            SampleFormat::F32 => build_stream::<f32>(&device, &config, engine, channels, playhead),
+            SampleFormat::I16 => build_stream::<i16>(&device, &config, engine, channels, playhead),
+            SampleFormat::U16 => build_stream::<u16>(&device, &config, engine, channels, playhead),
             other => {
                 self.audio_error =
                     Some(format!("unsupported output sample format {other:?} (f32/i16/u16 only)"));
@@ -349,12 +926,29 @@ impl OliTrackerApp {
     pub fn stop_playback(&mut self) {
         self.stream = None;
         self.audio_error = None;
+        self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);
     }
 }
 
 
 impl eframe::App for OliTrackerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Global undo/redo (Ctrl+Z / Ctrl+Y, Ctrl+Shift+Z). Skipped while a text
+        // field (the path dialog) has focus so typing is never hijacked.
+        if !ctx.wants_keyboard_input() {
+            let redo = ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z)
+                    || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
+            });
+            let undo = ctx
+                .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z));
+            if redo {
+                self.redo_edit();
+            } else if undo {
+                self.undo_edit();
+            }
+        }
+
         // Menu bar (always visible).
         egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
             windows::menu::menu_bar(self, ui);
@@ -495,6 +1089,7 @@ fn build_stream<T>(
     config: &StreamConfig,
     engine: Engine,
     channels: usize,
+    playhead: Arc<AtomicUsize>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
     T: SizedSample + FromSample<f32>,
@@ -504,6 +1099,9 @@ where
         config,
         move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
             write_mono(data, channels, &mut engine);
+            // Publish the sounding row for the editor playhead highlight.
+            let (order, row) = engine.position();
+            playhead.store(pack_position(order, row), Ordering::Relaxed);
         },
         |err| eprintln!("olitracker: audio stream error: {err}"),
         None,
@@ -521,4 +1119,138 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh, blank song (no preview notes) with the cursor at row 0, field 0.
+    fn blank() -> OliTrackerApp {
+        let mut app = OliTrackerApp::default();
+        app.song = Song::new(Target::Th3V03);
+        app.current_order = 0;
+        app.cursor = PatternCursor::default();
+        app
+    }
+
+    fn note_at(app: &OliTrackerApp, row: usize) -> Option<u8> {
+        let pat = app.pattern_of(0).unwrap();
+        app.song.row(0, pat, row).unwrap().note
+    }
+
+    #[test]
+    fn enter_note_and_undo_redo() {
+        let mut app = blank();
+        app.cursor = PatternCursor { row: 1, field: 0 };
+        app.enter_note(50);
+        assert_eq!(note_at(&app, 1), Some(50));
+        app.undo_edit();
+        assert_eq!(note_at(&app, 1), None);
+        app.redo_edit();
+        assert_eq!(note_at(&app, 1), Some(50));
+    }
+
+    #[test]
+    fn enter_off_writes_pause() {
+        let mut app = blank();
+        app.enter_off();
+        assert_eq!(note_at(&app, 0), Some(NOTE_PAUSE));
+    }
+
+    #[test]
+    fn hex_entry_shifts_nibbles() {
+        let mut app = blank();
+        app.cursor = PatternCursor { row: 2, field: 1 }; // instrument, channel 0
+        app.enter_hex(0xF);
+        app.enter_hex(0x2);
+        let pat = app.pattern_of(0).unwrap();
+        assert_eq!(app.song.row(0, pat, 2).unwrap().instrument, Some(0xF2));
+    }
+
+    #[test]
+    fn volume_entry_clamps_to_15() {
+        let mut app = blank();
+        app.cursor = PatternCursor { row: 0, field: 2 }; // volume, channel 0
+        app.enter_hex(0x1); // 0x01
+        app.enter_hex(0xF); // 0x1F -> 0x0F
+        let pat = app.pattern_of(0).unwrap();
+        assert_eq!(app.song.row(0, pat, 0).unwrap().volume, Some(0x0F));
+    }
+
+    #[test]
+    fn effect_kind_and_param_entry() {
+        let mut app = blank();
+        app.cursor = PatternCursor { row: 0, field: 3 }; // effect kind, column 0
+        app.enter_hex(0x0D);
+        app.cursor.field = 4; // effect param, column 0
+        app.enter_hex(0x00);
+        let pat = app.pattern_of(0).unwrap();
+        let effect = app.song.row(0, pat, 0).unwrap().effect_at(0).unwrap();
+        assert_eq!(effect.kind, 0x0D);
+        assert_eq!(effect.param, 0x00);
+    }
+
+    #[test]
+    fn delete_clears_current_field() {
+        let mut app = blank();
+        app.enter_note(60);
+        assert_eq!(note_at(&app, 0), Some(60));
+        app.delete();
+        assert_eq!(note_at(&app, 0), None);
+    }
+
+    #[test]
+    fn copy_paste_block_roundtrip() {
+        let mut app = blank();
+        let pat = app.pattern_of(0).unwrap();
+        app.song.row_mut(0, pat, 0).unwrap().note = Some(60);
+        // Select rows 0..=1 on channel 0 and copy.
+        app.anchor = Some((0, 0));
+        app.cursor = PatternCursor { row: 1, field: 0 };
+        app.copy_selection();
+        // Paste at row 4.
+        app.cursor = PatternCursor { row: 4, field: 0 };
+        app.paste_clipboard();
+        assert_eq!(note_at(&app, 4), Some(60));
+        assert_eq!(note_at(&app, 5), None, "second clipboard row was empty");
+    }
+
+    #[test]
+    fn pattern_length_resize_drops_and_clamps_cursor() {
+        let mut app = blank();
+        app.cursor = PatternCursor { row: 5, field: 0 };
+        app.enter_note(60);
+        app.push_undo();
+        let lost = app.song.set_pattern_length(4);
+        assert_eq!(lost, 1);
+        app.clamp_cursor();
+        assert_eq!(app.cursor.row, 3);
+    }
+
+    #[test]
+    fn create_pattern_and_order_operations() {
+        let mut app = blank();
+        app.order_cursor = (0, 0);
+        app.create_pattern();
+        assert_eq!(app.song.patterns[0].len(), 2);
+        assert_eq!(app.song.orders[0][0], 1);
+
+        app.add_order();
+        assert_eq!(app.song.orders.len(), 2);
+        app.duplicate_order();
+        assert_eq!(app.song.orders.len(), 3);
+        app.remove_order();
+        assert_eq!(app.song.orders.len(), 2);
+    }
+
+    #[test]
+    fn enter_order_hex_clamps_to_existing_patterns() {
+        let mut app = blank();
+        // Only pattern 0 exists for each channel here.
+        app.order_cursor = (0, 1);
+        app.enter_order_hex(0x5); // 0x05 clamps to the only pattern, 0
+        assert_eq!(app.song.orders[0][1], 0);
+    }
+}
+
 

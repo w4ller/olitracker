@@ -166,7 +166,13 @@ eframe; state + layout live in `app`, each panel/menu in `windows`:
   `windows/sample_editor.rs` — the three editors.
 - `windows/export_popup.rs` — TH3 export popup.
 
-Steps after 8a fill in the editing behaviour behind these placeholders. There is
-no file-dialog dependency: Open / Save As use a path text field in a modal
+Steps after 8a fill in the editing behaviour behind these placeholders. Step 8b
+made the **Pattern** and **Orders** windows editable (grid, keyboard/mouse cursor,
+block copy/cut/paste, snapshot undo/redo, real pattern-length resize); the lists,
+the three editors and the export popup are still placeholders. Pattern editing
+helpers live on the model (`Song::{row, row_mut, set_pattern_length, add_pattern,
+order_pattern}`, `Row::is_empty`); the sounding row comes from a read-only
+`Engine::position()` shared through an `AtomicUsize` by the audio callback. There
+is no file-dialog dependency: Open / Save As use a path text field in a modal
 `egui::Window` (a new crate needs approval first).
 

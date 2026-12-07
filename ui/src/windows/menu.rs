@@ -6,7 +6,7 @@
 
 use eframe::egui;
 
-use crate::app::OliTrackerApp;
+use crate::app::{EditFocus, OliTrackerApp};
 
 /// Render the menu bar. Called from the top panel in [`crate::app`].
 pub fn menu_bar(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
@@ -41,10 +41,41 @@ pub fn menu_bar(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         });
 
         ui.menu_button("Edit", |ui| {
-            // Placeholder: enabled once the undo stack is wired (decision 13).
             let undo = format!("Undo ({})", app.undo.depth());
-            ui.add_enabled(false, egui::Button::new(undo));
-            ui.add_enabled(false, egui::Button::new("Redo"));
+            if ui
+                .add_enabled(app.undo.can_undo(), egui::Button::new(undo))
+                .clicked()
+            {
+                app.undo_edit();
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(app.undo.can_redo(), egui::Button::new("Redo"))
+                .clicked()
+            {
+                app.redo_edit();
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Cut").clicked() {
+                app.focus = EditFocus::Pattern;
+                app.cut_selection();
+                ui.close_menu();
+            }
+            if ui.button("Copy").clicked() {
+                app.focus = EditFocus::Pattern;
+                app.copy_selection();
+                ui.close_menu();
+            }
+            if ui.button("Paste").clicked() {
+                app.focus = EditFocus::Pattern;
+                app.paste_clipboard();
+                ui.close_menu();
+            }
+            if ui.button("Select All").clicked() {
+                app.select_all();
+                ui.close_menu();
+            }
         });
 
         ui.menu_button("Settings", |ui| {
@@ -95,7 +126,7 @@ pub fn about(app: &mut OliTrackerApp, ctx: &egui::Context) {
             ui.heading("olitracker");
             ui.label("egui frontend for the olitracker music tracker.");
             ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
-            ui.label("Step 8a: modular UI skeleton + top menu.");
+            ui.label("Step 8b: editable Pattern + Orders windows.");
         });
     app.show_about = open;
 }

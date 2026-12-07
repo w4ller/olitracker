@@ -221,6 +221,11 @@ pub struct Engine {
     finished: bool,
     /// When true, playback wraps to order 0 instead of finishing.
     loop_playback: bool,
+    /// Order/row of the pattern row currently sounding, for the UI playhead.
+    /// `order`/`row` above are the *next* row to load (advanced in `next_row`),
+    /// so the editor-facing position is tracked separately.
+    cur_order: usize,
+    cur_row: usize,
 }
 
 impl Engine {
@@ -267,11 +272,19 @@ impl Engine {
             dac: 0,
             finished: false,
             loop_playback,
+            cur_order: 0,
+            cur_row: 0,
         }
     }
 
     pub fn is_finished(&self) -> bool {
         self.finished
+    }
+
+    /// Order and row of the pattern cell currently sounding, for the UI
+    /// playhead highlight. Before the first tick this is `(0, 0)`.
+    pub fn position(&self) -> (usize, usize) {
+        (self.cur_order, self.cur_row)
     }
 
     /// Renders `frames` host-rate samples.
@@ -382,6 +395,10 @@ impl Engine {
                 return;
             }
         }
+        // Record the order/row we are about to load so the editor playhead
+        // (`position`) reflects the row that is actually sounding.
+        self.cur_order = self.order;
+        self.cur_row = self.row;
         let order = self.song.orders[self.order];
         for ch in 0..3 {
             let pat_idx = order[ch] as usize;
@@ -421,5 +438,30 @@ impl Engine {
             self.row = 0;
             self.order += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::song::{Song, Target};
+
+    #[test]
+    fn new_engine_starts_at_first_row() {
+        let song = Arc::new(Song::new(Target::Th3V03));
+        let engine = Engine::new(song, 44_100, true);
+        assert_eq!(engine.position(), (0, 0));
+    }
+
+    #[test]
+    fn position_advances_with_playback() {
+        // Render enough host samples to cross several DAC ticks and confirm the
+        // reported row moves forward without panicking.
+        let song = Arc::new(Song::new(Target::Th3V03));
+        let mut engine = Engine::new(song, 44_100, true);
+        let _ = engine.render(200_000);
+        // Playback has advanced past row 0 at least once.
+        let (order, row) = engine.position();
+        assert!(order > 0 || row > 0, "position did not advance: {order}:{row}");
     }
 }

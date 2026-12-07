@@ -1,28 +1,362 @@
-//! Pattern window (UI_SPEC "Pattern window"). Placeholder for now: the
-//! milestone-2 read-only stub grid, moved out of the old central panel. The
-//! keyboard-driven editor is milestone 3.
+//! Pattern window (UI_SPEC "Pattern window"): the editable song grid.
+//!
+//! The grid shows one order (all channels) of the song. Each cell has a note,
+//! instrument, volume and effect fields; columns the current [`TargetProfile`]
+//! does not support are greyed but never hidden or cleared. The keyboard is
+//! primary: arrows move, Tab/Shift-Tab move across columns, piano-style keys enter
+//! notes, hex digits enter instrument/volume/effect bytes, Delete clears, `` ` ``
+//! writes OFF. Edits go through the `Song` and push an undo snapshot.
+//!
+//! [`TargetProfile`]: olitracker_core::song::TargetProfile
 
 use eframe::egui;
+use olitracker_core::song::NOTE_PAUSE;
 
-use crate::app::OliTrackerApp;
+use super::{take_hex, take_key, take_key_mod, take_note};
+use crate::app::{EditFocus, FieldKind, OliTrackerApp};
+
+/// Background of the cursor's field.
+const CURSOR_BG: egui::Color32 = egui::Color32::from_rgb(52, 82, 132);
+/// Background of a cell block selection.
+const SEL_BG: egui::Color32 = egui::Color32::from_rgb(56, 58, 92);
+/// Background of the single cursor cell's other fields.
+const SEL_CELL_BG: egui::Color32 = egui::Color32::from_rgb(40, 44, 60);
+/// Background of the playing row (when it is not selected).
+const PLAY_BG: egui::Color32 = egui::Color32::from_rgb(28, 66, 38);
+/// Subtle banding applied to every beat row (`rows_per_beat`).
+const BEAT_BG: egui::Color32 = egui::Color32::from_rgb(34, 36, 44);
+/// Grey text for a column the target does not support.
+const DIM: egui::Color32 = egui::Color32::from_gray(115);
+/// Dim text for an empty field.
+const EMPTY: egui::Color32 = egui::Color32::from_gray(90);
+/// Colour for an OFF (note-off) cell.
+const OFF_COLOR: egui::Color32 = egui::Color32::from_rgb(220, 160, 80);
+
+/// Pitch classes indexed by `n % 12` (matches the `.olt` note spelling).
+const NOTE_CLASSES: [&str; 12] = [
+    "C-", "C#", "D-", "D#", "E-", "F-", "F#", "G-", "G#", "A-", "A#", "B-",
+];
+
+/// Format a note number as a musical name (`C-3`, `C#4`, `OFF`).
+fn note_name(n: u8) -> String {
+    if n >= NOTE_PAUSE {
+        return "OFF".to_owned();
+    }
+    format!("{}{}", NOTE_CLASSES[(n % 12) as usize], n / 12)
+}
 
 /// Render the pattern area into the given UI (inside the central panel).
-pub fn show(app: &OliTrackerApp, ui: &mut egui::Ui) {
-    ui.label("Pattern editor stub - milestone 3");
-    ui.label("Preview plays the built-in demo arpeggio; the grid is read-only for now.");
+pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
+    handle_input(app, ui.ctx());
+    pattern_toolbar(app, ui);
     ui.separator();
-    egui::Grid::new("pattern_grid").striped(true).show(ui, |ui| {
-        ui.label("row");
-        for ch in 0..app.song.target.channel_count() {
-            ui.label(format!("CH{}  note ins vol fx", ch + 1));
+    pattern_grid(app, ui);
+}
+
+/// Toolbar: order/octave controls, block actions and the playhead readout.
+fn pattern_toolbar(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.heading("Pattern");
+        ui.separator();
+        ui.label(format!("order {:02X}", app.current_order));
+        ui.separator();
+        ui.label(format!("oct {}", app.octave));
+        if ui.small_button("oct-").clicked() {
+            app.octave_down();
         }
-        ui.end_row();
-        for row in 0..16 {
-            ui.monospace(format!("{row:02X}"));
-            for _ch in 0..app.song.target.channel_count() {
-                ui.monospace("...  ..  ..  ...");
+        if ui.small_button("oct+").clicked() {
+            app.octave_up();
+        }
+        ui.separator();
+        if ui.button("Copy").clicked() {
+            app.focus = EditFocus::Pattern;
+            app.copy_selection();
+        }
+        if ui.button("Cut").clicked() {
+            app.focus = EditFocus::Pattern;
+            app.cut_selection();
+        }
+        if ui.button("Paste").clicked() {
+            app.focus = EditFocus::Pattern;
+            app.paste_clipboard();
+        }
+        if ui.button("Clear").clicked() {
+            app.focus = EditFocus::Pattern;
+            app.delete();
+        }
+        if ui.button("Sel all").clicked() {
+            app.select_all();
+        }
+        ui.separator();
+        match app.playing_position() {
+            Some((order, row)) => {
+                ui.colored_label(
+                    egui::Color32::LIGHT_GREEN,
+                    format!("play {order:02X}:{row:02X}"),
+                );
             }
-            ui.end_row();
+            None => {
+                ui.weak("stopped");
+            }
         }
     });
+    ui.label(
+        egui::RichText::new(
+            "arrows move · tab/shift-tab column · letters = notes · hex = ins/vol/fx · \
+             ` = OFF · del clears · ctrl+c/x/v/a · ctrl+z/y undo/redo",
+        )
+        .small()
+        .weak(),
+    );
+}
+
+/// Process keyboard editing for the pattern window (only when it has focus and
+/// no text field is capturing input).
+fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
+    if app.focus != EditFocus::Pattern || ctx.wants_keyboard_input() {
+        return;
+    }
+    // Don't edit the grid behind the modal path dialog.
+    if app.dialog.is_some() {
+        return;
+    }
+    let shift = ctx.input(|i| i.modifiers.shift);
+
+    // Movement. Shift+Tab is checked first because `consume_key` ignores Shift.
+    if take_key_mod(ctx, egui::Modifiers::SHIFT, egui::Key::Tab) {
+        app.move_field(-1, true);
+    } else if take_key(ctx, egui::Key::Tab) {
+        app.move_field(1, true);
+    }
+    if take_key(ctx, egui::Key::ArrowUp) {
+        app.move_row(-1, shift);
+    }
+    if take_key(ctx, egui::Key::ArrowDown) {
+        app.move_row(1, shift);
+    }
+    if shift {
+        if take_key(ctx, egui::Key::ArrowLeft) {
+            app.move_channel(-1, true);
+        }
+        if take_key(ctx, egui::Key::ArrowRight) {
+            app.move_channel(1, true);
+        }
+    } else {
+        if take_key(ctx, egui::Key::ArrowLeft) {
+            app.move_field(-1, false);
+        }
+        if take_key(ctx, egui::Key::ArrowRight) {
+            app.move_field(1, false);
+        }
+    }
+
+    if take_key(ctx, egui::Key::Delete) {
+        app.delete();
+    }
+    if take_key(ctx, egui::Key::Backtick) {
+        app.enter_off();
+    }
+    if take_key(ctx, egui::Key::OpenBracket) {
+        app.octave_down();
+    }
+    if take_key(ctx, egui::Key::CloseBracket) {
+        app.octave_up();
+    }
+
+    // Command combos: block clipboard + select all.
+    let command = ctx.input(|i| i.modifiers.command);
+    if command {
+        if take_key_mod(ctx, egui::Modifiers::COMMAND, egui::Key::C) {
+            app.copy_selection();
+        } else if take_key_mod(ctx, egui::Modifiers::COMMAND, egui::Key::X) {
+            app.cut_selection();
+        } else if take_key_mod(ctx, egui::Modifiers::COMMAND, egui::Key::V) {
+            app.paste_clipboard();
+        } else if take_key_mod(ctx, egui::Modifiers::COMMAND, egui::Key::A) {
+            app.select_all();
+        }
+        return;
+    }
+    if ctx.input(|i| i.modifiers.alt) {
+        return;
+    }
+
+    // Data entry: notes on the note field, hex on the byte/effect fields.
+    match app.field_kind(app.cursor_local()) {
+        FieldKind::Note => {
+            if let Some(semitone) = take_note(ctx) {
+                let note = app.octave as u16 * 12 + semitone as u16;
+                if note <= 95 {
+                    app.enter_note(note as u8);
+                }
+            }
+        }
+        _ => {
+            if let Some(digit) = take_hex(ctx) {
+                app.enter_hex(digit);
+            }
+        }
+    }
+}
+
+/// Render one field as `(text, is_empty, is_off)`. Text is padded so adjacent
+/// fields form contiguous monospace columns (note=4 chars, byte fields=3, effect
+/// kind=2 with the param directly after it).
+fn field_display(app: &OliTrackerApp, row: usize, ch: usize, local: usize) -> (String, bool, bool) {
+    let cell = app
+        .pattern_of(ch)
+        .and_then(|pat| app.song.row(ch, pat, row));
+    match app.field_kind(local) {
+        FieldKind::Note => match cell.and_then(|c| c.note) {
+            Some(n) if n >= NOTE_PAUSE => ("OFF ".to_owned(), false, true),
+            Some(n) => (format!("{} ", note_name(n)), false, false),
+            None => ("... ".to_owned(), true, false),
+        },
+        FieldKind::Instrument => match cell.and_then(|c| c.instrument) {
+            Some(v) => (format!("{v:02X} "), false, false),
+            None => (".. ".to_owned(), true, false),
+        },
+        FieldKind::Volume => match cell.and_then(|c| c.volume) {
+            Some(v) => (format!("{v:02X} "), false, false),
+            None => (".. ".to_owned(), true, false),
+        },
+        FieldKind::EffectKind(col) => match cell.and_then(|c| c.effect_at(col)) {
+            Some(e) => (format!("{:02X}", e.kind), false, false),
+            None => ("..".to_owned(), true, false),
+        },
+        FieldKind::EffectParam(col) => match cell.and_then(|c| c.effect_at(col)) {
+            Some(e) => (format!("{:02X} ", e.param), false, false),
+            None => (".. ".to_owned(), true, false),
+        },
+    }
+}
+
+/// Whether the current target profile does not support this field's column.
+fn unsupported(app: &OliTrackerApp, local: usize) -> bool {
+    let profile = app.song.target.profile();
+    match app.field_kind(local) {
+        FieldKind::Note => false,
+        FieldKind::Instrument => !profile.supports_instrument,
+        FieldKind::Volume => !profile.supports_volume,
+        FieldKind::EffectKind(_) | FieldKind::EffectParam(_) => !profile.supports_effects,
+    }
+}
+
+/// Short header label for a local field index.
+fn short_field_name(app: &OliTrackerApp, local: usize) -> &'static str {
+    match app.field_kind(local) {
+        FieldKind::Note => "note",
+        FieldKind::Instrument => "in",
+        FieldKind::Volume => "vl",
+        FieldKind::EffectKind(_) => "fx",
+        FieldKind::EffectParam(_) => "  ",
+    }
+}
+
+/// Draw the scrollable pattern grid and handle mouse clicks (setting the cursor).
+fn pattern_grid(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
+    let channels = app.channel_count();
+    let fpc = app.fields_per_channel();
+    let len = app.song.pattern_length;
+    let rpb = app.song.rows_per_beat.max(1) as usize;
+    let ((sel_r0, sel_r1), (sel_c0, sel_c1)) = app.selection_bounds();
+    let has_block = sel_r0 != sel_r1 || sel_c0 != sel_c1;
+    let cursor_row = app.cursor.row;
+    let cursor_field = app.cursor.field;
+    let playing_row = app
+        .playing_position()
+        .filter(|(order, _)| *order == app.current_order)
+        .map(|(_, row)| row);
+
+    egui::ScrollArea::both()
+        .id_source("pattern_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
+            egui::Grid::new("pattern_grid").show(ui, |ui| {
+                // Channel header row.
+                ui.label("");
+                for ch in 0..channels {
+                    for local in 0..fpc {
+                        if local == 0 {
+                            ui.label(
+                                egui::RichText::new(format!("CH{}", ch + 1)).small().strong(),
+                            );
+                        } else {
+                            ui.label("");
+                        }
+                    }
+                }
+                ui.end_row();
+                // Field-name header row.
+                ui.label("");
+                for _ch in 0..channels {
+                    for local in 0..fpc {
+                        ui.label(
+                            egui::RichText::new(short_field_name(app, local)).small().weak(),
+                        );
+                    }
+                }
+                ui.end_row();
+
+                for row in 0..len {
+                    // Row number: emphasise beat rows and the playing row.
+                    let mut rowtext = egui::RichText::new(format!("{row:02X}")).monospace();
+                    if row % rpb == 0 {
+                        rowtext = rowtext.color(egui::Color32::LIGHT_BLUE);
+                    } else {
+                        rowtext = rowtext.weak();
+                    }
+                    if Some(row) == playing_row {
+                        rowtext = rowtext.strong().color(egui::Color32::LIGHT_GREEN);
+                    }
+                    ui.label(rowtext);
+
+                    for ch in 0..channels {
+                        for local in 0..fpc {
+                            let field_index = ch * fpc + local;
+                            let (text, empty, off) = field_display(app, row, ch, local);
+                            let mut rt = egui::RichText::new(text).monospace();
+                            if unsupported(app, local) {
+                                rt = rt.color(DIM);
+                            } else if empty {
+                                rt = rt.color(EMPTY);
+                            } else if off {
+                                rt = rt.color(OFF_COLOR);
+                            }
+                            let is_cursor = row == cursor_row && field_index == cursor_field;
+                            let in_sel = row >= sel_r0
+                                && row <= sel_r1
+                                && ch >= sel_c0
+                                && ch <= sel_c1;
+                            let is_play = Some(row) == playing_row;
+                            let is_beat = row % rpb == 0;
+                            let background = if is_cursor {
+                                Some(CURSOR_BG)
+                            } else if in_sel {
+                                Some(if has_block { SEL_BG } else { SEL_CELL_BG })
+                            } else if is_play {
+                                Some(PLAY_BG)
+                            } else if is_beat {
+                                Some(BEAT_BG)
+                            } else {
+                                None
+                            };
+                            if let Some(bg) = background {
+                                rt = rt.background_color(bg);
+                            }
+                            let resp = ui.add(
+                                egui::Label::new(rt).selectable(false).sense(egui::Sense::click()),
+                            );
+                            if resp.clicked() {
+                                let extend = ui.input(|i| i.modifiers.shift);
+                                app.focus = EditFocus::Pattern;
+                                app.set_cursor(row, field_index, extend);
+                            }
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        });
 }

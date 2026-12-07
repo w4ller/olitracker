@@ -160,6 +160,29 @@
       orders/pattern/lists/instrument/wavetable/sample editors + export popup.
       Core/engine/player/TH3/root 2 untouched; no `.bin` change; workspace builds
       warning-free.
+- [x] UI step 8b: editable Pattern + Orders windows (no new dependencies).
+      - Pattern window: real grid (rows × channels from the target profile) with
+        note / instrument / volume / effect columns; notes shown as `C-3`/`OFF`,
+        hex bytes for the rest, `...` empty marker. Columns the `TargetProfile`
+        does not support are greyed but never cleared. Cursor by arrows / Tab /
+        Shift-Tab / mouse; beat rows (every `rows_per_beat`) and the playing row
+        highlighted. Piano entry (two tracker rows, `[` `]` octave), hex entry for
+        ins/vol/effect (nibble-shift like Furnace), `` ` `` = OFF, Delete clears.
+        Block selection (Shift+arrows) with Ctrl+C/X/V/A and Copy/Cut/Paste/Clear
+        toolbar + Edit menu. Every cell write snapshots the song first.
+      - Orders window: editable grid (one column per channel, hex index); add /
+        duplicate / remove order, create a new pattern (appended to every channel,
+        keeps lists rectangular), edit a pattern index (clamped to existing).
+        Clicking an order shows it in the pattern window.
+      - Undo/redo wired: snapshot stack (bounded to 200); Ctrl+Z / Ctrl+Y (+
+        Ctrl+Shift+Z) and the Edit menu. Pattern-length control in the transport
+        now does a real resize (`Song::set_pattern_length`) preserving data and
+        reporting rows dropped on shrink.
+      - Core additions (small, tested, no `.bin`/snapshot change): `Row::is_empty`,
+        `Song::{order_pattern, row, row_mut, set_pattern_length, add_pattern}`, and
+        a read-only `Engine::position()` (+ playhead atomic shared by the audio
+        callback) so the editor can highlight the sounding row. Workspace builds
+        warning-free; core + UI tests green; player/TH3/timing/root 2 untouched.
 
 ## In progress
 
