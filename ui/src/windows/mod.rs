@@ -55,42 +55,61 @@ pub(crate) fn take_hex(ctx: &egui::Context) -> Option<u8> {
     None
 }
 
+/// Semitone offset (`0..=24`) contributed by a piano key, or `None` if `key` is
+/// not a note key. Two tracker rows map to the keyboard: the **lower** row
+/// `Z S X D C V G B H N J M` is the base octave (`C..B`), with `,` adding the
+/// octave's top `C`; the **upper** row `Q 2 W 3 E R 5 T 6 Y 7 U I` is **one
+/// octave higher** (so `Q` = base+1, `I` = base+2). This is a pure lookup, so it
+/// can be unit-tested without a window.
+pub(crate) fn note_semitone(key: egui::Key) -> Option<u8> {
+    use egui::Key::*;
+    Some(match key {
+        // Lower row: base octave.
+        Z => 0,
+        S => 1,
+        X => 2,
+        D => 3,
+        C => 4,
+        V => 5,
+        G => 6,
+        B => 7,
+        H => 8,
+        N => 9,
+        J => 10,
+        M => 11,
+        // Extra top C of the lower row.
+        Comma => 12,
+        // Upper row: base octave + 1 (Q = C of the next octave up).
+        Q => 12,
+        Num2 => 13,
+        W => 14,
+        Num3 => 15,
+        E => 16,
+        R => 17,
+        Num5 => 18,
+        T => 19,
+        Num6 => 20,
+        Y => 21,
+        Num7 => 22,
+        U => 23,
+        I => 24,
+        _ => return None,
+    })
+}
+
 /// Consume the first piano-style note key pressed this frame and return its
-/// semitone offset from the base octave (0..=12). Two tracker rows (lower
-/// `ZSXDCVGBHNJM` and upper `Q2W3ER5T6Y7UI`) map to one octave.
+/// semitone offset from the base octave (`0..=24`; see [`note_semitone`]). The
+/// lower row is the base octave, the upper row is one octave above it.
 pub(crate) fn take_note(ctx: &egui::Context) -> Option<u8> {
     use egui::Key::*;
-    const MAP: &[(egui::Key, u8)] = &[
-        (Z, 0),
-        (S, 1),
-        (X, 2),
-        (D, 3),
-        (C, 4),
-        (V, 5),
-        (G, 6),
-        (B, 7),
-        (H, 8),
-        (N, 9),
-        (J, 10),
-        (M, 11),
-        (Comma, 12),
-        (Q, 0),
-        (Num2, 1),
-        (W, 2),
-        (Num3, 3),
-        (E, 4),
-        (R, 5),
-        (Num5, 6),
-        (T, 7),
-        (Num6, 8),
-        (Y, 9),
-        (Num7, 10),
-        (U, 11),
-        (I, 12),
+    const KEYS: &[egui::Key] = &[
+        // Lower row first, then the upper row.
+        Z, S, X, D, C, V, G, B, H, N, J, M, Comma, Q, Num2, W, Num3, E, R, Num5, T, Num6, Y,
+        Num7, U, I,
     ];
-    for &(key, semitone) in MAP {
+    for &key in KEYS {
         if take_key(ctx, key) {
-            return Some(semitone);
+            return note_semitone(key);
         }
     }
     None

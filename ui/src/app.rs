@@ -257,7 +257,7 @@ impl Default for OliTrackerApp {
             cursor: PatternCursor::default(),
             anchor: None,
             clipboard: Vec::new(),
-            octave: 4,
+            octave: 3,
             edit_mode: true,
             pattern_len_edit,
             current_order: 0,
@@ -578,6 +578,19 @@ impl OliTrackerApp {
     /// Increase the note-entry octave (ceiling 7).
     pub fn octave_up(&mut self) {
         self.octave = (self.octave + 1).min(7);
+    }
+
+    /// Absolute note (`0..=95`) for a piano semitone offset at the current base
+    /// octave, or `None` when the offset would exceed the note range. `semitone`
+    /// is `0..=24`: the lower key row is the base octave and the upper row is one
+    /// octave above it, so `Q` (offset 12) sounds one octave above `Z` (offset 0).
+    pub fn note_for_semitone(&self, semitone: u8) -> Option<u8> {
+        let note = self.octave as u16 * 12 + semitone as u16;
+        if note <= 95 {
+            Some(note as u8)
+        } else {
+            None
+        }
     }
 
     /// Enter `note` (0..=95) into the cursor cell, snapshotting for undo.
@@ -1329,6 +1342,38 @@ mod tests {
         assert_eq!(app.song.pattern_length, 32);
         assert_eq!(app.song.row(0, pat, 12).unwrap().note, Some(43));
         assert_eq!(app.pattern_len_edit, 32);
+    }
+
+    #[test]
+    fn default_octave_is_three() {
+        assert_eq!(blank().octave, 3);
+    }
+
+    #[test]
+    fn note_key_rows_are_one_octave_apart() {
+        use crate::windows::note_semitone;
+        use egui::Key;
+        // Lower row = base octave (Z=C .. M=B).
+        assert_eq!(note_semitone(Key::Z), Some(0));
+        assert_eq!(note_semitone(Key::M), Some(11));
+        // Upper row = base octave + 1 (Q=C of next octave, U=B, I=C two up).
+        assert_eq!(note_semitone(Key::Q), Some(12));
+        assert_eq!(note_semitone(Key::U), Some(23));
+        assert_eq!(note_semitone(Key::I), Some(24));
+        // Non-note keys map to nothing.
+        assert_eq!(note_semitone(Key::A), None);
+        assert_eq!(note_semitone(Key::Num1), None);
+    }
+
+    #[test]
+    fn note_for_semitone_uses_base_octave() {
+        let mut app = blank(); // default octave 3
+        assert_eq!(app.note_for_semitone(0), Some(36)); // Z -> C-3
+        assert_eq!(app.note_for_semitone(12), Some(48)); // Q -> C-4
+        // At the top octave an offset that would exceed 95 gives None (no wrap).
+        app.octave = 7;
+        assert_eq!(app.note_for_semitone(24), None); // 7*12 + 24 = 108
+        assert_eq!(app.note_for_semitone(11), Some(95));
     }
 }
 

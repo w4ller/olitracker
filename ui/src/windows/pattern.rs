@@ -185,9 +185,8 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
     match app.field_kind(app.cursor_local()) {
         FieldKind::Note => {
             if let Some(semitone) = take_note(ctx) {
-                let note = app.octave as u16 * 12 + semitone as u16;
-                if note <= 95 {
-                    app.enter_note(note as u8);
+                if let Some(note) = app.note_for_semitone(semitone) {
+                    app.enter_note(note);
                 }
             }
         }
