@@ -933,6 +933,13 @@ impl OliTrackerApp {
 
 impl eframe::App for OliTrackerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Keep redrawing while audio is playing: egui otherwise repaints only on
+        // input, which makes the playhead highlight jump. Stop requesting once the
+        // stream is dropped (Playback stopped), so an idle app stays cheap.
+        if self.stream.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+
         // Global undo/redo (Ctrl+Z / Ctrl+Y, Ctrl+Shift+Z). Skipped while a text
         // field (the path dialog) has focus so typing is never hijacked.
         if !ctx.wants_keyboard_input() {
