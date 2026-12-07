@@ -18,10 +18,7 @@ fn demo_song() -> Song {
     for w in wave.iter_mut().skip(WAVE_LEN / 2) {
         *w = WAVE_MAX;
     }
-    let wavetable = Wavetable {
-        name: "square".into(),
-        data: Box::new(wave),
-    };
+    let wavetable = Wavetable::standard("square", &wave);
     let ins = Instrument {
         name: "square".into(),
         source: InstrumentSource::Wavetable(0),
