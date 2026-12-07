@@ -779,6 +779,127 @@ impl Song {
         }
         lost
     }
+
+    /// Instrument indices whose source references wavetable `index` (the *users*
+    /// of a wavetable, for the delete confirmation). Pure.
+    pub fn users_of_wavetable(&self, index: usize) -> Vec<usize> {
+        let target = InstrumentSource::Wavetable(index);
+        self.instruments
+            .iter()
+            .enumerate()
+            .filter(|(_, ins)| ins.source == target)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Instrument indices whose source references sample `index`. Pure.
+    pub fn users_of_sample(&self, index: usize) -> Vec<usize> {
+        let target = InstrumentSource::Sample(index);
+        self.instruments
+            .iter()
+            .enumerate()
+            .filter(|(_, ins)| ins.source == target)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Number of cells (across every stored pattern) whose instrument is
+    /// `Some(index)` — the users of an instrument, for the delete confirmation.
+    /// Pure; `0` when `index` does not fit the `u8` cell field.
+    pub fn cell_count_using_instrument(&self, index: usize) -> usize {
+        let Ok(target) = u8::try_from(index) else {
+            return 0;
+        };
+        self.patterns
+            .iter()
+            .flatten()
+            .flat_map(|p| &p.rows)
+            .filter(|row| row.instrument == Some(target))
+            .count()
+    }
+
+    /// Remove instrument `index`, keeping cell references consistent: cells using
+    /// the removed instrument are cleared (`None`) and cells pointing at a later
+    /// instrument (index `> index`) are decremented. Returns how many cells used
+    /// the removed instrument (its *users*). No-op when `index` is out of range.
+    /// Editor-only; `.bin` bytes only change through the removed instrument data.
+    pub fn remove_instrument(&mut self, index: usize) -> usize {
+        if index >= self.instruments.len() {
+            return 0;
+        }
+        let Ok(removed) = u8::try_from(index) else {
+            return 0;
+        };
+        self.instruments.remove(index);
+        let mut users = 0;
+        for channel in &mut self.patterns {
+            for pattern in channel.iter_mut() {
+                for row in pattern.rows.iter_mut() {
+                    if let Some(ins) = row.instrument {
+                        if ins == removed {
+                            row.instrument = None;
+                            users += 1;
+                        } else if ins > removed {
+                            row.instrument = Some(ins - 1);
+                        }
+                    }
+                }
+            }
+        }
+        users
+    }
+
+    /// Remove wavetable `index`, keeping instrument sources consistent: source
+    /// indices after `index` are decremented and an instrument that referenced the
+    /// removed table is repointed to the table that slid into its place (the last
+    /// table if `index` was last; index 0 when none remain, which resolves to
+    /// "no wavetable" via [`Song::wavetable_of`]). Returns the instrument indices
+    /// that used the removed table. No-op when `index` is out of range.
+    pub fn remove_wavetable(&mut self, index: usize) -> Vec<usize> {
+        if index >= self.wavetables.len() {
+            return Vec::new();
+        }
+        let users = self.users_of_wavetable(index);
+        self.wavetables.remove(index);
+        let fallback = index.min(self.wavetables.len().saturating_sub(1));
+        for ins in &mut self.instruments {
+            if let InstrumentSource::Wavetable(k) = ins.source {
+                let mapped = if k > index {
+                    k - 1
+                } else if k == index {
+                    fallback
+                } else {
+                    k
+                };
+                ins.source = InstrumentSource::Wavetable(mapped);
+            }
+        }
+        users
+    }
+
+    /// Remove sample `index` with the same reindexing rules as
+    /// [`Song::remove_wavetable`]. Returns the instrument indices that used it.
+    pub fn remove_sample(&mut self, index: usize) -> Vec<usize> {
+        if index >= self.samples.len() {
+            return Vec::new();
+        }
+        let users = self.users_of_sample(index);
+        self.samples.remove(index);
+        let fallback = index.min(self.samples.len().saturating_sub(1));
+        for ins in &mut self.instruments {
+            if let InstrumentSource::Sample(k) = ins.source {
+                let mapped = if k > index {
+                    k - 1
+                } else if k == index {
+                    fallback
+                } else {
+                    k
+                };
+                ins.source = InstrumentSource::Sample(mapped);
+            }
+        }
+        users
+    }
 }
 
 #[cfg(test)]
@@ -1265,5 +1386,70 @@ mod tests {
         // Out-of-range order/row are no-ops (never panic).
         assert_eq!(song.insert_row(99, 0), 0);
         assert_eq!(song.delete_row(0, 999), 0);
+    }
+
+    fn square_points_vec() -> Vec<u8> {
+        let mut w = [0u8; WAVE_LEN];
+        for x in w.iter_mut().skip(WAVE_LEN / 2) {
+            *x = WAVE_MAX;
+        }
+        w.to_vec()
+    }
+
+    #[test]
+    fn users_and_remove_wavetable_reindex() {
+        let mut song = Song::new(Target::Th3V03);
+        // Two wavetables, two instruments: "i1" references wavetable 1.
+        song.wavetables.push(Wavetable::standard("w1", &square_points_vec()));
+        song.instruments.push(Instrument {
+            name: "i1".into(),
+            source: InstrumentSource::Wavetable(1),
+            volume: 10,
+        });
+        assert_eq!(song.users_of_wavetable(0), vec![0]);
+        assert_eq!(song.users_of_wavetable(1), vec![1]);
+        assert!(song.users_of_sample(0).is_empty());
+
+        // Remove wavetable 0: instrument 0 (used it) repoints to the surviving
+        // table (fallback index 0), instrument 1 (used 1) is decremented to 0.
+        let users = song.remove_wavetable(0);
+        assert_eq!(users, vec![0]);
+        assert_eq!(song.wavetables.len(), 1);
+        assert_eq!(song.instruments[0].source, InstrumentSource::Wavetable(0));
+        assert_eq!(song.instruments[1].source, InstrumentSource::Wavetable(0));
+
+        // Out-of-range removal is a no-op.
+        assert!(song.remove_wavetable(9).is_empty());
+    }
+
+    #[test]
+    fn users_and_remove_instrument_reindexes_cells() {
+        let mut song = Song::new(Target::Th3V03);
+        song.set_pattern_length(2);
+        let square = Wavetable::standard("w", &square_points_vec());
+        for n in ["i1", "i2"] {
+            song.instruments.push(Instrument {
+                name: n.into(),
+                source: InstrumentSource::Wavetable(0),
+                volume: 10,
+            });
+        }
+        // instruments: 0,1,2. Cell 0 uses ins 1 (to be removed), cell 1 uses ins 2.
+        song.patterns[0][0].rows[0].instrument = Some(1);
+        song.patterns[0][0].rows[1].instrument = Some(2);
+        assert_eq!(song.cell_count_using_instrument(1), 1);
+        assert_eq!(song.cell_count_using_instrument(2), 1);
+        let _ = square; // keep the table alive for clarity
+
+        let users = song.remove_instrument(1);
+        assert_eq!(users, 1);
+        assert_eq!(song.instruments.len(), 2);
+        // Cell that used the removed instrument is cleared; the ins-2 cell shifts
+        // down to 1 so it keeps pointing at the same instrument.
+        assert_eq!(song.patterns[0][0].rows[0].instrument, None);
+        assert_eq!(song.patterns[0][0].rows[1].instrument, Some(1));
+
+        // Out-of-range removal is a no-op.
+        assert_eq!(song.remove_instrument(99), 0);
     }
 }

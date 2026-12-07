@@ -21,7 +21,10 @@ use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
 use eframe::egui;
 use olitracker_core::engine::Engine;
 use olitracker_core::save;
-use olitracker_core::song::{Pattern, Row, Song, Target, NOTE_PAUSE};
+use olitracker_core::song::{
+    Instrument, InstrumentSource, Pattern, Row, Sample as SongSample, Song, Target, Wavetable,
+    NOTE_PAUSE, WAVE_LEN, WAVE_MAX,
+};
 
 use crate::windows;
 
@@ -175,6 +178,28 @@ pub struct PathDialog {
     pub error: Option<String>,
 }
 
+/// A destructive action that needs explicit confirmation. Shown in a modal
+/// [`ConfirmDialog`] window when deleting a referenced list item or reducing the
+/// effect-column count would drop data.
+#[derive(Clone, Copy)]
+pub enum ConfirmAction {
+    DeleteWavetable(usize),
+    DeleteSample(usize),
+    DeleteInstrument(usize),
+    /// Reduce the effect-column count to `n` (constructed by the effect-column
+    /// control; kept here so confirmations share one modal).
+    #[allow(dead_code)]
+    SetEffectColumns(usize),
+}
+
+/// A modal yes/no confirmation. `message` explains what will happen (and lists the
+/// users of a referenced item); `action` runs only on "Yes".
+pub struct ConfirmDialog {
+    pub title: String,
+    pub message: String,
+    pub action: ConfirmAction,
+}
+
 /// The application. Field visibility is crate-internal so the `windows` modules
 /// can read/write state directly.
 pub struct OliTrackerApp {
@@ -192,6 +217,8 @@ pub struct OliTrackerApp {
     pub windows: WindowVisibility,
     /// Open path-entry dialog, if any (Open / Save As).
     pub dialog: Option<PathDialog>,
+    /// Open confirmation dialog, if any (destructive delete / effect shrink).
+    pub confirm: Option<ConfirmDialog>,
     /// Last status message (save/open/edit results), shown in the status bar.
     pub status: Option<String>,
     /// Current project path for Save (None until opened/saved once).
@@ -253,6 +280,7 @@ impl Default for OliTrackerApp {
             audio_error: None,
             windows: WindowVisibility::default(),
             dialog: None,
+            confirm: None,
             status: None,
             path: None,
             quit_requested: false,
@@ -358,6 +386,7 @@ impl OliTrackerApp {
         self.edit_mode = true;
         self.pattern_len_edit = self.song.pattern_length as u32;
         self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);
+        self.confirm = None;
     }
 
     /// Number of fields per channel: note, instrument, volume, then a kind/param
@@ -934,6 +963,267 @@ impl OliTrackerApp {
         });
     }
 
+    // --- Lists editing (instruments / wavetables / samples) ---------------
+
+    /// A fresh standard square wavetable (used for new wavetables).
+    fn square_wavetable(name: String) -> Wavetable {
+        let mut wave = [0u8; WAVE_LEN];
+        for w in wave.iter_mut().skip(WAVE_LEN / 2) {
+            *w = WAVE_MAX;
+        }
+        Wavetable::standard(name, &wave)
+    }
+
+    /// Append a new instrument and select it. Its source defaults to the first
+    /// wavetable (or sample) if any exist, so it is immediately playable.
+    pub fn add_instrument(&mut self) {
+        self.push_undo();
+        let source = if !self.song.wavetables.is_empty() {
+            InstrumentSource::Wavetable(0)
+        } else if !self.song.samples.is_empty() {
+            InstrumentSource::Sample(0)
+        } else {
+            InstrumentSource::Wavetable(0)
+        };
+        let idx = self.song.instruments.len();
+        self.song.instruments.push(Instrument {
+            name: format!("ins {idx:02X}"),
+            source,
+            volume: 15,
+        });
+        self.selection.instrument = idx;
+        self.status = Some(format!("Added instrument {idx:02X}"));
+    }
+
+    /// Duplicate the selected instrument (placed right after it) and select it.
+    pub fn duplicate_instrument(&mut self) {
+        let i = self.selection.instrument;
+        let Some(mut copy) = self.song.instruments.get(i).cloned() else {
+            return;
+        };
+        self.push_undo();
+        copy.name = format!("{} copy", copy.name);
+        self.song.instruments.insert(i + 1, copy);
+        self.selection.instrument = i + 1;
+        self.status = Some(format!("Duplicated instrument {i:02X}"));
+    }
+
+    /// Delete the selected instrument (confirming when pattern cells use it).
+    pub fn delete_instrument(&mut self) {
+        let i = self.selection.instrument;
+        if i >= self.song.instruments.len() {
+            return;
+        }
+        let users = self.song.cell_count_using_instrument(i);
+        if users > 0 {
+            let name = self.song.instruments[i].name.clone();
+            self.confirm = Some(ConfirmDialog {
+                title: "Delete instrument".to_owned(),
+                message: format!(
+                    "Instrument {i:02X} (\"{name}\") is used by {users} cell(s). \
+                     Deleting it clears those cells and renumbers later instruments. \
+                     Delete anyway?"
+                ),
+                action: ConfirmAction::DeleteInstrument(i),
+            });
+        } else {
+            self.apply_delete_instrument(i);
+        }
+    }
+
+    fn apply_delete_instrument(&mut self, i: usize) {
+        self.push_undo();
+        let users = self.song.remove_instrument(i);
+        let len = self.song.instruments.len();
+        self.selection.instrument = self.selection.instrument.min(len.saturating_sub(1));
+        self.status = Some(format!(
+            "Deleted instrument {i:02X} ({users} cell(s) cleared)"
+        ));
+    }
+
+    /// Append a new standard wavetable and select it.
+    pub fn add_wavetable(&mut self) {
+        self.push_undo();
+        let idx = self.song.wavetables.len();
+        self.song
+            .wavetables
+            .push(Self::square_wavetable(format!("wave {idx:02X}")));
+        self.selection.wavetable = idx;
+        self.status = Some(format!("Added wavetable {idx:02X}"));
+    }
+
+    /// Duplicate the selected wavetable and select it.
+    pub fn duplicate_wavetable(&mut self) {
+        let i = self.selection.wavetable;
+        let Some(mut copy) = self.song.wavetables.get(i).cloned() else {
+            return;
+        };
+        self.push_undo();
+        copy.name = format!("{} copy", copy.name);
+        self.song.wavetables.insert(i + 1, copy);
+        self.selection.wavetable = i + 1;
+        self.status = Some(format!("Duplicated wavetable {i:02X}"));
+    }
+
+    /// Delete the selected wavetable (confirming when instruments use it).
+    pub fn delete_wavetable(&mut self) {
+        let i = self.selection.wavetable;
+        if i >= self.song.wavetables.len() {
+            return;
+        }
+        let users = self.song.users_of_wavetable(i);
+        if users.is_empty() {
+            self.apply_delete_wavetable(i);
+        } else {
+            let names = users
+                .iter()
+                .map(|&u| format!("{u:02X} {}", self.song.instruments[u].name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.confirm = Some(ConfirmDialog {
+                title: "Delete wavetable".to_owned(),
+                message: format!(
+                    "Wavetable {i:02X} is used by instrument(s): {names}. \
+                     They will be repointed to a remaining table. Delete anyway?"
+                ),
+                action: ConfirmAction::DeleteWavetable(i),
+            });
+        }
+    }
+
+    fn apply_delete_wavetable(&mut self, i: usize) {
+        self.push_undo();
+        let users = self.song.remove_wavetable(i);
+        let len = self.song.wavetables.len();
+        self.selection.wavetable = self.selection.wavetable.min(len.saturating_sub(1));
+        self.status = Some(format!(
+            "Deleted wavetable {i:02X} ({} instrument(s) repointed)",
+            users.len()
+        ));
+    }
+
+    /// Append a new empty sample and select it.
+    pub fn add_sample(&mut self) {
+        self.push_undo();
+        let idx = self.song.samples.len();
+        self.song.samples.push(SongSample {
+            name: format!("sample {idx:02X}"),
+            data: Vec::new(),
+            source: None,
+            loop_start: None,
+        });
+        self.selection.sample = idx;
+        self.status = Some(format!("Added sample {idx:02X}"));
+    }
+
+    /// Duplicate the selected sample and select it.
+    pub fn duplicate_sample(&mut self) {
+        let i = self.selection.sample;
+        let Some(mut copy) = self.song.samples.get(i).cloned() else {
+            return;
+        };
+        self.push_undo();
+        copy.name = format!("{} copy", copy.name);
+        self.song.samples.insert(i + 1, copy);
+        self.selection.sample = i + 1;
+        self.status = Some(format!("Duplicated sample {i:02X}"));
+    }
+
+    /// Delete the selected sample (confirming when instruments use it).
+    pub fn delete_sample(&mut self) {
+        let i = self.selection.sample;
+        if i >= self.song.samples.len() {
+            return;
+        }
+        let users = self.song.users_of_sample(i);
+        if users.is_empty() {
+            self.apply_delete_sample(i);
+        } else {
+            let names = users
+                .iter()
+                .map(|&u| format!("{u:02X} {}", self.song.instruments[u].name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.confirm = Some(ConfirmDialog {
+                title: "Delete sample".to_owned(),
+                message: format!(
+                    "Sample {i:02X} is used by instrument(s): {names}. \
+                     They will be repointed to a remaining sample. Delete anyway?"
+                ),
+                action: ConfirmAction::DeleteSample(i),
+            });
+        }
+    }
+
+    fn apply_delete_sample(&mut self, i: usize) {
+        self.push_undo();
+        let users = self.song.remove_sample(i);
+        let len = self.song.samples.len();
+        self.selection.sample = self.selection.sample.min(len.saturating_sub(1));
+        self.status = Some(format!(
+            "Deleted sample {i:02X} ({} instrument(s) repointed)",
+            users.len()
+        ));
+    }
+
+    /// Render the confirmation dialog (if open) and run its action on "Yes".
+    pub fn confirm_ui(&mut self, ctx: &egui::Context) {
+        let mut take = false;
+        let mut cancel = false;
+        {
+            let Some(dialog) = self.confirm.as_ref() else {
+                return;
+            };
+            let mut open = true;
+            egui::Window::new(&dialog.title)
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(&dialog.message);
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes").clicked() {
+                            take = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if !open {
+                cancel = true;
+            }
+        }
+        if cancel {
+            self.confirm = None;
+            return;
+        }
+        if take {
+            if let Some(dialog) = self.confirm.take() {
+                self.run_confirm(dialog.action);
+            }
+        }
+    }
+
+    /// Execute a confirmed action (called only after the user pressed "Yes").
+    fn run_confirm(&mut self, action: ConfirmAction) {
+        match action {
+            ConfirmAction::DeleteWavetable(i) => self.apply_delete_wavetable(i),
+            ConfirmAction::DeleteSample(i) => self.apply_delete_sample(i),
+            ConfirmAction::DeleteInstrument(i) => self.apply_delete_instrument(i),
+            ConfirmAction::SetEffectColumns(n) => {
+                self.push_undo();
+                let lost = self.song.set_effect_columns(n);
+                self.clamp_cursor();
+                self.status = Some(if lost > 0 {
+                    format!("effect columns set to {n}: {lost} effect(s) dropped")
+                } else {
+                    format!("effect columns set to {n}")
+                });
+            }
+        }
+    }
+
     /// Render the path-entry dialog (if open) and act on OK/Cancel.
     pub fn path_dialog_ui(&mut self, ctx: &egui::Context) {
         let mut confirm = false;
@@ -1315,6 +1605,7 @@ impl eframe::App for OliTrackerApp {
         windows::export_popup::show(self, ctx);
         windows::menu::about(self, ctx);
         self.path_dialog_ui(ctx);
+        self.confirm_ui(ctx);
 
         // File → Quit.
         if self.quit_requested {
@@ -1653,6 +1944,35 @@ mod tests {
         app.cursor = PatternCursor { row: 0, field: 0 };
         app.try_enter_note(0);
         assert_eq!(note_at(&app, 0), Some(36));
+    }
+
+    #[test]
+    fn delete_referenced_wavetable_requires_confirmation() {
+        let mut app = blank();
+        // Song::new: instrument 0 -> Wavetable 0; exactly one wavetable.
+        app.add_wavetable(); // adds wavetable 1 (unreferenced)
+        // Unreferenced delete (index 1) happens immediately, with no dialog.
+        app.selection.wavetable = 1;
+        app.delete_wavetable();
+        assert!(app.confirm.is_none(), "unreferenced delete needs no confirm");
+        assert_eq!(app.song.wavetables.len(), 1);
+
+        // Referenced delete (index 0) opens a confirmation and deletes nothing yet.
+        app.selection.wavetable = 0;
+        app.delete_wavetable();
+        assert!(app.confirm.is_some(), "referenced delete must confirm");
+        assert_eq!(app.song.wavetables.len(), 1);
+
+        // Confirming removes it; the instrument repoints to index 0 (dangling is
+        // tolerated and resolves to no wavetable).
+        let action = app.confirm.take().unwrap().action;
+        app.run_confirm(action);
+        assert_eq!(app.song.wavetables.len(), 0);
+        assert_eq!(app.song.instruments[0].source, InstrumentSource::Wavetable(0));
+
+        // Undo restores the wavetable.
+        app.undo_edit();
+        assert_eq!(app.song.wavetables.len(), 1);
     }
 
     #[test]
