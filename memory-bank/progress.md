@@ -80,6 +80,15 @@
       test `new_song_wires_instrument_to_wavetable`. No `.bin`/snapshot change
       (34 core tests, warning-free). Commits `f0b2f87` (core src) + `0b001a9`
       (examples/tests builders).
+- [x] `core::song` variable-wavetable + quantize (step 4): `Wavetable { name,
+      width, height, points }` with a validating `Wavetable::new` (rejects
+      `len != width` / point > height) and `Wavetable::standard` (256 x 21).
+      `quantize_wavetable(&wavetable, &profile) -> [u8; 256]` resamples width
+      (nearest-neighbour) and rescales height (round-half-up) to the target max,
+      identity for `256 x 21`. Exporters (0x03/0x04/0x05) and the engine preview
+      both use it; the engine caches a pre-quantized `Vec<[u8;256]>`. 4 new lib
+      tests. No `.bin`/snapshot change (38 tests, warning-free). Commits
+      `71e4f3b` (core src) + `4b834b5` (builders) + `bfa14da` (docs).
 
 ## In progress
 

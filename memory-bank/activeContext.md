@@ -162,10 +162,32 @@ variant-aware (0x03/0x04/0x05). 0x03 stays byte-identical (snapshot green).
   indices (one wave per used instrument) and resolve the reference, so the TH3
   0x03/0x04/0x05 bytes are unchanged; the engine resolves through the same
   helpers (`channel_amplitude`, `ch2_is_pcm`). Wavetable/sample data and source
-  resolution are untouched this step (step 4 handles `quantize_wavetable` /
-  source resolution).
+  resolution are untouched this step (step 4 adds `quantize_wavetable`; sample
+  source resolution stays deferred).
 - Commits `f0b2f87` (core src) + `0b001a9` (examples/tests builders). 34 core
   tests green, warning-free, no `.bin` changed.
+
+## Variable wavetable + quantize (step 4 done)
+
+- `core::song::Wavetable` is now `{ name, width: usize, height: u16, points:
+  Vec<u16> }` (each point in `0..=height`, invariant `points.len() == width`).
+  `Wavetable::new` validates it (rejects `len != width` / point > height, returns
+  `Result`); `Wavetable::standard(name, &[u8])` builds the default `256 x 21`
+  table (DAC-native `0..=21`, byte-identical to the old `Box<[u8; 256]>`).
+- `quantize_wavetable(&Wavetable, &TargetProfile) -> [u8; 256]`: nearest-neighbour
+  width resample (`s = o*width/256`, floor) + round-half-up height rescale
+  (`(2*p*max + height) / (2*height)`, clamped to `0..=max`). Pure identity when
+  `width == 256 && height == per_channel_max`. Used by **both** all three
+  exporters (0x03/0x04/0x05; 256 bytes per used instrument, `3*256` for 0x05) and
+  the engine preview. The engine pre-quantizes every wavetable once into a
+  `Vec<[u8; 256]>` cache (via `Song::wavetable_index_of`) so the DAC tick loop has
+  no per-tick math/allocation; preview == export by construction.
+- 4 new lib tests: identity (256x21), short-width (32→256) resample,
+  height rescale (63→21 and 21→31, endpoints preserved, within range), and
+  constructor-invariant rejection. No snapshot-assertion or `.bin` change
+  (regenerated demos are byte-identical). Commits `71e4f3b` (core src) +
+  `4b834b5` (examples/tests builders) + `bfa14da` (docs: DECISIONS #8 / UI_SPEC).
+  38 tests green, warning-free.
 
 ## Not verified yet (needs the user)
 
