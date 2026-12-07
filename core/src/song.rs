@@ -1090,6 +1090,52 @@ mod tests {
     }
 
     #[test]
+    fn set_pattern_length_grow_then_shrink_back_keeps_all_data() {
+        // The reset to a single, final value must preserve every row that fits.
+        // Growing appends empty rows; shrinking back to the original length only
+        // drops the empty tail that growing added.
+        let mut song = Song::new(Target::Th3V03); // 64 rows
+        song.set_pattern_length(16);
+        song.patterns[0][0].rows[4].note = Some(40);
+        song.patterns[0][0].rows[8].note = Some(43);
+        song.patterns[1][0].rows[15].note = Some(24);
+
+        // Grow: rows are appended empty, existing data is untouched.
+        assert_eq!(song.set_pattern_length(32), 0);
+        assert_eq!(song.patterns[0][0].rows[4].note, Some(40));
+        assert_eq!(song.patterns[0][0].rows[8].note, Some(43));
+        assert_eq!(song.patterns[1][0].rows[15].note, Some(24));
+        assert!(song.patterns[0][0].rows[31].is_empty());
+
+        // Shrink back: only the appended (empty) tail is dropped, 0 rows lost.
+        assert_eq!(song.set_pattern_length(16), 0);
+        assert_eq!(song.patterns[0][0].rows[4].note, Some(40));
+        assert_eq!(song.patterns[0][0].rows[8].note, Some(43));
+        assert_eq!(song.patterns[1][0].rows[15].note, Some(24));
+        assert!(song.patterns.iter().flatten().all(|p| p.rows.len() == 16));
+    }
+
+    #[test]
+    fn set_pattern_length_intermediate_shrink_destroys_tail() {
+        // Documents *why* the UI must commit only the final value: a shrink drops
+        // the tail immediately, so a smaller intermediate value (e.g. typing "3"
+        // on the way to "32") permanently loses the rows past it. The transport
+        // `DragValue` therefore keeps a deferred buffer and resizes once on
+        // release (see `OliTrackerApp::commit_pattern_length`).
+        let mut song = Song::new(Target::Th3V03);
+        song.set_pattern_length(16);
+        song.patterns[0][0].rows[4].note = Some(40);
+        song.patterns[0][0].rows[8].note = Some(43);
+
+        // Intermediate shrink to 3 drops the non-empty rows at 4 and 8.
+        assert_eq!(song.set_pattern_length(3), 2);
+        // Growing back to 16 cannot recover them: they were truncated.
+        assert_eq!(song.set_pattern_length(16), 0);
+        assert_eq!(song.patterns[0][0].rows[4].note, None);
+        assert_eq!(song.patterns[0][0].rows[8].note, None);
+    }
+
+    #[test]
     fn add_pattern_keeps_channels_rectangular() {
         let mut song = Song::new(Target::Th3V03);
         song.set_pattern_length(12);

@@ -212,6 +212,15 @@ pub struct OliTrackerApp {
     pub clipboard: Vec<Vec<Row>>,
     /// Base octave for piano note entry (`0..=7`).
     pub octave: u8,
+    /// Whether keyboard data entry (notes/hex/OFF/Delete) is enabled. Toggled by
+    /// Space; when off the cursor still moves but nothing is written.
+    pub edit_mode: bool,
+    /// Deferred value of the transport pattern-length `DragValue`. The widget
+    /// edits this buffer every frame (dragging/typing), but the destructive
+    /// resize is only applied once, when the edit finishes (see
+    /// [`OliTrackerApp::commit_pattern_length`]), so intermediate values typed on
+    /// the way to the final number never truncate data.
+    pub pattern_len_edit: u32,
     /// Which order the pattern window shows (and the orders edit cursor row).
     pub current_order: usize,
     /// Orders window cursor `(order, channel)` for hex pattern-index entry.
@@ -230,8 +239,10 @@ pub fn pack_position(order: usize, row: usize) -> usize {
 
 impl Default for OliTrackerApp {
     fn default() -> Self {
+        let song = preview_song();
+        let pattern_len_edit = song.pattern_length as u32;
         OliTrackerApp {
-            song: preview_song(),
+            song,
             selection: Selection::default(),
             undo: UndoStack::default(),
             stream: None,
@@ -247,6 +258,8 @@ impl Default for OliTrackerApp {
             anchor: None,
             clipboard: Vec::new(),
             octave: 4,
+            edit_mode: true,
+            pattern_len_edit,
             current_order: 0,
             order_cursor: (0, 0),
             playhead: Arc::new(AtomicUsize::new(PLAYHEAD_IDLE)),
@@ -336,6 +349,8 @@ impl OliTrackerApp {
         self.clipboard.clear();
         self.current_order = 0;
         self.order_cursor = (0, 0);
+        self.edit_mode = true;
+        self.pattern_len_edit = self.song.pattern_length as u32;
         self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);
     }
 
@@ -428,6 +443,7 @@ impl OliTrackerApp {
     pub fn undo_edit(&mut self) {
         if let Some(prev) = self.undo.undo(&self.song) {
             self.song = prev;
+            self.pattern_len_edit = self.song.pattern_length as u32;
             self.clamp_cursor();
             self.status = Some("Undo".to_owned());
         }
@@ -437,9 +453,34 @@ impl OliTrackerApp {
     pub fn redo_edit(&mut self) {
         if let Some(next) = self.undo.redo(&self.song) {
             self.song = next;
+            self.pattern_len_edit = self.song.pattern_length as u32;
             self.clamp_cursor();
             self.status = Some("Redo".to_owned());
         }
+    }
+
+    /// Apply a deferred pattern-length change once, when the transport
+    /// `DragValue` edit finishes (drag released / field loses focus). Never called
+    /// per frame: a shrink drops the tail immediately, so committing intermediate
+    /// values (e.g. typing `3` on the way to `32`) would destroy the rows past the
+    /// intermediate end. Snapshots first for undo, resizes, clamps the cursor and
+    /// reports non-empty rows lost. Returns that count (0 when growing).
+    pub fn commit_pattern_length(&mut self, new_len: u32) -> usize {
+        let new_len = new_len.max(1) as usize;
+        if new_len == self.song.pattern_length {
+            self.pattern_len_edit = self.song.pattern_length as u32;
+            return 0;
+        }
+        self.push_undo();
+        let lost = self.song.set_pattern_length(new_len);
+        self.pattern_len_edit = self.song.pattern_length as u32;
+        self.clamp_cursor();
+        self.status = Some(if lost > 0 {
+            format!("pattern length {new_len}: {lost} row(s) of data dropped")
+        } else {
+            format!("pattern length {new_len}")
+        });
+        lost
     }
 
     /// Inclusive selection bounds `((row0, row1), (channel0, channel1))`. A
@@ -1135,6 +1176,7 @@ mod tests {
     fn blank() -> OliTrackerApp {
         let mut app = OliTrackerApp::default();
         app.song = Song::new(Target::Th3V03);
+        app.pattern_len_edit = app.song.pattern_length as u32;
         app.current_order = 0;
         app.cursor = PatternCursor::default();
         app
@@ -1257,6 +1299,36 @@ mod tests {
         app.order_cursor = (0, 1);
         app.enter_order_hex(0x5); // 0x05 clamps to the only pattern, 0
         assert_eq!(app.song.orders[0][1], 0);
+    }
+
+    #[test]
+    fn commit_pattern_length_preserves_rows_and_undo_restores() {
+        let mut app = blank(); // Song::new -> 64 rows
+        // 64 -> 16 (all empty): nothing lost, deferred buffer synced.
+        assert_eq!(app.commit_pattern_length(16), 0);
+        assert_eq!(app.song.pattern_length, 16);
+        assert_eq!(app.pattern_len_edit, 16);
+
+        let pat = app.pattern_of(0).unwrap();
+        app.song.row_mut(0, pat, 4).unwrap().note = Some(40);
+        app.song.row_mut(0, pat, 12).unwrap().note = Some(43);
+
+        // Growing keeps every row and appends empty ones.
+        assert_eq!(app.commit_pattern_length(32), 0);
+        assert_eq!(app.song.pattern_length, 32);
+        assert_eq!(app.song.row(0, pat, 4).unwrap().note, Some(40));
+        assert_eq!(app.song.row(0, pat, 12).unwrap().note, Some(43));
+
+        // Shrinking past row 12 drops it and reports the loss.
+        assert_eq!(app.commit_pattern_length(8), 1);
+        assert_eq!(app.song.pattern_length, 8);
+        assert_eq!(app.song.row(0, pat, 4).unwrap().note, Some(40));
+
+        // Undo restores the previous length, data and the deferred buffer.
+        app.undo_edit();
+        assert_eq!(app.song.pattern_length, 32);
+        assert_eq!(app.song.row(0, pat, 12).unwrap().note, Some(43));
+        assert_eq!(app.pattern_len_edit, 32);
     }
 }
 

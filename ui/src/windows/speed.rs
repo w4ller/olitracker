@@ -47,21 +47,19 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         ui.selectable_value(&mut app.song.tempo_mode, TempoMode::Exact, "Exact")
             .on_hover_text("Match the ideal row time; changes the exported tempo table.");
 
-        let mut len = app.song.pattern_length as u32;
-        if ui
-            .add(egui::DragValue::new(&mut len).clamp_range(1..=256).prefix("pattern length "))
-            .changed()
-        {
-            // Real resize: preserve rows that fit, pad when growing, and report
-            // how many non-empty rows a shrink dropped.
-            app.push_undo();
-            let lost = app.song.set_pattern_length(len as usize);
-            app.clamp_cursor();
-            app.status = Some(if lost > 0 {
-                format!("pattern length {len}: {lost} row(s) of data dropped")
-            } else {
-                format!("pattern length {len}")
-            });
+        let mut len = app.pattern_len_edit;
+        let resp = ui.add(
+            egui::DragValue::new(&mut len)
+                .clamp_range(1..=256)
+                .prefix("pattern length "),
+        );
+        // Keep the deferred buffer live across frames so a drag/typing session can
+        // accumulate, but only resize once the edit finishes. Resizing on every
+        // `.changed()` would truncate the tail at intermediate values (typing "3"
+        // on the way to "32" would drop everything past row 3).
+        app.pattern_len_edit = len;
+        if resp.drag_stopped() || resp.lost_focus() {
+            app.commit_pattern_length(len);
         }
 
         ui.separator();
