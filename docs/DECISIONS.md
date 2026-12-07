@@ -40,16 +40,27 @@ byte-identical.
    the current target ignores it — and it keeps the exporter RLE behavior
    exactly as it is. **No `Cell` rewrite and no separate `*_set` flags.**
 
-   The only additions are `effects: Vec<Effect>` per cell (each `Effect` carries
-   a type + parameter, `None` = empty) and a project field `effect_columns`
-   (default 1). Exporters and the engine read only the **first** effect column
-   (Q6).
+   The only additions are `effects: Vec<Option<Effect>>` per cell and a project
+   field `effect_columns: usize` (default 1, min 1). `Effect { kind: u8,
+   param: u8 }`; a cell carries one optional slot per effect column, `None` =
+   empty, so an empty column is distinguishable from an absent one
+   (`Row::effect_at(column)` / `Row::set_effect(column, ..)`,
+   `Row::primary_effect()` = column 0). `Song::set_effect_columns(n)` resizes every
+   cell (grows with empty slots, shrinks by dropping the tail) and returns how many
+   non-empty effects it dropped; `Song::effects_lost_if_reduced_to(n)` reports that
+   count first, so the UI confirms before reducing. Exporters and the engine read
+   only the **first** effect column (`primary_effect`, Q6); extra columns are
+   storage/editor only. Because the model owns a `Vec`, `Row` is no longer `Copy`.
 
 ## Export
 
 4. **The target profile decides the export.** Export drops what the target does
    not support and reports it (e.g. "0x05: volumes ignored in N cells"). The
-   editor greys out unsupported columns but never deletes their data.
+   editor greys out unsupported columns but never deletes their data. For effects,
+   `th3::export_with_report(song)` returns `(bytes, ExportReport)` where
+   `ExportReport { ignored_extra_columns, ignored_unsupported }` counts non-empty
+   effects in columns `>= 1` and column-0 kinds outside `allowed_effects` — advisory
+   values, never an error. `th3::export(song)` returns the identical bytes alone.
 
 ## Orders and layout
 

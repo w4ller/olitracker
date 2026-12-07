@@ -54,6 +54,11 @@ now, decision 14). The model is `olitracker_core::song`; export is
 - **Actions:** cursor navigation; note/instrument/volume/effect entry; `OFF` /
   empty; row/block select, copy, paste, delete; insert/delete rows (global
   length); column greying driven by the target profile; play-from-cursor.
+- **Effect columns:** `song.effect_columns` is resized with
+  `Song::set_effect_columns`; reducing it drops the tail columns, so the UI first
+  asks `Song::effects_lost_if_reduced_to` how many non-empty effects would be lost
+  and asks for confirmation before applying (decision 3). Extra columns are
+  storage/editor only.
 - **Not copied from Furnace:** multiple effect columns as a first-class export
   feature — the editor can hold more than one (`effect_columns`), but the
   engine and exporters read only the first column until effect ID 0x06+ is
@@ -133,7 +138,9 @@ now, decision 14). The model is `olitracker_core::song`; export is
 - **Purpose:** write a TH3 `.bin`.
 - **Data read/written:** reads the song; writes one `.bin` per target; shows a
   summary (used wavetables/samples, size) and the warnings from the exporter
-  (e.g. "0x05: volumes ignored in N cells", decision 4).
+  (e.g. "0x05: volumes ignored in N cells", decision 4). Effect warnings come from
+  `th3::ExportReport` (`ignored_extra_columns`, `ignored_unsupported`) and are
+  advisory counts, never errors.
 - **Actions:** pick target, pick tempo mode, export, show size + warnings, reveal
   the file.
 - **Not copied from Furnace:** the multi-format/streaming export queue — this is
