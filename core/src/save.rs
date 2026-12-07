@@ -26,8 +26,17 @@
 //! `96` ([`crate::song::NOTE_PAUSE`]) is `OFF`. The model therefore covers
 //! `C-0`..`B-7` plus `OFF`. A **completely empty cell** is written as the single
 //! token `...`; otherwise each field has its own token and an empty sub-field uses
-//! `---` (note), `..` (instrument / volume) or `....` (effect). Numeric cell bytes
-//! (instrument, volume, effect) are upper-case hex.
+//! `---` (note), `..` (instrument / volume) or `....` (effect).
+//!
+//! # Numeric fields
+//!
+//! Numeric fields are upper-case hex unless noted otherwise: cell instrument and
+//! volume, `[instrument]` `volume` (4-bit, `$0..$F`), effect kind and param,
+//! `[orders]` pattern indices, and `[pattern <ch> <idx>]` indices. Written in
+//! decimal are wavetable `width`/`height`/`points`, sample `data`/`source` lists
+//! (and their `rate_hz`), `loop_start`, instrument `source` indices, and the
+//! `[song]` scalars (`bpm`, `rows_per_beat`, `pattern_length`, `effect_columns`,
+//! `channels`).
 
 use std::fmt;
 use std::path::Path;
@@ -145,6 +154,9 @@ pub fn save_to_string(song: &Song) -> String {
     let mut out = String::new();
     out.push_str(&format!("{MAGIC} {VERSION}\n"));
     out.push_str("# olitracker project file. '#' starts a comment; blank lines are ignored.\n");
+    out.push_str("# Numeric fields are uppercase hex unless noted; cell instrument/volume,\n");
+    out.push_str("# instrument volume (4-bit $0..$F), effect kind/param, orders and pattern\n");
+    out.push_str("# indices are hex; wavetable points and sample data/source lists are decimal.\n");
 
     // Song.
     out.push_str("[song]\n");
@@ -204,7 +216,7 @@ pub fn save_to_string(song: &Song) -> String {
             InstrumentSource::Wavetable(i) => out.push_str(&format!("source wavetable {i}\n")),
             InstrumentSource::Sample(i) => out.push_str(&format!("source sample {i}\n")),
         }
-        out.push_str(&format!("volume {}\n", ins.volume));
+        out.push_str(&format!("volume {:02X}\n", ins.volume));
         out.push('\n');
     }
 
@@ -213,7 +225,7 @@ pub fn save_to_string(song: &Song) -> String {
     let channels = song.target.channel_count();
     for order in &song.orders {
         let n = channels.min(order.len());
-        let parts: Vec<String> = order[..n].iter().map(|p| p.to_string()).collect();
+        let parts: Vec<String> = order[..n].iter().map(|p| format!("{p:X}")).collect();
         out.push_str(&parts.join(" "));
         out.push('\n');
     }
@@ -222,7 +234,7 @@ pub fn save_to_string(song: &Song) -> String {
     // Patterns: one block per (channel, pattern index), one line per row.
     for (ch, channel_patterns) in song.patterns.iter().enumerate() {
         for (idx, pat) in channel_patterns.iter().enumerate() {
-            out.push_str(&format!("[pattern {ch} {idx}]\n"));
+            out.push_str(&format!("[pattern {ch:X} {idx:X}]\n"));
             for row in &pat.rows {
                 out.push_str(&cell_to_line(row, song.effect_columns));
                 out.push('\n');
@@ -360,6 +372,13 @@ fn parse_num<T: std::str::FromStr>(
     let t = rest.trim();
     t.parse::<T>()
         .map_err(|_| SaveError::new(line, format!("invalid {what}: `{t}`")))
+}
+
+/// Parse a hex byte (`0F`, `a`) from `rest`; decimal is not accepted.
+fn parse_hex_u8(rest: &str, line: usize, what: &str) -> Result<u8, SaveError> {
+    let t = rest.trim();
+    u8::from_str_radix(t, 16)
+        .map_err(|_| SaveError::new(line, format!("invalid {what}: `{t}` (hex)")))
 }
 
 /// Parse a 2-hex-digit cell byte, or `..` for empty.
@@ -605,8 +624,8 @@ impl Parser {
             }
             "orders" => self.section = Section::Orders,
             "pattern" => {
-                let ch = it.next().and_then(|s| s.parse::<usize>().ok());
-                let idx = it.next().and_then(|s| s.parse::<usize>().ok());
+                let ch = it.next().and_then(|s| usize::from_str_radix(s, 16).ok());
+                let idx = it.next().and_then(|s| usize::from_str_radix(s, 16).ok());
                 let (ch, idx) = match (ch, idx) {
                     (Some(c), Some(i)) => (c, i),
                     _ => {
@@ -748,7 +767,7 @@ impl Parser {
         let (key, rest) = split_key(line);
         match key.as_str() {
             "name" => b.name = rest.to_string(),
-            "volume" => b.volume = parse_num(rest, line_no, "volume")?,
+            "volume" => b.volume = parse_hex_u8(rest, line_no, "volume")?,
             "source" => {
                 let mut toks = rest.split_whitespace();
                 let kind = toks.next().unwrap_or("");
@@ -779,8 +798,7 @@ impl Parser {
         let expected = self.target.map(|t| t.channel_count()).unwrap_or(3);
         let mut vals = Vec::new();
         for t in line.split_whitespace() {
-            let p: u8 = t
-                .parse()
+            let p: u8 = u8::from_str_radix(t, 16)
                 .map_err(|_| SaveError::new(line_no, format!("invalid pattern index `{t}`")))?;
             vals.push(p);
         }

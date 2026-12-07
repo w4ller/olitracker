@@ -201,11 +201,22 @@ byte-identical.
     note (`36` = `freq::REF_NOTE`), pitch class `n % 12`, octave `n / 12`, so the
     model covers `C-0`..`B-7` plus `OFF` (`96`) — never as frequency counters. A
     **fully empty cell** is the single marker `...`; inside a partial cell an empty
-    field is `---` (note), `..` (instrument/volume) or `....` (effect), numeric
-    bytes in upper-case hex. Unknown keys/sections are ignored; a newer format
-    version reports a clear error with its line number (no panics). `SAVE` stores
-    the whole project (unused instruments, wavetables, samples included). `EXPORT`
-    stays as-is and contains only what the song uses.
+    field is `---` (note), `..` (instrument/volume) or `....` (effect). Unknown
+    keys/sections are ignored; a newer format version reports a clear error with
+    its line number (no panics). `SAVE` stores the whole project (unused
+    instruments, wavetables, samples included). `EXPORT` stays as-is and contains
+    only what the song uses.
+
+    **Numeric conventions.** Numeric fields are upper-case hex unless noted
+    otherwise: the cell instrument and volume bytes, `[instrument]` `volume`,
+    effect kind and param, `[orders]` pattern indices, and the `[pattern <ch>
+    <idx>]` indices. Written in **decimal** are the wavetable
+    `width`/`height`/`points`, the sample `data` and `source` lists (and their
+    `rate_hz`), `loop_start`, instrument `source` indices, and the `[song]`
+    scalars (`bpm`, `rows_per_beat`, `pattern_length`, `effect_columns`,
+    `channels`). **Volume is 4-bit (`$0`..`$F`).** Future importer note: Furnace
+    per-cell volume `$00..$FF` maps to this 4-bit volume by taking the high
+    nibble (`v >> 4`).
 
 ## Assets
 

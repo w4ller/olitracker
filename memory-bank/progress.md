@@ -134,6 +134,16 @@
       export-equality for the demo songs (v03/v04/v05 x Legacy/Exact + PCM v04).
       DECISIONS #16 + UI_SPEC note range updated. No `.bin`/snapshot change (64
       core tests, warning-free).
+- [x] `.olt` numeric-convention clarification (no export change): numeric fields
+      are upper-case hex by default. Converted `[instrument] volume`, `[orders]`
+      values and `[pattern ch idx]` indices from decimal to hex (cells/effects
+      were already hex; identical text for values < 10). Decimal exceptions
+      documented: wavetable width/height/points, sample data/source lists,
+      `loop_start`, instrument `source` indices, `[song]` scalars. Volume is
+      4-bit ($0..$F); DECISIONS #16 adds a Furnace `$00..$FF -> (v >> 4)` importer
+      note. New tests `instrument_and_cell_bytes_are_hex_and_round_trip`,
+      `order_values_and_pattern_indices_are_hex_and_round_trip`. No `.bin`/
+      snapshot change (66 core tests, warning-free).
 
 ## In progress
 

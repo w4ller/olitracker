@@ -250,6 +250,79 @@ fn unknown_keys_and_sections_are_ignored() {
     assert_eq!(save_to_string(&loaded), save_to_string(&song));
 }
 
+#[test]
+fn instrument_and_cell_bytes_are_hex_and_round_trip() {
+    // Instrument volume 10 (0x0A), cell instrument 10 (0x0A), cell volume 15 (0x0F).
+    let wave = square_wave();
+    let ins = Instrument {
+        name: "i".into(),
+        source: InstrumentSource::Wavetable(0),
+        volume: 10,
+    };
+    let mut p0 = Pattern::new(1);
+    p0.rows[0].note = Some(36);
+    p0.rows[0].instrument = Some(10);
+    p0.rows[0].volume = Some(15);
+    let song = Song {
+        name: "hex".into(),
+        author: String::new(),
+        target: Target::Th3V03,
+        bpm: 120,
+        rows_per_beat: 4,
+        tempo_mode: TempoMode::Legacy,
+        pattern_length: 1,
+        effect_columns: 1,
+        instruments: vec![ins],
+        wavetables: vec![wave],
+        samples: Vec::new(),
+        patterns: vec![vec![p0], vec![Pattern::new(1)], vec![Pattern::new(1)]],
+        orders: vec![[0, 0, 0]],
+    };
+    let text = save_to_string(&song);
+    assert!(text.contains("volume 0A"), "instrument volume must be hex:\n{text}");
+    assert!(text.contains("C-3 0A 0F"), "cell ins/vol must be hex:\n{text}");
+    let loaded = load_from_str(&text).expect("load");
+    assert_eq!(loaded.instruments[0].volume, 10);
+    assert_eq!(loaded.patterns[0][0].rows[0].instrument, Some(10));
+    assert_eq!(loaded.patterns[0][0].rows[0].volume, Some(15));
+}
+
+#[test]
+fn order_values_and_pattern_indices_are_hex_and_round_trip() {
+    // 11 patterns on channel 0 so an order/pattern index of 10 (0x0A) is valid.
+    let wave = square_wave();
+    let ins = Instrument {
+        name: "i".into(),
+        source: InstrumentSource::Wavetable(0),
+        volume: 15,
+    };
+    let mut ch0 = Vec::new();
+    for _ in 0..11 {
+        ch0.push(Pattern::new(1));
+    }
+    let song = Song {
+        name: "hex2".into(),
+        author: String::new(),
+        target: Target::Th3V03,
+        bpm: 120,
+        rows_per_beat: 4,
+        tempo_mode: TempoMode::Legacy,
+        pattern_length: 1,
+        effect_columns: 1,
+        instruments: vec![ins],
+        wavetables: vec![wave],
+        samples: Vec::new(),
+        patterns: vec![ch0, vec![Pattern::new(1)], vec![Pattern::new(1)]],
+        orders: vec![[10, 0, 0]],
+    };
+    let text = save_to_string(&song);
+    assert!(text.contains("[pattern 0 A]"), "pattern index must be hex:\n{text}");
+    assert!(text.contains("\nA 0 0\n"), "order index must be hex:\n{text}");
+    let loaded = load_from_str(&text).expect("load");
+    assert_eq!(loaded.orders, vec![[10u8, 0, 0]]);
+    assert_eq!(loaded.patterns[0].len(), 11);
+}
+
 /// Demo song mirroring `examples/export_demo_variants.rs` (square wavetable only).
 fn demo_song(target: Target, tempo_mode: TempoMode) -> Song {
     let wave = square_wave();
