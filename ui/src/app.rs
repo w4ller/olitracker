@@ -1061,6 +1061,44 @@ impl eframe::App for OliTrackerApp {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
                 self.edit_mode = !self.edit_mode;
             }
+
+            // Block clipboard: Ctrl+C/X/V arrive as Event::Copy/Cut/Paste in
+            // egui 0.27 (not key events). They perform the same actions as the
+            // toolbar and Edit menu. Skipped when a text field has focus (guarded
+            // by wants_keyboard_input above), so text copy/paste is never hijacked.
+            let (copy, cut, paste) = ctx.input_mut(|i| {
+                let mut copy = false;
+                let mut cut = false;
+                let mut paste = false;
+                i.events.retain(|e| match e {
+                    egui::Event::Copy => {
+                        copy = true;
+                        false
+                    }
+                    egui::Event::Cut => {
+                        cut = true;
+                        false
+                    }
+                    egui::Event::Paste(_) => {
+                        paste = true;
+                        false
+                    }
+                    _ => true,
+                });
+                (copy, cut, paste)
+            });
+            if copy {
+                self.focus = EditFocus::Pattern;
+                self.copy_selection();
+            }
+            if cut {
+                self.focus = EditFocus::Pattern;
+                self.cut_selection();
+            }
+            if paste {
+                self.focus = EditFocus::Pattern;
+                self.paste_clipboard();
+            }
         }
 
         // Menu bar (always visible).

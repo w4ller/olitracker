@@ -188,16 +188,12 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
         app.octave_up();
     }
 
-    // Command combos: block clipboard + select all.
+    // Ctrl+A selects all. Copy/Cut/Paste arrive as `Event::Copy`/`Cut`/`Paste`
+    // (not key events) in egui 0.27 and are handled globally in `update`, so they
+    // are not read here.
     let command = ctx.input(|i| i.modifiers.command);
     if command {
-        if take_key_mod(ctx, egui::Modifiers::COMMAND, egui::Key::C) {
-            app.copy_selection();
-        } else if take_key_mod(ctx, egui::Modifiers::COMMAND, egui::Key::X) {
-            app.cut_selection();
-        } else if take_key_mod(ctx, egui::Modifiers::COMMAND, egui::Key::V) {
-            app.paste_clipboard();
-        } else if take_key_mod(ctx, egui::Modifiers::COMMAND, egui::Key::A) {
+        if take_key_mod(ctx, egui::Modifiers::COMMAND, egui::Key::A) {
             app.select_all();
         }
         return;
