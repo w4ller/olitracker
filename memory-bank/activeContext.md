@@ -220,6 +220,32 @@ variant-aware (0x03/0x04/0x05). 0x03 stays byte-identical (snapshot green).
   silence→11). DECISIONS #9/#10 + UI_SPEC updated. 47 tests green, warning-free,
   no `.bin` changed.
 
+## Effect columns (step 6 done)
+
+- `core::song::Row` now stores effects as an explicit `effects: Vec<Option<Effect>>`,
+  one slot per effect column; note/instrument/volume stay `Option<u8>`. New
+  `Effect { kind: u8, param: u8 }`. `Row` is **no longer `Copy`** (owns a `Vec`);
+  the exporters/engine read a cell with `.cloned()` instead of `.copied()`.
+  Helpers: `Row::effect_at(col)`, `Row::set_effect(col, Option<Effect>)` (grows the
+  vec), `Row::primary_effect()` (= column 0), `Row::with_effect(kind, param)`.
+- `Song.effect_columns: usize` (default 1, min 1). `Song::set_effect_columns(n)`
+  resizes every cell (grows with `None`, shrinks by dropping the tail) and returns
+  the number of non-empty effects dropped; `Song::effects_lost_if_reduced_to(n)`
+  reports that count first (pure) so the UI confirms before reducing.
+- Exporters read **only column 0** via `primary_effect()` — identical to the old
+  single `effect`/`effect_value` behavior (0x0D break, 0xF0 BPM on ch0). New
+  `th3::export_with_report(song) -> (bytes, ExportReport)`; `ExportReport {
+  ignored_extra_columns, ignored_unsupported }` counts non-empty columns `>= 1` and
+  column-0 kinds outside `allowed_effects` — advisory, never an error. `export()`
+  returns the identical bytes alone. Engine preview still ignores effects (TODO).
+- Old `Row.effect` / `Row.effect_value` removed; every single-effect row maps to
+  column 0. No builder set effects, so all demos/snapshots are byte-identical. New
+  lib tests (row effect slots; effect_columns grow/shrink + loss count) + new
+  `tests/effects.rs` (4: extra-column ignored+counted, unsupported column-0 counted,
+  column-0 BPM honored / column-1 not, column-0 break truncates / column-1 not).
+  DECISIONS #3/#4 + UI_SPEC updated. 53 tests green, warning-free, no `.bin` change.
+
+## Not verified yet (needs the user)
 ## Not verified yet (needs the user)
 
 - **Audio was not smoke-tested here** (no desktop session). Run

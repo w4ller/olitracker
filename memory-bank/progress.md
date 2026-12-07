@@ -104,6 +104,19 @@
       `tests/sample_source.rs` (3). No `.bin`/snapshot change (47 tests,
       warning-free).
 
+- [x] `core::song` effect columns (step 6): `Row` gains
+      `effects: Vec<Option<Effect>>` (one slot per effect column; `Effect { kind,
+      param }`) replacing the old `effect`/`effect_value` pair; `Row` is no longer
+      `Copy` (uses `.cloned()` at read sites). `Song.effect_columns` (default 1,
+      min 1) with `Song::set_effect_columns` (resize, returns dropped count) and
+      `Song::effects_lost_if_reduced_to` (pure pre-check). Exporters/engine read
+      only column 0 (`Row::primary_effect()`). New `th3::export_with_report` +
+      `ExportReport { ignored_extra_columns, ignored_unsupported }` (advisory; extra
+      columns counted, never applied); `export()` returns the same bytes. New lib
+      tests (effect slots; columns grow/shrink + loss count) + `tests/effects.rs`
+      (4). DECISIONS #3/#4 + UI_SPEC updated. No `.bin`/snapshot change (53 tests,
+      warning-free).
+
 ## In progress
 
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
