@@ -1024,6 +1024,46 @@ impl OliTrackerApp {
 }
 
 
+/// Decide whether Tab belongs to the pattern editor (write `OFF` and suppress
+/// egui focus navigation) rather than the normal egui focus traversal. True only
+/// in edit mode with the pattern owning the keyboard and no text field or dialog
+/// capturing input. With edit mode off — or a text field / dialog focused — Tab
+/// keeps its normal egui focus-navigation behaviour (`Shift+Tab` included).
+pub fn pattern_captures_tab(
+    edit_mode: bool,
+    pattern_active: bool,
+    text_field_focused: bool,
+    dialog_open: bool,
+) -> bool {
+    edit_mode && pattern_active && !text_field_focused && !dialog_open
+}
+
+/// Cancel egui's pending Tab focus move for the current frame.
+///
+/// egui 0.27 resolves the Tab focus direction in `begin_pass` (before `update`
+/// runs) and applies it while widgets are laid out, so `consume_key` inside
+/// `update` is too late — the focus has already moved. Instead we draw one
+/// throwaway focusable widget *first* (via an `Area`, so it is laid out before any
+/// real widget): it absorbs the pending "focus next/previous" move, then we
+/// surrender the focus again. The net effect is that no widget keeps egui focus,
+/// `ctx.wants_keyboard_input()` stays `false` (it is `focused().is_some()`), and
+/// the Tab key event is left in the input for [`crate::windows::pattern`] to
+/// consume and write `OFF`.
+fn absorb_tab_focus(ctx: &egui::Context) {
+    let sink = egui::Id::new("olitracker.tab_absorb");
+    egui::Area::new(egui::Id::new("olitracker.tab_absorb_area"))
+        .fixed_pos(egui::Pos2::ZERO)
+        .show(ctx, |ui| {
+            let (_, rect) = ui.allocate_space(egui::vec2(1.0, 1.0));
+            ui.interact(rect, sink, egui::Sense::focusable_noninteractive());
+            ctx.memory_mut(|m| {
+                if let Some(focused) = m.focused() {
+                    m.surrender_focus(focused);
+                }
+            });
+        });
+}
+
 impl eframe::App for OliTrackerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Keep redrawing while audio is playing: egui otherwise repaints only on
@@ -1031,6 +1071,23 @@ impl eframe::App for OliTrackerApp {
         // stream is dropped (Playback stopped), so an idle app stays cheap.
         if self.stream.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+
+        // Keep Tab for the pattern editor while editing: it writes OFF (handled in
+        // windows::pattern::handle_input) instead of moving egui keyboard focus.
+        // `pattern_captures_tab` gates on edit mode + the pattern owning the
+        // keyboard; `absorb_tab_focus` cancels egui's already-decided Tab focus
+        // move so no widget steals focus and wants_keyboard_input() stays false,
+        // while leaving the Tab event for handle_input to consume. Only acted on
+        // the frames a Tab is actually pressed (cheap, no per-frame Area).
+        if pattern_captures_tab(
+            self.edit_mode,
+            self.focus == EditFocus::Pattern && self.windows.pattern,
+            ctx.wants_keyboard_input(),
+            self.dialog.is_some(),
+        ) && ctx.input(|i| i.key_pressed(egui::Key::Tab))
+        {
+            absorb_tab_focus(ctx);
         }
 
         // Global undo/redo (Ctrl+Z / Ctrl+Y, Ctrl+Shift+Z). Skipped while a text
@@ -1493,6 +1550,22 @@ mod tests {
         app.cursor = PatternCursor { row: 0, field: 0 };
         app.try_enter_note(0);
         assert_eq!(note_at(&app, 0), Some(36));
+    }
+
+    #[test]
+    fn tab_capture_gating() {
+        use super::pattern_captures_tab as cap;
+        // Edit on + pattern owns the keyboard, no text field/dialog -> capture Tab
+        // (write OFF, suppress egui focus navigation).
+        assert!(cap(true, true, false, false));
+        // Edit off -> never capture: Tab keeps normal egui focus navigation.
+        assert!(!cap(false, true, false, false));
+        // A text field (path dialog / DragValue typing) has focus -> normal nav.
+        assert!(!cap(true, true, true, false));
+        // A modal dialog is open -> normal nav.
+        assert!(!cap(true, true, false, true));
+        // The pattern is not the active window -> normal nav.
+        assert!(!cap(true, false, false, false));
     }
 }
 

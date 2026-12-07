@@ -153,8 +153,10 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
     let shift = ctx.input(|i| i.modifiers.shift);
 
     // Tab writes OFF into the current channel's note column (it replaced the old
-    // backtick binding). Consume it so egui does not move focus. Shift+Tab is
-    // unassigned but still consumed; column navigation is Left/Right only (below).
+    // backtick binding). egui's Tab focus move is cancelled up front in
+    // `OliTrackerApp::update` (`absorb_tab_focus`) while editing; here we just
+    // consume the key so it is handled once. Shift+Tab is unassigned but still
+    // consumed; column navigation is Left/Right only (below).
     if take_key_mod(ctx, egui::Modifiers::SHIFT, egui::Key::Tab) {
         // Shift+Tab: intentionally unassigned.
     } else if take_key(ctx, egui::Key::Tab) {

@@ -25,8 +25,16 @@ now, decision 14). The model is `olitracker_core::song`; export is
     octave defaults to 3 (`Z` = `C-3`, `Q` = `C-4`).
   - **Octave:** numpad `/` down, numpad `*` up (`[` / `]` are secondary).
   - **Data:** hex `0-9 A-F` edits instrument/volume/effect (nibble-shift); Tab
-    writes `OFF`; Delete clears. Space toggles **edit mode** (OFF = note/hex keys
-    do not write; the cursor still moves). The toolbar shows `EDIT ON`/`OFF`.
+    writes `OFF` (see **Tab / focus** below); Delete clears. Space toggles
+    **edit mode** (OFF = note/hex keys do not write; the cursor still moves). The
+    toolbar shows `EDIT ON`/`OFF`.
+  - **Tab / focus:** while edit mode is ON and the pattern has the keyboard (no
+    text field focused, no dialog open), Tab writes `OFF` and does **not** move
+    egui keyboard focus; Shift+Tab is unassigned and is likewise swallowed. With
+    edit mode OFF — or when a text field / dialog has focus — Tab and Shift+Tab
+    keep their normal egui focus navigation. (egui 0.27 resolves the Tab focus
+    move in `begin_pass`, before `update`, so the editor cancels it there rather
+    than consuming the key.)
   - **Clipboard:** Ctrl+C / Ctrl+X / Ctrl+V copy/cut/paste the block; Ctrl+A
     selects all; Ctrl+Z / Ctrl+Y undo/redo. In egui 0.27 copy/cut/paste arrive as
     `Event::Copy`/`Event::Cut`/`Event::Paste`, not key events.
