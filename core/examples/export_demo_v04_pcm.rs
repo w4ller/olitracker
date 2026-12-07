@@ -42,6 +42,7 @@ fn demo_pcm_song(tempo_mode: TempoMode) -> Song {
     let sample = Sample {
         name: "tone".into(),
         data: decaying_tone(64),
+        source: None,
         loop_start: None,
     };
     let wave_ins = Instrument {
