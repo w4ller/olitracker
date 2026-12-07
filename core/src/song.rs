@@ -720,6 +720,65 @@ impl Song {
         }
         idx
     }
+
+    /// Insert an empty row at `row` in **every channel's** pattern referenced at
+    /// `order`, shifting later rows down. The global pattern length is preserved:
+    /// the row pushed past the end is dropped (its non-empty count is returned, 0
+    /// when the tail was empty). `order`/`row` are bounds-checked (out-of-range is
+    /// a no-op). Editor-only: it never resizes the song, so `.bin` bytes are only
+    /// affected through the moved cell data.
+    pub fn insert_row(&mut self, order: usize, row: usize) -> usize {
+        let channels = self.patterns.len();
+        let pattern_length = self.pattern_length;
+        let mut lost = 0;
+        for ch in 0..channels {
+            let Some(idx) = self.order_pattern(order, ch) else {
+                continue;
+            };
+            let Some(pattern) = self.patterns.get_mut(ch).and_then(|p| p.get_mut(idx)) else {
+                continue;
+            };
+            let at = row.min(pattern.rows.len());
+            pattern.rows.insert(at, Row::default());
+            if pattern.rows.len() > pattern_length {
+                if let Some(dropped) = pattern.rows.pop() {
+                    if !dropped.is_empty() {
+                        lost += 1;
+                    }
+                }
+            }
+        }
+        lost
+    }
+
+    /// Delete the row at `row` in **every channel's** pattern referenced at
+    /// `order`, shifting later rows up and padding an empty row at the end so the
+    /// global pattern length is preserved. Returns the number of **non-empty**
+    /// rows removed. `order`/`row` are bounds-checked (out-of-range is a no-op).
+    pub fn delete_row(&mut self, order: usize, row: usize) -> usize {
+        let channels = self.patterns.len();
+        let pattern_length = self.pattern_length;
+        let mut lost = 0;
+        for ch in 0..channels {
+            let Some(idx) = self.order_pattern(order, ch) else {
+                continue;
+            };
+            let Some(pattern) = self.patterns.get_mut(ch).and_then(|p| p.get_mut(idx)) else {
+                continue;
+            };
+            if row >= pattern.rows.len() {
+                continue;
+            }
+            let removed = pattern.rows.remove(row);
+            if !removed.is_empty() {
+                lost += 1;
+            }
+            while pattern.rows.len() < pattern_length {
+                pattern.rows.push(Row::default());
+            }
+        }
+        lost
+    }
 }
 
 #[cfg(test)]
@@ -1164,5 +1223,47 @@ mod tests {
         // An out-of-range pattern index referenced by an order resolves to None.
         song.orders[0][0] = 200;
         assert_eq!(song.order_pattern(0, 0), None);
+    }
+
+    #[test]
+    fn insert_and_delete_row_shift_across_channels_keeping_length() {
+        let mut song = Song::new(Target::Th3V03);
+        song.set_pattern_length(4);
+        for (r, n) in [(0usize, 10u8), (1, 20), (2, 30), (3, 40)] {
+            song.patterns[0][0].rows[r].note = Some(n);
+            song.patterns[1][0].rows[r].note = Some(n + 1); // channel 1 shifts too
+        }
+
+        // Insert at row 1: rows shift down; the last row of *each* channel falls
+        // off the end (reported lost), and the length stays 4.
+        let lost = song.insert_row(0, 1);
+        assert_eq!(lost, 2, "both non-empty channel tails shifted off");
+        assert_eq!(song.pattern_length, 4);
+        assert_eq!(song.patterns[0][0].rows.len(), 4);
+        assert_eq!(song.patterns[0][0].rows[0].note, Some(10));
+        assert!(song.patterns[0][0].rows[1].is_empty());
+        assert_eq!(song.patterns[0][0].rows[2].note, Some(20));
+        assert_eq!(song.patterns[0][0].rows[3].note, Some(30));
+        // Channel 1 shifted identically.
+        assert!(song.patterns[1][0].rows[1].is_empty());
+        assert_eq!(song.patterns[1][0].rows[2].note, Some(21));
+
+        // Delete the inserted (empty) row: shift up, pad empty at the end, no loss.
+        let lost = song.delete_row(0, 1);
+        assert_eq!(lost, 0);
+        assert_eq!(song.patterns[0][0].rows[0].note, Some(10));
+        assert_eq!(song.patterns[0][0].rows[1].note, Some(20));
+        assert_eq!(song.patterns[0][0].rows[2].note, Some(30));
+        assert!(song.patterns[0][0].rows[3].is_empty());
+
+        // Deleting a non-empty row across both channels reports both.
+        let lost = song.delete_row(0, 0);
+        assert_eq!(lost, 2);
+        assert_eq!(song.patterns[0][0].rows[0].note, Some(20));
+        assert_eq!(song.patterns[1][0].rows[0].note, Some(21));
+
+        // Out-of-range order/row are no-ops (never panic).
+        assert_eq!(song.insert_row(99, 0), 0);
+        assert_eq!(song.delete_row(0, 999), 0);
     }
 }

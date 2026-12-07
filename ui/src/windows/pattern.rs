@@ -117,6 +117,23 @@ fn pattern_toolbar(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
             app.select_all();
         }
         ui.separator();
+        if ui
+            .button("+row")
+            .on_hover_text("Insert an empty row at the cursor (shift down, keep length).")
+            .clicked()
+        {
+            app.focus = EditFocus::Pattern;
+            app.insert_row();
+        }
+        if ui
+            .button("-row")
+            .on_hover_text("Delete the row at the cursor (shift up, keep length).")
+            .clicked()
+        {
+            app.focus = EditFocus::Pattern;
+            app.delete_row();
+        }
+        ui.separator();
         match app.playing_position() {
             Some((order, row)) => {
                 ui.colored_label(

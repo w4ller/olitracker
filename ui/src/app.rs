@@ -902,6 +902,38 @@ impl OliTrackerApp {
         self.status = Some(format!("New pattern {idx:02X}"));
     }
 
+    // --- Pattern row editing ---------------------------------------------
+
+    /// Insert an empty row at the cursor across every channel of the shown order
+    /// (shifting later rows down, keeping the global pattern length). Snapshots
+    /// for undo and reports any row that was shifted off the end.
+    pub fn insert_row(&mut self) {
+        let order = self.current_order;
+        let row = self.cursor.row;
+        self.push_undo();
+        let lost = self.song.insert_row(order, row);
+        self.status = Some(if lost > 0 {
+            format!("Insert row {row:02X}: {lost} row(s) shifted off the end")
+        } else {
+            format!("Insert row {row:02X}")
+        });
+    }
+
+    /// Delete the row at the cursor across every channel of the shown order
+    /// (shifting later rows up, padding an empty row to keep the global pattern
+    /// length). Snapshots for undo and reports non-empty rows removed.
+    pub fn delete_row(&mut self) {
+        let order = self.current_order;
+        let row = self.cursor.row;
+        self.push_undo();
+        let lost = self.song.delete_row(order, row);
+        self.status = Some(if lost > 0 {
+            format!("Delete row {row:02X}: {lost} non-empty row(s) removed")
+        } else {
+            format!("Delete row {row:02X}")
+        });
+    }
+
     /// Render the path-entry dialog (if open) and act on OK/Cancel.
     pub fn path_dialog_ui(&mut self, ctx: &egui::Context) {
         let mut confirm = false;
