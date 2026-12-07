@@ -95,14 +95,50 @@ byte-identical.
    `quantize_rescales_height_within_range`,
    `wavetable_constructor_validates_invariant`) and by the byte-snapshot suites.
 
-9. **Samples — source is authoritative.** `Sample.source: Option<SourcePcm>`
-   holds the full-resolution mono source retained from WAV import. When `Some`,
-   the source is authoritative and `data` is a derived cache produced by
-   `quantize_sample(source, target)`. `None` is only for legacy/demo data, where
-   `data` is authoritative (Q2). Optional forward loop.
+9. **Samples — source is authoritative.** `Sample` is
+   `{ name, data: Vec<u8>, source: Option<SourcePcm>, loop_start: Option<u16> }`.
+   `SourcePcm { rate_hz: u32, samples: Vec<i16> }` holds the full-resolution mono
+   source retained from WAV import (std-only). When `source` is `Some`, the
+   source is authoritative and `data` is a **derived cache** produced by
+   `quantize_sample(source, &profile, target_rate)`. When `None` (legacy/demo
+   data), `data` is authoritative and exported unchanged. Optional forward loop
+   (`loop_start = None` = one-shot). The single resolver
+   `resolved_sample_data(&sample, &profile, target_rate) -> Cow<[u8]>` returns
+   `quantize_sample(source, …)` when `source` is `Some`, else `data` verbatim, so
+   the 0x04 exporter and the audio preview share one path (decision 10).
 
-10. **One `quantize(source, target)`** used by both preview and export, so what
-    is heard equals what is exported.
+   `quantize_sample(source, profile, target_rate)` — the PCM counterpart of
+   decision 8 — produces `0..=profile.per_channel_max` bytes:
+
+   - **Resampling source rate → `target_rate`:** nearest-neighbour, integer-only.
+     Output length `out_len = samples.len() * target_rate / rate_hz` (integer
+     floor); output `o` reads source index `o * samples.len() / out_len`. When
+     `target_rate == rate_hz` the length/mapping is the identity.
+   - **Normalization signed i16 → `0..=max`:** `-32768..=32767` maps linearly onto
+     `0..=max`, round-half-up in integers as `(2*q*max + span) / (2*span)` with
+     `q = p + 32768`, `span = 65535`, clamped to `0..=max`. Endpoints:
+     `-32768 → 0`, `32767 → max`. **Silence (`p == 0`) maps to the middle level
+     `round(max/2)`** — 11 for max 21, 16 for max 31 — the DAC-centered
+     convention (the engine maps DAC `0..63` around 0.0 and the decaying-tone
+     fixture is centered at `10.5`).
+   - **`target_rate`:** the DAC PCM tick rate the stored bytes are stepped at,
+     `Timing::pcm_tick_rate()` (`1 MHz / tick_cycles`, rounded): **5000 Hz for
+     0x04**. Both the exporter and the engine pass this same value, so a
+     `source`-bearing sample exports byte-for-byte as it previews.
+   - *Guards:* empty source or zero `rate_hz`/`target_rate` → empty vector; zero
+     `per_channel_max` → `out_len` zeros.
+
+   The export still writes only **used** samples (the sample directory + data
+   block), and the `source = None` PCM fixture stays byte-identical because
+   `resolved_sample_data` returns `data` unchanged.
+
+10. **One quantization path** used by both preview and export, so what is heard
+    equals what is exported: `quantize_wavetable` for wavetables (decision 8) and
+    `quantize_sample` (+ `resolved_sample_data`) for PCM samples (decision 9).
+    The engine pre-resolves both into per-index caches at construction
+    (`wave_tables`, `samples`); the exporters call the same functions per used
+    instrument/sample.
+
 
 ## Target profile
 

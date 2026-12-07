@@ -107,7 +107,8 @@ now, decision 14). The model is `olitracker_core::song`; export is
 - **Data read/written:** `Sample { name, data, source, loop_start }`.
   `source: Option<SourcePcm>` keeps the full-resolution mono data from WAV
   import; when `Some` it is authoritative and `data` is a derived cache
-  produced by `quantize_sample(source, target)`; `None` only for legacy/demo
+  produced by `quantize_sample(source, profile, target_rate)` (resample to the
+  PCM tick rate, normalize signed i16 → `0..=max`); `None` only for legacy/demo
   data where `data` is authoritative (decision 9).
 - **Actions:** WAV import (mono, resampled to the target rate); trim; loop start
   (optional, forward only); preview the quantized result; show original vs
