@@ -1010,6 +1010,21 @@ impl eframe::App for OliTrackerApp {
             }
         }
 
+        // Transport keys, skipped while a text field has focus or a dialog is
+        // open. Enter is a TOGGLE: it starts playback from the song start (same as
+        // Play) when stopped, and stops (same as Stop) when playing. It is
+        // consumed so it does not also click a keyboard-focused button. Esc is
+        // intentionally left unassigned.
+        if !ctx.wants_keyboard_input() && self.dialog.is_none() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                if self.stream.is_some() {
+                    self.stop_playback();
+                } else {
+                    self.start_playback();
+                }
+            }
+        }
+
         // Menu bar (always visible).
         egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
             windows::menu::menu_bar(self, ui);
