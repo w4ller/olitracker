@@ -3,9 +3,10 @@
 //! The grid shows one order (all channels) of the song. Each cell has a note,
 //! instrument, volume and effect fields; columns the current [`TargetProfile`]
 //! does not support are greyed but never hidden or cleared. The keyboard is
-//! primary: arrows move, Tab/Shift-Tab move across columns, piano-style keys enter
-//! notes, hex digits enter instrument/volume/effect bytes, Delete clears, `` ` ``
-//! writes OFF. Edits go through the `Song` and push an undo snapshot.
+//! primary: arrows move (Left/Right across fields, Shift+Left/Right across
+//! channels), piano-style keys enter notes, hex digits enter
+//! instrument/volume/effect bytes, Delete clears, Tab writes OFF. Edits go
+//! through the `Song` and push an undo snapshot.
 //!
 //! [`TargetProfile`]: olitracker_core::song::TargetProfile
 
@@ -122,11 +123,13 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
     }
     let shift = ctx.input(|i| i.modifiers.shift);
 
-    // Movement. Shift+Tab is checked first because `consume_key` ignores Shift.
+    // Tab writes OFF into the current channel's note column (it replaced the old
+    // backtick binding). Consume it so egui does not move focus. Shift+Tab is
+    // unassigned but still consumed; column navigation is Left/Right only (below).
     if take_key_mod(ctx, egui::Modifiers::SHIFT, egui::Key::Tab) {
-        app.move_field(-1, true);
+        // Shift+Tab: intentionally unassigned.
     } else if take_key(ctx, egui::Key::Tab) {
-        app.move_field(1, true);
+        app.enter_off();
     }
     if take_key(ctx, egui::Key::ArrowUp) {
         app.move_row(-1, shift);
@@ -152,9 +155,6 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
 
     if take_key(ctx, egui::Key::Delete) {
         app.delete();
-    }
-    if take_key(ctx, egui::Key::Backtick) {
-        app.enter_off();
     }
     // Octave: numpad "/" (down) and "*" (up) are primary (Italian keyboard);
     // `[` / `]` stay as secondary. egui 0.27 has no numpad key variants, so `/`
