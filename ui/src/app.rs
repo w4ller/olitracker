@@ -633,8 +633,29 @@ impl OliTrackerApp {
     }
 
     /// Enter `note` (0..=95) into the cursor cell, snapshotting for undo.
+    ///
+    /// Per decision 1, typing a note also stamps the **currently selected**
+    /// instrument into the cell and, when the cell's volume is still empty, the
+    /// instrument's fixed default volume. This is editor-only convenience: the
+    /// instrument volume never multiplies or gates the cell volume, so preview and
+    /// export are unaffected. When no instrument exists the note is written alone.
     pub fn enter_note(&mut self, note: u8) {
-        self.edit_current_cell(|row| row.note = Some(note));
+        let ins_index = self.selection.instrument;
+        // Only stamp an instrument (and its default volume) when one is selected.
+        let stamp = self
+            .song
+            .instruments
+            .get(ins_index)
+            .map(|ins| (ins_index.min(u8::MAX as usize) as u8, ins.volume.min(15)));
+        self.edit_current_cell(|row| {
+            row.note = Some(note);
+            if let Some((idx, default_vol)) = stamp {
+                row.instrument = Some(idx);
+                if row.volume.is_none() {
+                    row.volume = Some(default_vol);
+                }
+            }
+        });
     }
 
     /// Enter a note-off/pause ([`NOTE_PAUSE`]) into the cursor cell.
@@ -1371,6 +1392,31 @@ mod tests {
         let mut app = blank();
         app.enter_off();
         assert_eq!(note_at(&app, 0), Some(NOTE_PAUSE));
+    }
+
+    #[test]
+    fn note_entry_writes_instrument_and_default_volume() {
+        // Typing a note stamps the selected instrument and its default volume when
+        // the cell volume is empty (decision 1, editor-only).
+        let mut app = blank();
+        app.song.instruments[0].volume = 9;
+        app.selection.instrument = 0;
+        app.cursor = PatternCursor { row: 3, field: 0 };
+        app.enter_note(48);
+        let pat = app.pattern_of(0).unwrap();
+        let cell = app.song.row(0, pat, 3).unwrap();
+        assert_eq!(cell.note, Some(48));
+        assert_eq!(cell.instrument, Some(0));
+        assert_eq!(cell.volume, Some(9), "default instrument volume applied");
+
+        // A cell that already has a volume keeps it (only empty volumes are filled).
+        app.song.row_mut(0, pat, 4).unwrap().volume = Some(3);
+        app.cursor = PatternCursor { row: 4, field: 0 };
+        app.enter_note(50);
+        let cell = app.song.row(0, pat, 4).unwrap();
+        assert_eq!(cell.note, Some(50));
+        assert_eq!(cell.instrument, Some(0));
+        assert_eq!(cell.volume, Some(3), "existing cell volume preserved");
     }
 
     #[test]
