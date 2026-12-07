@@ -1,11 +1,18 @@
-//! TH3 export popup (UI_SPEC "Export popup"). Placeholder: an overlay window
-//! opened by File → Export (or the Window menu). Actual `.bin` export, the
-//! used-objects summary and the exporter warnings come in a later step. Export
-//! behaviour on disk is unchanged from before this milestone (nothing here).
+//! TH3 export popup (UI_SPEC "Export popup", decision 12). One row per TH3 target
+//! with a tempo-mode selector, a summary of used wavetable/sample instruments, the
+//! exported size and the exporter's advisory [`ExportReport`] warnings. Exporting
+//! writes `\<project\>_vXX.bin` next to the project with the same atomic writer Save
+//! uses; it works on a clone of the song, so it never edits the project or the
+//! committed demo `.bin` files.
 
 use eframe::egui;
+use olitracker_core::song::{InstrumentSource, Song, Target, TempoMode};
+use olitracker_core::th3;
 
 use crate::app::OliTrackerApp;
+
+/// The three TH3 targets shown, one row each.
+const TARGETS: [Target; 3] = [Target::Th3V03, Target::Th3V04, Target::Th3V05];
 
 /// Render the export popup if it is open (an overlay window, not a panel).
 pub fn show(app: &mut OliTrackerApp, ctx: &egui::Context) {
@@ -17,14 +24,118 @@ pub fn show(app: &mut OliTrackerApp, ctx: &egui::Context) {
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
-        .default_width(360.0)
+        .default_width(460.0)
         .show(ctx, |ui| {
             ui.heading("Export TH3 .bin");
-            ui.label(format!("target: {}", app.song.target.name()));
+
+            ui.horizontal(|ui| {
+                ui.label("tempo:");
+                ui.selectable_value(&mut app.export_tempo_mode, TempoMode::Legacy, "Legacy")
+                    .on_hover_text("Frozen exporter formula (byte-identical to previous exports).");
+                ui.selectable_value(&mut app.export_tempo_mode, TempoMode::Exact, "Exact")
+                    .on_hover_text("Match the ideal row time (changes the tempo table).");
+            });
+
+            let (wt, sm) = used_source_counts(&app.song);
+            ui.label(format!(
+                "used: {wt} wavetable instrument(s), {sm} sample instrument(s)"
+            ));
+            let (dir, stem) = app.export_dir_and_stem();
+            ui.label(
+                egui::RichText::new(format!(
+                    "writes {stem}_vXX.bin in {}",
+                    dir.display()
+                ))
+                .small()
+                .weak(),
+            );
+            ui.separator();
+
+            for target in TARGETS {
+                target_row(app, ui, target);
+            }
+
             ui.separator();
             ui.label(
-                egui::RichText::new("Not implemented yet (export is a later step).").weak(),
+                egui::RichText::new(
+                    "Export never modifies the project or the committed demo .bin files.",
+                )
+                .small()
+                .weak(),
             );
+            ui.label(format!("project target: {}", app.song.target.name()));
         });
     app.windows.export_popup = open;
+}
+
+/// One export row: size, warnings and an Export button for `target`.
+fn target_row(app: &mut OliTrackerApp, ui: &mut egui::Ui, target: Target) {
+    let mut song = app.song.clone();
+    song.target = target;
+    song.tempo_mode = app.export_tempo_mode;
+    let result = th3::export_with_report(&song);
+    let path = app.export_path(target);
+
+    ui.horizontal(|ui| {
+        ui.monospace(format!("0x{:02X}", target.variant_id()));
+        match &result {
+            Ok((bin, report)) => {
+                ui.label(format!("{} B", bin.len()));
+                let warn = report.ignored_extra_columns + report.ignored_unsupported;
+                if warn > 0 {
+                    ui.colored_label(egui::Color32::YELLOW, format!("{warn} warning(s)"));
+                } else {
+                    ui.weak("ok");
+                }
+            }
+            Err(e) => {
+                ui.colored_label(egui::Color32::RED, e);
+            }
+        }
+        if ui.button(format!("Export {}", target.name())).clicked() {
+            if let Err(e) = app.export_target_to_file(target) {
+                app.status = Some(format!("Export failed: {e}"));
+            }
+        }
+    });
+    ui.label(
+        egui::RichText::new(format!("  -> {}", path.display()))
+            .small()
+            .weak(),
+    );
+    if let Ok((_, report)) = &result {
+        if report.ignored_extra_columns > 0 || report.ignored_unsupported > 0 {
+            ui.label(
+                egui::RichText::new(format!(
+                    "  ignored: {} extra-column, {} unsupported effect(s)",
+                    report.ignored_extra_columns, report.ignored_unsupported
+                ))
+                .small()
+                .weak(),
+            );
+        }
+    }
+}
+
+/// Count the distinct instruments referenced by any cell, split by source type.
+fn used_source_counts(song: &Song) -> (usize, usize) {
+    let mut used = std::collections::BTreeSet::new();
+    for channel in &song.patterns {
+        for pattern in channel {
+            for row in &pattern.rows {
+                if let Some(i) = row.instrument {
+                    used.insert(i as usize);
+                }
+            }
+        }
+    }
+    let (mut wt, mut sm) = (0, 0);
+    for i in used {
+        match song.instruments.get(i).map(|x| x.source) {
+            Some(InstrumentSource::Wavetable(_)) => wt += 1,
+            Some(InstrumentSource::Sample(_)) => sm += 1,
+            None => {}
+        }
+    }
+    (wt, sm)
 }

@@ -22,9 +22,10 @@ use eframe::egui;
 use olitracker_core::engine::Engine;
 use olitracker_core::save;
 use olitracker_core::song::{
-    Instrument, InstrumentSource, Pattern, Row, Sample as SongSample, Song, Target, Wavetable,
-    NOTE_PAUSE, WAVE_LEN, WAVE_MAX,
+    Instrument, InstrumentSource, Pattern, Row, Sample as SongSample, Song, Target, TempoMode,
+    Wavetable, NOTE_PAUSE, WAVE_LEN, WAVE_MAX,
 };
+use olitracker_core::th3;
 
 use crate::windows;
 
@@ -257,7 +258,11 @@ pub struct OliTrackerApp {
     /// Orders window cursor `(order, channel)` for hex pattern-index entry.
     pub order_cursor: (usize, usize),
     /// Live playback position packed as `order << 16 | row`, or [`PLAYHEAD_IDLE`].
+    /// Order/row of the pattern row currently sounding, for the UI playhead.
     pub playhead: Arc<AtomicUsize>,
+    /// Tempo mode applied when exporting from the popup (independent of the
+    /// project's stored `Song::tempo_mode`, so exporting never edits the project).
+    pub export_tempo_mode: TempoMode,
 }
 
 /// Sentinel stored in [`OliTrackerApp::playhead`] when playback is not running.
@@ -296,6 +301,7 @@ impl Default for OliTrackerApp {
             follow_playback: true,
             order_cursor: (0, 0),
             playhead: Arc::new(AtomicUsize::new(PLAYHEAD_IDLE)),
+            export_tempo_mode: TempoMode::Legacy,
         }
     }
 }
@@ -357,6 +363,50 @@ impl OliTrackerApp {
             }
             Err(err) => self.status = Some(format!("Save failed: {err}")),
         }
+    }
+
+    // --- Export ----------------------------------------------------------
+
+    /// Directory + file stem used to place exported `.bin` files next to the
+    /// project (falls back to the current dir / song name when unsaved).
+    pub fn export_dir_and_stem(&self) -> (PathBuf, String) {
+        match &self.path {
+            Some(path) => {
+                let dir = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let stem = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "song".to_owned());
+                (dir, stem)
+            }
+            None => (PathBuf::from("."), sanitize_stem(&self.song.name)),
+        }
+    }
+
+    /// Full path for exporting `target` (e.g. `<stem>_v03.bin`).
+    pub fn export_path(&self, target: Target) -> PathBuf {
+        let (dir, stem) = self.export_dir_and_stem();
+        dir.join(format!("{stem}_v{:02x}.bin", target.variant_id()))
+    }
+
+    /// Export `target`'s TH3 bytes to `<project>_vXX.bin` next to the project,
+    /// atomically (the same writer Save uses). Uses the popup's tempo mode and a
+    /// clone of the song, so it never edits the project or committed `.bin`s.
+    /// Returns the number of bytes written.
+    pub fn export_target_to_file(&mut self, target: Target) -> Result<usize, String> {
+        let mut song = self.song.clone();
+        song.target = target;
+        song.tempo_mode = self.export_tempo_mode;
+        let (bin, _report) = th3::export_with_report(&song)?;
+        let path = self.export_path(target);
+        atomic_write_bytes(&path, &bin).map_err(|e| e.to_string())?;
+        self.status = Some(format!("Exported {} ({} B)", path.display(), bin.len()));
+        Ok(bin.len())
     }
 
     /// Load a `.olt` file into the app. On error, the message is returned so the
@@ -1644,10 +1694,35 @@ fn preview_song() -> Song {
     song
 }
 
+/// Turn a song name into a safe file stem for default export filenames.
+fn sanitize_stem(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.trim_matches('_').is_empty() {
+        "song".to_owned()
+    } else {
+        cleaned
+    }
+}
+
 /// Atomically write `song` to `path`: serialize to `.olt` text, write a temp file
 /// in the same directory, then rename it over the destination.
 fn atomic_save(song: &Song, path: &Path) -> std::io::Result<()> {
     let text = save::save_to_string(song);
+    atomic_write_bytes(path, text.as_bytes())
+}
+
+/// Atomically write arbitrary bytes to `path`: write a temp file in the same
+/// directory, then rename it over the destination (shared by Save and Export).
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1658,7 +1733,7 @@ fn atomic_save(song: &Song, path: &Path) -> std::io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "song.olt".to_owned());
     let tmp = dir.join(format!(".{file_name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text)?;
+    std::fs::write(&tmp, bytes)?;
     if let Err(err) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
@@ -1973,6 +2048,30 @@ mod tests {
         // Undo restores the wavetable.
         app.undo_edit();
         assert_eq!(app.song.wavetables.len(), 1);
+    }
+
+    #[test]
+    fn export_writes_bin_without_touching_project() {
+        let mut app = blank();
+        let dir = std::env::temp_dir();
+        let stem = format!("olitracker_export_test_{}", std::process::id());
+        let proj = dir.join(format!("{stem}.olt"));
+        app.path = Some(proj);
+        let target_before = app.song.target;
+
+        let len = app.export_target_to_file(Target::Th3V03).unwrap();
+        let bin_path = dir.join(format!("{stem}_v03.bin"));
+        let bytes = std::fs::read(&bin_path).unwrap();
+        assert_eq!(bytes.len(), len);
+
+        // Bytes equal the exporter run on a v03 clone; the project is untouched.
+        let mut clone = app.song.clone();
+        clone.target = Target::Th3V03;
+        clone.tempo_mode = app.export_tempo_mode;
+        assert_eq!(bytes, th3::export(&clone).unwrap());
+        assert_eq!(app.song.target, target_before);
+
+        let _ = std::fs::remove_file(&bin_path);
     }
 
     #[test]
