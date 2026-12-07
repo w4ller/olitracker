@@ -17,8 +17,24 @@ now, decision 14). The model is `olitracker_core::song`; export is
   (decision 4). The set of supported columns comes from `TargetProfile`
   (decision 11).
 - Undo/redo is snapshot-based at the song level (decision 13).
-- Keyboard is primary: arrow keys move, letters enter notes, Tab/shift-Tab move
-  across columns, Enter commits, Esc cancels.
+- Keyboard is primary. Pattern key map (egui 0.27 / eframe 0.27):
+  - **Move:** Up/Down by row; Left/Right by field; Shift+Up/Down and
+    Shift+Left/Right extend a block selection.
+  - **Notes:** lower row `Z S X D C V G B H N J M` is the base octave; upper row
+    `Q 2 W 3 E R 5 T 6 Y 7 U I` is one octave higher (`Q` = `C` of base+1). Base
+    octave defaults to 3 (`Z` = `C-3`, `Q` = `C-4`).
+  - **Octave:** numpad `/` down, numpad `*` up (`[` / `]` are secondary).
+  - **Data:** hex `0-9 A-F` edits instrument/volume/effect (nibble-shift); Tab
+    writes `OFF`; Delete clears. Space toggles **edit mode** (OFF = note/hex keys
+    do not write; the cursor still moves). The toolbar shows `EDIT ON`/`OFF`.
+  - **Clipboard:** Ctrl+C / Ctrl+X / Ctrl+V copy/cut/paste the block; Ctrl+A
+    selects all; Ctrl+Z / Ctrl+Y undo/redo. In egui 0.27 copy/cut/paste arrive as
+    `Event::Copy`/`Event::Cut`/`Event::Paste`, not key events.
+  - **Transport:** Enter toggles playback (Play from song start when stopped,
+    Stop when playing). Esc is unassigned.
+  - egui 0.27 has no distinct numpad key variants, so numpad `/` and `*` are
+    delivered as text events and handled there; `Key::Slash` covers the
+    main-keyboard `/`.
 
 ## Top menu
 
@@ -40,9 +56,10 @@ now, decision 14). The model is `olitracker_core::song`; export is
 - **Purpose:** arrange patterns per channel per order.
 - **Data read/written:** `song.orders` — one column per channel, one pattern
   index per channel (decision 5).
-- **Actions:** add/remove/reorder orders, edit a pattern index (digits), insert a
-  new pattern, play from order. Channel count comes from the target profile
-  (decision 11).
+- **Actions:** add/remove/reorder orders, edit a pattern index (hex), insert a new
+  pattern, play from order. Channel count comes from the target profile
+  (decision 11). The order row (and its cells) currently sounding during playback
+  is highlighted green (shared `Engine::position()` playhead).
 - **Not copied from Furnace:** per-order tempo/name columns and multiple
   subsongs (out of scope).
 
@@ -56,6 +73,12 @@ now, decision 14). The model is `olitracker_core::song`; export is
 - **Actions:** cursor navigation; note/instrument/volume/effect entry; `OFF` /
   empty; row/block select, copy, paste, delete; insert/delete rows (global
   length); column greying driven by the target profile; play-from-cursor.
+- **Playback follow:** while playing, the window follows the playing order by
+  default (toolbar `follow` toggle) and each channel header shows that channel's
+  pattern index (`CHn XX`). The sounding row is highlighted; turning follow off
+  keeps the shown order fixed so a different order can be edited during playback.
+  The playing-row/order highlight and the pattern header index both read the
+  read-only `Engine::position()` playhead shared through an `AtomicUsize`.
 - **Effect columns:** `song.effect_columns` is resized with
   `Song::set_effect_columns`; reducing it drops the tail columns, so the UI first
   asks `Song::effects_lost_if_reduced_to` how many non-empty effects would be lost
@@ -169,10 +192,15 @@ eframe; state + layout live in `app`, each panel/menu in `windows`:
 Steps after 8a fill in the editing behaviour behind these placeholders. Step 8b
 made the **Pattern** and **Orders** windows editable (grid, keyboard/mouse cursor,
 block copy/cut/paste, snapshot undo/redo, real pattern-length resize); the lists,
-the three editors and the export popup are still placeholders. Pattern editing
-helpers live on the model (`Song::{row, row_mut, set_pattern_length, add_pattern,
-order_pattern}`, `Row::is_empty`); the sounding row comes from a read-only
-`Engine::position()` shared through an `AtomicUsize` by the audio callback. There
-is no file-dialog dependency: Open / Save As use a path text field in a modal
-`egui::Window` (a new crate needs approval first).
+the three editors and the export popup are still placeholders. The step-8b fixes
+added: repaint-while-playing (smooth playhead), a deferred pattern-length resize
+(the DragValue buffer is committed once on release so intermediate values never
+truncate rows), one-octave-apart note rows (default octave 3), numpad `/`/`*`
+octave via text events, Tab = `OFF`, Enter toggling playback, Space toggling edit
+mode, clipboard via `Event::Copy`/`Cut`/`Paste`, and the playing-order highlight +
+follow. Pattern editing helpers live on the model (`Song::{row, row_mut,
+set_pattern_length, add_pattern, order_pattern}`, `Row::is_empty`); the sounding
+row comes from a read-only `Engine::position()` shared through an `AtomicUsize` by
+the audio callback. There is no file-dialog dependency: Open / Save As use a path
+text field in a modal `egui::Window` (a new crate needs approval first).
 

@@ -183,6 +183,34 @@
         a read-only `Engine::position()` (+ playhead atomic shared by the audio
         callback) so the editor can highlight the sounding row. Workspace builds
         warning-free; core + UI tests green; player/TH3/timing/root 2 untouched.
+- [x] UI step 8b-fix (small commits): editable-window polish, no new deps.
+      - Repaint while playing (`request_repaint_after(16 ms)`) so the playhead
+        animates smoothly; no repaint when stopped.
+      - Pattern-length resize fixed: the transport `DragValue` now edits a deferred
+        buffer (`pattern_len_edit`) and commits once on drag-release / focus-loss
+        (`OliTrackerApp::commit_pattern_length`), so intermediate values typed on
+        the way to the final number never truncate rows. Two core regression tests
+        (`set_pattern_length_grow_then_shrink_back_keeps_all_data`,
+        `set_pattern_length_intermediate_shrink_destroys_tail`) + an app-level
+        commit/undo test pin the semantics.
+      - Note keys: upper row (`Q2W3ER5T6Y7UI`) is one octave above the lower row
+        (`ZSXDCVGBHNJM`); default base octave 3 (`Z`=C-3, `Q`=C-4). Pure
+        `windows::note_semitone` + `OliTrackerApp::note_for_semitone` unit-tested.
+      - Numpad `/` down / `*` up for octave (egui 0.27 has no numpad key variants:
+        handled via `Event::Text` + `Key::Slash`); `[`/`]` secondary. Octave shown
+        in the toolbar.
+      - Tab writes `OFF` (replaces backtick), consumed so egui does not move focus;
+        Shift+Tab unassigned; column nav is Left/Right only.
+      - Enter toggles playback (Play-from-start / Stop), consumed; Esc unassigned.
+      - Space toggles Edit mode: OFF => note/hex/OFF/Delete keys do not write (the
+        cursor still moves); toolbar shows `EDIT ON`/`OFF` with a colour change.
+        Gating unit-tested (`edit_mode_off_blocks_note_and_hex_writes`).
+      - Clipboard shortcuts read `Event::Copy`/`Cut`/`Paste` (not key events) and do
+        the same as the toolbar / Edit menu; skipped while a text field has focus.
+      - Playing-order highlight in Orders + follow in Pattern (default on, toolbar
+        toggle) + per-channel pattern index in the Pattern header.
+      - Workspace builds warning-free; 90 tests pass; no `Cargo.toml`/`lock` change;
+        no `.bin`/snapshot change; player/TH3/timing/root 2 untouched.
 
 ## In progress
 
