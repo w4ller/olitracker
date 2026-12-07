@@ -57,7 +57,7 @@
       - `th3::tempo_samples_per_row` is now variant-aware (0x03/0x04/0x05).
       - 0x04 PCM fixture: `core/examples/export_demo_v04_pcm.rs` ->
         `demo_v04_pcm_legacy.bin` / `demo_v04_pcm_exact.bin` (444 B); channel 2
-        plays a 64-byte deterministic decaying tone (`InstrumentData::Sample`)
+        plays a 64-byte deterministic decaying tone (a PCM `Sample`)
         with sample dir (offset 0, len 64, loop `0xFFFF`) + data block, guarding
         the PCM path (`export_v04_pcm` tests: structure + exact sample bytes,
         snapshots, tempo-only diff).
@@ -69,6 +69,17 @@
 - [x] `core::song`: additive `TargetProfile` + `Target::profile()` and effect ID
       consts (`EFFECT_BREAK = 0x0D`, `EFFECT_BPM = 0xF0`); 2 unit tests. No byte
       change (snapshot tests green, 33 core tests).
+- [x] `core::song` split-model (step 3): `InstrumentData` replaced by three flat
+      `Song` lists — `instruments`, `wavetables` (`Wavetable { name, data }`) and
+      `samples` (`Sample { name, data, loop_start }`). `Instrument` now holds
+      `name` + `source: InstrumentSource` (`Wavetable(usize) | Sample(usize)`) +
+      a fixed default `volume` (editor-only, never gates cell volume). Exporters
+      keep one wavetable block per used instrument and resolve the reference
+      (`Song::wavetable_of`/`sample_of`); the engine resolves via the same helpers
+      (`channel_amplitude`, `ch2_is_pcm`). Builders migrated mechanically. New lib
+      test `new_song_wires_instrument_to_wavetable`. No `.bin`/snapshot change
+      (34 core tests, warning-free). Commits `f0b2f87` (core src) + `0b001a9`
+      (examples/tests builders).
 
 ## In progress
 

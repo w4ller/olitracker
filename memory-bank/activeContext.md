@@ -147,6 +147,26 @@ variant-aware (0x03/0x04/0x05). 0x03 stays byte-identical (snapshot green).
   0x05 has neither (fixed per-channel instrument) but honors break/BPM. No
   exporter/byte change; snapshot tests green (33 core tests).
 
+## Split instrument model (step 3 done)
+
+- `core::song` drops the inline `InstrumentData` enum for three flat `Song`
+  lists: `instruments: Vec<Instrument>`, `wavetables: Vec<Wavetable>`,
+  `samples: Vec<Sample>`. `Wavetable { name, data: Box<[u8; WAVE_LEN]> }`;
+  `Sample { name, data: Vec<u8>, loop_start: Option<u16> }`.
+- `Instrument { name, source: InstrumentSource, volume: u8 }` with
+  `InstrumentSource = Wavetable(usize) | Sample(usize)`. `volume` is an
+  editor-only default (applied on note entry); it never multiplies/gates the
+  cell volume, so preview and export are unaffected (DECISIONS #1).
+- Helpers `Song::wavetable_of` / `sample_of` / `is_wavetable_instrument` /
+  `is_sample_instrument`. Exporters keep `usedInstruments` as **instrument**
+  indices (one wave per used instrument) and resolve the reference, so the TH3
+  0x03/0x04/0x05 bytes are unchanged; the engine resolves through the same
+  helpers (`channel_amplitude`, `ch2_is_pcm`). Wavetable/sample data and source
+  resolution are untouched this step (step 4 handles `quantize_wavetable` /
+  source resolution).
+- Commits `f0b2f87` (core src) + `0b001a9` (examples/tests builders). 34 core
+  tests green, warning-free, no `.bin` changed.
+
 ## Not verified yet (needs the user)
 
 - **Audio was not smoke-tested here** (no desktop session). Run
