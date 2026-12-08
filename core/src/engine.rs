@@ -175,6 +175,24 @@ impl Timing {
     }
 }
 
+/// Frequency counter table for a target: the exact table both the [`Engine`] and
+/// the preview voices ([`crate::preview`]) use, so an auditioned note has the
+/// same pitch as a played one.
+pub fn freq_table(target: Target) -> [u16; 97] {
+    match target {
+        Target::Th3V03 => freq::generate_freq_table(freq::REF_NOTE, freq::REF_V03),
+        Target::Th3V04 => freq::generate_freq_table(freq::REF_NOTE, freq::REF_V04),
+        Target::Th3V05 => freq::generate_freq_table(freq::REF_NOTE, freq::REF_V05),
+    }
+}
+
+/// Map a 6-bit DAC value (`0..=63`) to the centred `f32` the audio stream
+/// carries: `0 -> -1.0`, `63 -> +1.0`. Used by both the song engine and the
+/// preview mixer so everything shares one scale.
+pub fn dac_to_sample(dac: u8) -> f32 {
+    dac as f32 / 63.0 * 2.0 - 1.0
+}
+
 #[derive(Clone, Copy)]
 struct Channel {
     /// 16-bit phase accumulator (wavetable channels).
@@ -253,11 +271,7 @@ impl Engine {
         start_row: usize,
     ) -> Self {
         let timing = Timing::for_target(song.target);
-        let freq_table = match song.target {
-            Target::Th3V03 => freq::generate_freq_table(freq::REF_NOTE, freq::REF_V03),
-            Target::Th3V04 => freq::generate_freq_table(freq::REF_NOTE, freq::REF_V04),
-            Target::Th3V05 => freq::generate_freq_table(freq::REF_NOTE, freq::REF_V05),
-        };
+        let freq_table = freq_table(song.target);
         // Quantize every wavetable once (the same `quantize_wavetable` the
         // exporters use) so the audio preview matches the exported bytes; the DAC
         // tick loop then just indexes this cache.
@@ -320,6 +334,17 @@ impl Engine {
 
     /// One output sample at the host rate (zero-order hold between DAC ticks).
     pub fn next_sample(&mut self) -> f32 {
+        dac_to_sample(self.next_dac())
+    }
+
+    /// One output sample's raw DAC value (`0..=63`) at the host rate, with
+    /// zero-order hold between DAC ticks.
+    ///
+    /// This is the mixer-level entry point: the UI sums it with the preview
+    /// voices ([`crate::preview`]) inside the same 6-bit budget and maps the
+    /// result with [`dac_to_sample`]. `next_sample` is exactly
+    /// `dac_to_sample(self.next_dac())`, so the song output is unchanged.
+    pub fn next_dac(&mut self) -> u8 {
         // The real MainLoop period depends on whether channel 2 plays a PCM
         // sample (0x04) or a wavetable; use the matching measured tick clock.
         let tick_cycles = self.current_tick_cycles();
@@ -328,7 +353,7 @@ impl Engine {
             self.cycle_acc -= tick_cycles;
             self.tick();
         }
-        self.dac as f32 / 63.0 * 2.0 - 1.0
+        self.dac
     }
 
     /// True when channel 2 drives the PCM path (0x04 with a sample instrument).
@@ -489,6 +514,45 @@ mod tests {
         // Playback has advanced past row 0 at least once.
         let (order, row) = engine.position();
         assert!(order > 0 || row > 0, "position did not advance: {order}:{row}");
+    }
+
+    #[test]
+    fn next_sample_is_the_dac_mapped_to_f32() {
+        // `next_dac` must not change the rendered song: `next_sample` is exactly
+        // `dac_to_sample(next_dac())` frame for frame.
+        let mut song = Song::new(Target::Th3V03);
+        song.patterns[0][0].rows[0].note = Some(36);
+        song.patterns[0][0].rows[0].instrument = Some(0);
+        song.patterns[0][0].rows[0].volume = Some(15);
+        let song = Arc::new(song);
+        let mut dac_engine = Engine::new(Arc::clone(&song), 44_100, true);
+        let mut f32_engine = Engine::new(song, 44_100, true);
+        let mut loud = 0;
+        for _ in 0..5000 {
+            let dac = dac_engine.next_dac();
+            assert_eq!(f32_engine.next_sample(), dac_to_sample(dac));
+            if dac > 0 {
+                loud += 1;
+            }
+        }
+        assert!(loud > 0, "the comparison must cover non-silent output");
+    }
+
+    #[test]
+    fn dac_to_sample_spans_the_full_range() {
+        assert_eq!(dac_to_sample(0), -1.0);
+        assert_eq!(dac_to_sample(63), 1.0);
+    }
+
+    #[test]
+    fn freq_table_matches_the_engine_table() {
+        // Preview voices share `freq_table` with the engine, so it must be the
+        // table the engine itself plays notes with.
+        let table = freq_table(Target::Th3V03);
+        assert_eq!(table[36], freq::REF_V03, "reference note keeps the variant REF");
+        assert_eq!(table[96], 0, "pause entry is silent");
+        let engine = Engine::new(Arc::new(Song::new(Target::Th3V03)), 44_100, true);
+        assert_eq!(engine.freq_table, table);
     }
 
     #[test]

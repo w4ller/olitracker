@@ -5,6 +5,7 @@
 //! - [`volume`]: 16x22 volume attenuation table (bit-identical to `thomsonCommon.cpp`)
 //! - [`engine`]: 6-bit DAC synthesis engine (mirrors the 6809 players)
 //! - [`metronome`]: ideal row clock (musical tempo) on the CPU-cycle timebase
+//! - [`preview`]: polyphonic keyboard-audition voices on the same DAC budget
 //! - [`th3`]: TH3 binary exporter (byte-compatible with the olitracker3v exporters)
 //! - [`save`]: `.olt` project save/load (versioned, std-only text format)
 //! - [`wav`]: minimal WAV writer used by headless tests
@@ -12,6 +13,7 @@
 pub mod engine;
 pub mod freq;
 pub mod metronome;
+pub mod preview;
 pub mod save;
 pub mod song;
 pub mod th3;
