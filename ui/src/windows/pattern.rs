@@ -14,7 +14,7 @@ use eframe::egui;
 use olitracker_core::song::NOTE_PAUSE;
 
 use super::{take_hex, take_key, take_key_mod, take_note, take_text};
-use crate::app::{EditFocus, FieldKind, OliTrackerApp};
+use crate::app::{AuditionSource, EditFocus, FieldKind, OliTrackerApp};
 
 /// Background of the cursor's field.
 const CURSOR_BG: egui::Color32 = egui::Color32::from_rgb(52, 82, 132);
@@ -420,6 +420,7 @@ fn pattern_grid(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
                                 super::surrender_focus(ui.ctx());
                                 let extend = ui.input(|i| i.modifiers.shift);
                                 app.focus = EditFocus::Pattern;
+                                app.audition_source = AuditionSource::Pattern;
                                 app.set_cursor(row, field_index, extend);
                             }
                         }

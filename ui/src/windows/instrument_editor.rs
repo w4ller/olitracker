@@ -13,10 +13,11 @@ use olitracker_core::song::{
     quantize_wavetable, resolved_sample_data, InstrumentSource, NOTE_PAUSE, WAVE_MAX,
 };
 
-use crate::app::OliTrackerApp;
+use crate::app::{AuditionSource, OliTrackerApp};
 
 /// Render the instrument editor into the given UI (inside the right side panel).
 pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
+    let region_start = ui.cursor().min;
     ui.heading("Instrument");
     let i = app.selection.instrument;
     if app.song.instruments.get(i).is_none() {
@@ -170,10 +171,23 @@ pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         }
     }
     ui.label(
-        egui::RichText::new("waveform preview · audition not implemented yet")
+        egui::RichText::new("waveform preview · audition source shown in the status bar")
             .small()
             .weak(),
     );
+
+    // The instrument editor is a "list" audition panel: a click anywhere in its
+    // drawn area makes the selected instrument the audition source.
+    let drawn = ui.min_rect();
+    let region = egui::Rect::from_min_max(region_start, drawn.right_bottom());
+    if ui.input(|i| i.pointer.any_click())
+        && ui
+            .ctx()
+            .pointer_interact_pos()
+            .map_or(false, |p| region.contains(p))
+    {
+        app.audition_source = AuditionSource::List;
+    }
 }
 
 /// The note at the pattern cursor (channel/row), if any.

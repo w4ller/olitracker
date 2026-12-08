@@ -7,7 +7,7 @@
 
 use eframe::egui;
 
-use crate::app::OliTrackerApp;
+use crate::app::{AuditionSource, OliTrackerApp};
 
 /// Render the three flat lists into the given UI (inside the left side panel).
 pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
@@ -95,6 +95,7 @@ fn instruments_section(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
             let selected = app.selection.instrument == i;
             if ui.selectable_label(selected, format!("{i:02X}  {name}")).clicked() {
                 app.selection.instrument = i;
+                app.audition_source = AuditionSource::List;
             }
         }
         rename(app, ui, "ins_name", ListKind::Instrument);

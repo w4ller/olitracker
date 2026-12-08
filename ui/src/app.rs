@@ -98,6 +98,92 @@ pub enum EditFocus {
     Orders,
 }
 
+/// Which panel last received a click and therefore decides the audition source
+/// (the instrument a previewed note would use). `Pattern` follows the pattern
+/// cursor; `List` uses the selected instrument (instrument list / editor).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AuditionSource {
+    Pattern,
+    List,
+}
+
+/// The pattern-cursor bits the audition resolver needs: which order, channel and
+/// row. Kept separate from [`PatternCursor`] so the resolver stays a pure
+/// function over plain data.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct AuditionCursor {
+    pub order: usize,
+    pub channel: usize,
+    pub row: usize,
+}
+
+/// Resolve the instrument a previewed note (audition) would use, from the
+/// last-clicked [`AuditionSource`]. Pure; `selected` is the currently selected
+/// instrument index.
+///
+/// * `List`: the selected instrument (all voices of a chord share it — the
+///   audition has a single cursor).
+/// * `Pattern`: the instrument in the cursor cell if set, else the last
+///   instrument written above the cursor in that channel, else the selected
+///   instrument.
+///
+/// Returns `None` when nothing valid resolves (out-of-range selection and no
+/// cell instrument).
+pub fn resolve_audition_instrument(
+    source: AuditionSource,
+    cursor: AuditionCursor,
+    song: &Song,
+    selected: usize,
+) -> Option<usize> {
+    match source {
+        AuditionSource::List => (selected < song.instruments.len()).then_some(selected),
+        AuditionSource::Pattern => {
+            if let Some(pat) = song.order_pattern(cursor.order, cursor.channel) {
+                // The cursor cell's own instrument wins.
+                if let Some(ins) = song
+                    .row(cursor.channel, pat, cursor.row)
+                    .and_then(|r| r.instrument)
+                {
+                    return Some(ins as usize);
+                }
+                // Otherwise the most recent instrument written above the cursor.
+                let mut r = cursor.row;
+                while r > 0 {
+                    r -= 1;
+                    if let Some(ins) = song.row(cursor.channel, pat, r).and_then(|row| row.instrument) {
+                        return Some(ins as usize);
+                    }
+                }
+            }
+            (selected < song.instruments.len()).then_some(selected)
+        }
+    }
+}
+
+/// Resolve the volume a previewed note would use: the cursor cell's volume when
+/// set (pattern source), otherwise the instrument's fixed default volume. Pure.
+pub fn resolve_audition_volume(
+    source: AuditionSource,
+    cursor: AuditionCursor,
+    song: &Song,
+    instrument: usize,
+) -> u8 {
+    let default_vol = song
+        .instruments
+        .get(instrument)
+        .map(|i| i.volume.min(15))
+        .unwrap_or(15);
+    if source == AuditionSource::Pattern {
+        if let Some(pat) = song.order_pattern(cursor.order, cursor.channel) {
+            if let Some(v) = song.row(cursor.channel, pat, cursor.row).and_then(|r| r.volume) {
+                return v.min(15);
+            }
+        }
+    }
+    default_vol
+}
+
+
 /// Pattern cursor: a row plus a linear field index that runs across every channel
 /// (`channel * fields_per_channel + local field`). The local field order is note,
 /// instrument, volume, then `kind`/`param` of each effect column.
@@ -262,6 +348,8 @@ pub struct OliTrackerApp {
     /// Tempo mode applied when exporting from the popup (independent of the
     /// project's stored `Song::tempo_mode`, so exporting never edits the project).
     pub export_tempo_mode: TempoMode,
+    /// Which panel last received a click, deciding the audition source.
+    pub audition_source: AuditionSource,
 }
 
 /// Sentinel stored in [`OliTrackerApp::playhead`] when playback is not running.
@@ -301,6 +389,7 @@ impl Default for OliTrackerApp {
             order_cursor: (0, 0),
             playhead: Arc::new(AtomicUsize::new(PLAYHEAD_IDLE)),
             export_tempo_mode: TempoMode::Legacy,
+            audition_source: AuditionSource::Pattern,
         }
     }
 }
@@ -1470,6 +1559,48 @@ impl OliTrackerApp {
         self.audio_error = None;
         self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);
     }
+
+    // --- Audition source (status-bar readout, future audio preview) --------
+
+    /// The pattern cursor (order/channel/row) used to resolve the audition source.
+    pub fn audition_cursor(&self) -> AuditionCursor {
+        AuditionCursor {
+            order: self.current_order,
+            channel: self.cursor_channel(),
+            row: self.cursor.row,
+        }
+    }
+
+    /// Resolved audition `(instrument index, volume)`, or `None` when nothing
+    /// resolves. Drives the status-bar readout (and a future audio preview).
+    pub fn current_audition(&self) -> Option<(usize, u8)> {
+        let cursor = self.audition_cursor();
+        let ins =
+            resolve_audition_instrument(self.audition_source, cursor, &self.song, self.selection.instrument)?;
+        let vol = resolve_audition_volume(self.audition_source, cursor, &self.song, ins);
+        Some((ins, vol))
+    }
+
+    /// Status-bar label for the current audition source, e.g.
+    /// `Audition: 02 Bass (pattern CH1)` or `Audition: 02 Bass (list)`.
+    pub fn audition_status(&self) -> String {
+        let panel = match self.audition_source {
+            AuditionSource::Pattern => format!("pattern CH{}", self.cursor_channel() + 1),
+            AuditionSource::List => "list".to_owned(),
+        };
+        match self.current_audition() {
+            Some((ins, _vol)) => {
+                let name = self
+                    .song
+                    .instruments
+                    .get(ins)
+                    .map(|i| i.name.as_str())
+                    .unwrap_or("(missing)");
+                format!("Audition: {ins:02X} {name} ({panel})")
+            }
+            None => "Audition: (none)".to_owned(),
+        }
+    }
 }
 
 
@@ -1638,6 +1769,12 @@ impl eframe::App for OliTrackerApp {
             ui.horizontal(|ui| {
                 let text = self.status.as_deref().unwrap_or("ready");
                 ui.label(egui::RichText::new(text).weak());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(self.audition_status()).small().weak())
+                        .on_hover_text(
+                            "Instrument a previewed note would use (follows the last-clicked panel).",
+                        );
+                });
             });
         });
 
@@ -2177,6 +2314,115 @@ mod tests {
         // The pattern is not the active window -> normal nav.
         assert!(!cap(true, false, false, false));
     }
-}
 
+    #[test]
+    fn audition_list_uses_selected_instrument() {
+        let mut app = blank();
+        app.song.instruments.push(Instrument {
+            name: "Bass".into(),
+            source: InstrumentSource::Wavetable(0),
+            volume: 9,
+        });
+        app.selection.instrument = 1;
+        app.audition_source = AuditionSource::List;
+        let cursor = app.audition_cursor();
+        assert_eq!(
+            resolve_audition_instrument(AuditionSource::List, cursor, &app.song, 1),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_audition_volume(AuditionSource::List, cursor, &app.song, 1),
+            9
+        );
+        assert_eq!(app.audition_status(), "Audition: 01 Bass (list)");
+    }
+
+    #[test]
+    fn audition_pattern_prefers_cursor_cell_instrument() {
+        let mut app = blank();
+        app.song.instruments.push(Instrument {
+            name: "Lead".into(),
+            source: InstrumentSource::Wavetable(0),
+            volume: 12,
+        });
+        let pat = app.pattern_of(0).unwrap();
+        app.song.row_mut(0, pat, 2).unwrap().instrument = Some(1);
+        app.selection.instrument = 0;
+        app.audition_source = AuditionSource::Pattern;
+        app.cursor = PatternCursor {
+            row: 2,
+            ..Default::default()
+        };
+        let cursor = app.audition_cursor();
+        assert_eq!(
+            resolve_audition_instrument(AuditionSource::Pattern, cursor, &app.song, 0),
+            Some(1)
+        );
+        // Volume: no cell volume set -> the instrument's default volume (12).
+        assert_eq!(
+            resolve_audition_volume(AuditionSource::Pattern, cursor, &app.song, 1),
+            12
+        );
+    }
+
+    #[test]
+    fn audition_pattern_falls_back_to_last_above_then_selected() {
+        let mut app = blank();
+        app.song.instruments.push(Instrument {
+            name: "Bass".into(),
+            source: InstrumentSource::Wavetable(0),
+            volume: 10,
+        });
+        app.selection.instrument = 0;
+        app.audition_source = AuditionSource::Pattern;
+        // An instrument written at row 1; the cursor sits at row 4 with an empty cell.
+        let pat = app.pattern_of(0).unwrap();
+        app.song.row_mut(0, pat, 1).unwrap().instrument = Some(1);
+        app.cursor = PatternCursor {
+            row: 4,
+            ..Default::default()
+        };
+        let cursor = app.audition_cursor();
+        assert_eq!(
+            resolve_audition_instrument(AuditionSource::Pattern, cursor, &app.song, 0),
+            Some(1),
+            "uses the last instrument written above the cursor"
+        );
+        // With nothing above (row 0), fall back to the selected instrument.
+        app.cursor = PatternCursor {
+            row: 0,
+            ..Default::default()
+        };
+        let cursor0 = app.audition_cursor();
+        assert_eq!(
+            resolve_audition_instrument(AuditionSource::Pattern, cursor0, &app.song, 0),
+            Some(0)
+        );
+        // Out-of-range selection with no cell instrument resolves to nothing.
+        assert_eq!(
+            resolve_audition_instrument(AuditionSource::Pattern, cursor0, &app.song, 9),
+            None
+        );
+    }
+
+    #[test]
+    fn audition_pattern_volume_prefers_cell_volume() {
+        let mut app = blank();
+        app.song.instruments[0].volume = 10;
+        let pat = app.pattern_of(0).unwrap();
+        app.song.row_mut(0, pat, 3).unwrap().volume = Some(5);
+        app.cursor = PatternCursor {
+            row: 3,
+            ..Default::default()
+        };
+        let cursor = app.audition_cursor();
+        assert_eq!(
+            resolve_audition_volume(AuditionSource::Pattern, cursor, &app.song, 0),
+            5,
+            "cell volume wins over the instrument default"
+        );
+    }
+
+
+}
 
