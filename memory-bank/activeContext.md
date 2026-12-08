@@ -275,6 +275,39 @@ Richer editing across the windows, no new dependencies (commits `4f57155`,
 - Wavetable and sample editors remain placeholders. No `.bin`/snapshot change;
   player/TH3/timing/root 2 untouched.
 
+## UI step 8d (done)
+
+Audition-source readout, a full wavetable editor, and list reordering
+(commits `6371f1d`, `1ef8850`, `ee998aa`); no new dependencies.
+
+- Audition source: tracks which panel last received a click (`AuditionSource`
+  `Pattern`/`List`, app field `audition_source`, default `Pattern`). Pattern-grid
+  click -> `Pattern`; instrument-list click and instrument-editor region click ->
+  `List`. Pure `resolve_audition_instrument` / `resolve_audition_volume` map the
+  source to `(instrument, volume)` (pattern: the cell at the cursor on the shown
+  order; list: the selected instrument). `current_audition()` / `audition_status()`
+  render a right-aligned status-bar label (`Audition: 02 Bass (pattern CH1)` /
+  `… (list)`). **No audio is played yet** (still needs a second stream).
+- Wavetable editor (rewritten from placeholder): editable name; Width/Height
+  (clamped 4096x1024) via the pure `resample_points` (nearest-neighbour, keeps the
+  shape on resize); interpolated freehand draw (one snapshot per stroke);
+  Steps/Lines toggle; Dec/Hex numeric row; presets sine/saw/square+duty/triangle/
+  noise/clear via the pure `preset_points` (deterministic LCG noise); quantized
+  preview beside the source. Each stroke/preset/resize/rename is one undo
+  snapshot. `resample_points`/`preset_points` are module-private and unit-tested
+  (10). Conventions: full-scale `0..=21`; sine centred at `round(21/2)=11`; saw
+  ramps `t=i/width` so the last step is `0.9*21 -> 19` (no wrapping duplicate).
+- List reordering: `Song::swap_wavetables` / `swap_samples` / `swap_instruments`
+  (+ pure `swap_index`) remap instrument sources and pattern cells so a swap keeps
+  every reference resolving; `move_{instrument,wavetable,sample}_{up,down}` in the
+  app do adjacent swaps (early return at the ends); `↑`/`↓` toolbar buttons.
+  Tests: source + pattern-cell remap, and no-op / out-of-range left untouched.
+- Each commit was verified to build + pass tests in isolation (git worktrees with
+  the shared target dir). Final: core lib 30 + UI 35 unit tests and the core
+  integration suites all green, warning-free; no `.bin`/snapshot/Cargo change;
+  player/TH3/timing/root 2 untouched. `cargo fmt` is unavailable on this machine
+  (no rustfmt) — code kept rustfmt-styled by hand.
+
 ## Not verified yet (needs the user)
 
 - **Audio was not smoke-tested here** (no desktop session). Run

@@ -121,8 +121,11 @@ now, decision 14). The model is `olitracker_core::song`; export is
   wavetable/sample; cell count for an instrument); on confirm the references are
   reindexed so the song stays consistent (`Song::{remove_wavetable,
   remove_sample, remove_instrument}`, gated by the pure `users_of_wavetable` /
-  `users_of_sample` / `cell_count_using_instrument`). Reorder is not implemented
-  yet.
+  `users_of_sample` / `cell_count_using_instrument`). Items can be **reordered**
+  with the toolbar `↑`/`↓` buttons: adjacent swaps remap every reference
+  (`Song::{swap_instruments, swap_wavetables, swap_samples}` remap instrument
+  sources and pattern cells via the pure `swap_index`) so the song keeps
+  resolving the same data (the list order is only an editor index).
 - **Not copied from Furnace:** folders/tags, macro envelopes, per-instrument
   "amiga" flags — our instrument is just a reference + a fixed volume.
 
@@ -135,8 +138,10 @@ now, decision 14). The model is `olitracker_core::song`; export is
   `0..=$F` (a **default applied when a note is entered**; it never multiplies or
   gates the cell volume — decision 1, Q3); preview = a small waveform of the
   resolved source (`quantize_wavetable` / `resolved_sample_data`, same as export)
-  plus the note under the pattern cursor. Audible single-note audition is **not
-  implemented yet** (needs a second audio stream).
+  plus the note under the pattern cursor. Clicking this editor (or the
+  instrument list) marks the instrument as the **audition source**, whose
+  resolved instrument/volume is shown in the status bar. Audible single-note
+  audition is **not implemented yet** (needs a second audio stream).
 - **Not copied from Furnace:** macros, envelopes, arpeggio tables, FM/other
   chip parameters.
 
@@ -151,12 +156,17 @@ now, decision 14). The model is `olitracker_core::song`; export is
   exported/preview `[0..=21; 256]` — nearest-neighbour width resample +
   round-half-up height rescale — and feeds both preview and export
   (decision 10).
-- **Actions:** edit `name`; edit **Width** and **Height** (defaults 256 / 21);
+- **Actions:** edit `name`; edit **Width** and **Height** (defaults 256 / 21,
+  clamped to 4096 x 1024) — a resize **resamples** the existing points
+  (nearest-neighbour via the pure `resample_points`) so the shape is kept;
   choose a numeric view (**Dec/Hex**) to inspect and enter points; freehand
-  draw; presets (sine, saw, square, tri) built via `Wavetable::standard`; WAV
-  import; preview of the quantized result for the current target. Width/height
-  edits must preserve the `points.len() == width` and `point <= height`
-  invariants (`Wavetable::new` rejects violations).
+  **draw** with interpolation so fast strokes leave no gaps; a **Steps/Lines**
+  plot toggle; presets (sine, saw, square + duty, triangle, noise, clear) via
+  the pure `preset_points`; a **quantized preview** beside the source for the
+  current target. Each stroke / preset / resize / rename is one undo snapshot.
+  Width/height edits preserve the `points.len() == width` and `point <= height`
+  invariants (`Wavetable::new` rejects violations). WAV import is **not
+  implemented yet**.
 - **Not copied from Furnace:** chip-specific wavetable packing and the hex-only
   view — we offer both draw and an optional numeric Dec/Hex view. **FM and
   WaveTools are not in scope for now**: a wavetable is a plain point array.
@@ -237,8 +247,12 @@ default volume; **play from cursor** / **play from order start** (`Engine::with_
 (add/duplicate/delete/rename, referenced-delete confirmation, reindex-safe
 `Song::remove_*`); the **instrument editor**; the working **export popup**
 (per-target rows + atomic `.bin` write); and the **effect-column count** control
-(confirmed lossy shrink). The **wavetable** and **sample** editors are still
-placeholders. Pattern editing helpers live on the model (`Song::{row, row_mut,
+(confirmed lossy shrink). Step 8d made the **wavetable editor** fully functional
+(draw / resize with resample / presets / Dec-Hex / quantized preview), added
+list **reordering** (`↑`/`↓` with reference remap) and an **audition-source**
+readout in the status bar (the last-clicked panel decides whether the pattern
+cursor or the selected list item is the audition source). The **sample** editor
+is still a placeholder. Pattern editing helpers live on the model (`Song::{row, row_mut,
 set_pattern_length, insert_row, delete_row, add_pattern, order_pattern}`,
 `Row::is_empty`); the sounding row comes from a read-only `Engine::position()`
 shared through an `AtomicUsize` by the audio callback. There is no file-dialog

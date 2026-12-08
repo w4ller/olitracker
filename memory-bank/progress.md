@@ -247,6 +247,28 @@
         `293d978`, `658120f`, `899eefa`). Workspace builds warning-free; no
         `Cargo.toml`/`lock` change; no `.bin`/snapshot change; player/TH3/timing/
         root 2 untouched.
+- [x] UI step 8d (no new dependencies, committed per item `6371f1d`, `1ef8850`,
+      `ee998aa`): audition-source readout, full wavetable editor, list reordering.
+      - **Audition source**: `AuditionSource { Pattern, List }` + app
+        `audition_source` (default `Pattern`); pattern-grid click -> `Pattern`,
+        instrument-list / instrument-editor click -> `List`. Pure
+        `resolve_audition_instrument` / `resolve_audition_volume`;
+        `current_audition()` / `audition_status()` drive a right-aligned status-bar
+        label. No audio played yet (needs a second stream).
+      - **Wavetable editor** (from placeholder): name, Width/Height (clamped
+        4096x1024, `resample_points` keeps the shape on resize), interpolated
+        freehand draw, Steps/Lines, Dec/Hex row, presets (sine/saw/square+duty/
+        triangle/noise/clear via `preset_points`), quantized preview; one undo
+        snapshot per stroke/preset/resize/rename. 10 new tests (`resample_points`,
+        `preset_points`). Conventions: `0..=21`; sine centred at 11; saw ramps
+        `t=i/width` (last step 19, no wrap duplicate).
+      - **List reordering**: `Song::swap_wavetables` / `swap_samples` /
+        `swap_instruments` (+ `swap_index`) remap instrument sources and pattern
+        cells; app `move_*_{up,down}`; `↑`/`↓` toolbar buttons. Tests for source +
+        pattern-cell remap and no-op/out-of-range.
+      - Each commit builds + tests green in isolation (git worktrees); core 30 +
+        UI 35 unit tests and the core integration suites pass, warning-free; no
+        `.bin`/snapshot/Cargo change; player/TH3/timing/root 2 untouched.
 
 ## In progress
 
