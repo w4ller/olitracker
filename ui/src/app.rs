@@ -21,11 +21,12 @@ use cpal::{SampleFormat, StreamConfig};
 use eframe::egui;
 use olitracker_core::engine::{freq_table, Engine, Timing};
 use olitracker_core::preview::{PreviewBank, VoiceKind};
+use olitracker_core::sample_edit;
 use olitracker_core::save;
 use olitracker_core::song::{
-    quantize_wavetable, resolved_sample_data, sample_size_warning, Instrument, InstrumentSource,
-    Pattern, Row, Sample as SongSample, Song, Target, TempoMode, Wavetable, MAX_SAMPLE_LEN,
-    NOTE_PAUSE, WAVE_LEN, WAVE_MAX,
+    dequantize_levels, quantize_wavetable, resolved_sample_data, sample_size_warning, Instrument,
+    InstrumentSource, Pattern, Row, Sample as SongSample, Song, SourcePcm, Target, TempoMode,
+    Wavetable, MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_LEN, WAVE_MAX,
 };
 use olitracker_core::th3;
 use olitracker_core::wav;
@@ -109,6 +110,53 @@ pub enum EditFocus {
 pub enum AuditionSource {
     Pattern,
     List,
+}
+
+/// A sample editor operation (step 8f), applied to the selection or, when there
+/// is no selection, to the whole sample. One undo snapshot each.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SampleOp {
+    /// Keep only the selection (trim to selection).
+    Trim,
+    /// Delete the selection.
+    Cut,
+    /// Reverse the selection.
+    Reverse,
+    /// Scale the selection so its peak reaches full scale.
+    Normalize,
+    /// Scale the selection by this percentage (`100` = unchanged).
+    Gain(u16),
+    /// Subtract the selection's mean level (remove DC offset).
+    RemoveDc,
+    /// Linear fade from silence to full level over the selection.
+    FadeIn,
+    /// Linear fade from full level to silence over the selection.
+    FadeOut,
+    /// Replace the selection with silence.
+    Silence,
+}
+
+impl SampleOp {
+    /// Short button label, also used in the status bar.
+    pub fn label(self) -> String {
+        match self {
+            SampleOp::Trim => "trim".to_owned(),
+            SampleOp::Cut => "cut".to_owned(),
+            SampleOp::Reverse => "reverse".to_owned(),
+            SampleOp::Normalize => "normalize".to_owned(),
+            SampleOp::Gain(p) => format!("gain {p}%"),
+            SampleOp::RemoveDc => "remove DC".to_owned(),
+            SampleOp::FadeIn => "fade in".to_owned(),
+            SampleOp::FadeOut => "fade out".to_owned(),
+            SampleOp::Silence => "silence".to_owned(),
+        }
+    }
+
+    /// Whether the operation changes the sample length (so the selection and the
+    /// view must be reset afterwards).
+    pub fn resizes(self) -> bool {
+        matches!(self, SampleOp::Trim | SampleOp::Cut)
+    }
 }
 
 /// The pattern-cursor bits the audition resolver needs: which order, channel and
@@ -341,6 +389,22 @@ pub struct OliTrackerApp {
     /// Previous draw position of the in-progress freehand stroke `(index, value)`.
     pub wavetable_draw_prev: Option<(usize, u16)>,
 
+    // --- Sample editor view state (not song data; excluded from undo) ---
+    /// Sample plot as connected Lines (`true`) or Steps (`false`).
+    pub sample_lines: bool,
+    /// First source sample shown in the plot (horizontal scroll).
+    pub sample_view_start: usize,
+    /// Plot zoom in source samples per pixel (`0.05..=64`, clamped by the editor).
+    pub sample_zoom: f32,
+    /// Drag selection in source-sample indices; `None` means the whole sample.
+    pub sample_sel: Option<sample_edit::Selection>,
+    /// Sample the current `sample_sel` belongs to (selecting another one clears it).
+    pub sample_sel_index: usize,
+    /// Anchor of the in-progress drag selection (source index).
+    pub sample_drag_anchor: Option<usize>,
+    /// Gain applied by the sample editor's gain button, in percent (`1..=800`).
+    pub sample_gain: u16,
+
     // --- Pattern / orders editing state ---
     /// Which window gets keyboard editing input.
     pub focus: EditFocus,
@@ -412,6 +476,13 @@ impl Default for OliTrackerApp {
             wavetable_hex: true,
             wavetable_duty: 50,
             wavetable_draw_prev: None,
+            sample_lines: false,
+            sample_view_start: 0,
+            sample_zoom: 1.0,
+            sample_sel: None,
+            sample_sel_index: 0,
+            sample_drag_anchor: None,
+            sample_gain: 100,
             focus: EditFocus::Pattern,
             cursor: PatternCursor::default(),
             anchor: None,
@@ -634,6 +705,10 @@ impl OliTrackerApp {
         self.confirm = None;
         // A replaced song must not leave an audition voice droning on.
         self.silence_preview();
+        // The sample editor's selection/view belong to the old sample list.
+        self.sample_sel = None;
+        self.sample_drag_anchor = None;
+        self.sample_view_start = 0;
     }
 
     /// Number of fields per channel: note, instrument, volume, then a kind/param
@@ -1855,6 +1930,139 @@ impl OliTrackerApp {
         let _ = self.trigger_preview(data, kind, note, volume, ticks);
     }
 
+    // --- Sample editing (sample editor, step 8f) ---------------------------
+
+    /// DAC PCM rate the selected sample's resolved bytes are stepped at for the
+    /// current target (the same rate the exporter quantizes with).
+    pub fn sample_target_rate(&self) -> u32 {
+        Timing::for_target(self.song.target).pcm_tick_rate()
+    }
+
+    /// The selected sample's editable source samples, converting a legacy sample
+    /// (`source == None`) first. Returns `None` when nothing is selected.
+    ///
+    /// The conversion is exact ([`dequantize_levels`] is the inverse of
+    /// `quantize_sample` at the same rate), so merely opening/editing a legacy
+    /// sample never changes the exported bytes.
+    fn sample_source_samples(&self) -> Option<(Vec<i16>, u32)> {
+        let sample = self.song.samples.get(self.selection.sample)?;
+        let level_max = self.song.target.profile().per_channel_max;
+        Some(match &sample.source {
+            Some(src) => (src.samples.clone(), src.rate_hz),
+            None => (
+                dequantize_levels(&sample.data, level_max),
+                self.sample_target_rate(),
+            ),
+        })
+    }
+
+    /// Apply `op` to the selection (or the whole sample) of the selected sample.
+    ///
+    /// Works on the source resolution, pushes **one** undo snapshot, refreshes the
+    /// derived DAC cache and keeps the loop start inside the sample. Returns
+    /// whether anything changed (a no-op edit is not an undo step).
+    pub fn apply_sample_op(&mut self, op: SampleOp) -> bool {
+        let Some((src, rate_hz)) = self.sample_source_samples() else {
+            return false;
+        };
+        let range = sample_edit::target_range(self.sample_sel, src.len());
+        let mut out = src.clone();
+        match op {
+            SampleOp::Trim => out = sample_edit::trim(&src, range.clone()),
+            SampleOp::Cut => out = sample_edit::cut(&src, range.clone()),
+            SampleOp::Reverse => sample_edit::reverse(&mut out, range.clone()),
+            SampleOp::Normalize => sample_edit::normalize(&mut out, range.clone()),
+            SampleOp::Gain(percent) => sample_edit::gain(&mut out, range.clone(), percent),
+            SampleOp::RemoveDc => sample_edit::remove_dc(&mut out, range.clone()),
+            SampleOp::FadeIn => sample_edit::fade_in(&mut out, range.clone()),
+            SampleOp::FadeOut => sample_edit::fade_out(&mut out, range.clone()),
+            SampleOp::Silence => sample_edit::silence(&mut out, range.clone()),
+        }
+        if out == src {
+            return false;
+        }
+
+        let profile = self.song.target.profile();
+        let rate = self.sample_target_rate();
+        let i = self.selection.sample;
+        self.push_undo();
+        let sample = &mut self.song.samples[i];
+        sample.source = Some(SourcePcm {
+            rate_hz,
+            samples: out,
+        });
+        sample.refresh_cache(&profile, rate);
+        // A resized sample invalidates the indices; an in-place edit keeps them.
+        if op.resizes() {
+            self.sample_sel = None;
+            self.sample_view_start = 0;
+        }
+        let scope = if range.len() == src.len() {
+            "whole sample".to_owned()
+        } else {
+            format!("{}..{}", range.start, range.end)
+        };
+        self.status = Some(format!("Sample {i:02X}: {} ({scope})", op.label()));
+        true
+    }
+
+    /// Set (or clear) the selected sample's forward loop start, clamped to the
+    /// resolved length. One undo snapshot; returns whether it changed.
+    pub fn set_sample_loop_start(&mut self, start: Option<u16>) -> bool {
+        let i = self.selection.sample;
+        let Some(sample) = self.song.samples.get(i) else {
+            return false;
+        };
+        let len = sample.data.len();
+        let clamped = start.filter(|s| len >= 2 && (*s as usize) < len);
+        if sample.loop_start == clamped {
+            return false;
+        }
+        self.push_undo();
+        self.song.samples[i].loop_start = clamped;
+        self.status = Some(match clamped {
+            Some(v) => format!("Sample {i:02X} loop start {v}"),
+            None => format!("Sample {i:02X} one-shot"),
+        });
+        true
+    }
+
+    /// Audition the selected **sample** (sample editor "Play note").
+    ///
+    /// Reuses the shared preview voices and plays the exact resolved bytes of the
+    /// current target, gated to ~0.5 s (a click has no key-up). The volume comes
+    /// from the first instrument pointing at this sample, so the audition matches
+    /// what the song would play; without such an instrument it plays at full
+    /// volume.
+    pub fn preview_sample_play_note(&mut self, note: u8) {
+        let i = self.selection.sample;
+        let Some(sample) = self.song.samples.get(i) else {
+            return;
+        };
+        let profile = self.song.target.profile();
+        let data = resolved_sample_data(sample, &profile, self.sample_target_rate());
+        if data.is_empty() {
+            self.status = Some(format!("Sample {i:02X} is empty (nothing to play)"));
+            return;
+        }
+        let volume = self
+            .song
+            .instruments
+            .iter()
+            .find(|ins| ins.source == InstrumentSource::Sample(i))
+            .map(|ins| ins.volume.min(15))
+            .unwrap_or(15);
+        let tick = Timing::for_target(self.song.target).tick_cycles_for(false);
+        let ticks = (500_000.0 / tick).max(1.0) as u32;
+        let _ = self.trigger_preview(
+            Arc::from(data.as_ref()),
+            VoiceKind::Sample,
+            note,
+            volume,
+            ticks,
+        );
+    }
+
     /// Open the stream if needed and start one preview voice.
     fn trigger_preview(
         &mut self,
@@ -2926,6 +3134,147 @@ mod tests {
         let dialog = app.dialog.as_ref().expect("dialog opens");
         assert!(matches!(dialog.kind, PathDialogKind::ImportWav));
         assert_eq!(dialog.path, "/tmp/", "prefilled with the project directory");
+    }
+
+    // --- Sample editing (step 8f, item 2) ----------------------------------
+
+    /// A one-sample song whose sample 0 has `samples` as source at the target
+    /// PCM rate (so source index == resolved byte index).
+    fn app_with_source_sample(samples: Vec<i16>) -> OliTrackerApp {
+        let mut app = blank();
+        let rate = app.sample_target_rate();
+        app.song.samples.push(SongSample {
+            name: "s".into(),
+            data: Vec::new(),
+            source: Some(SourcePcm {
+                rate_hz: rate,
+                samples,
+            }),
+            loop_start: None,
+        });
+        app.selection.sample = 0;
+        app
+    }
+
+    /// Resolved DAC bytes of sample 0 for the current target.
+    fn resolved(app: &OliTrackerApp) -> Vec<u8> {
+        let profile = app.song.target.profile();
+        resolved_sample_data(&app.song.samples[0], &profile, app.sample_target_rate()).into_owned()
+    }
+
+    #[test]
+    fn sample_ops_apply_to_the_selection_with_one_undo_step() {
+        let mut app = app_with_source_sample(vec![1000, 2000, 3000, 4000]);
+        app.sample_sel = Some(sample_edit::Selection::new(1, 3));
+        assert!(app.apply_sample_op(SampleOp::Gain(50)));
+        let src = app.song.samples[0].source.as_ref().unwrap();
+        assert_eq!(src.samples, vec![1000, 1000, 1500, 4000], "only 1..3 changed");
+        assert_eq!(app.undo.depth(), 1, "one snapshot per operation");
+        app.undo_edit();
+        let src = app.song.samples[0].source.as_ref().unwrap();
+        assert_eq!(src.samples, vec![1000, 2000, 3000, 4000], "undo restores");
+    }
+
+    #[test]
+    fn sample_ops_without_a_selection_use_the_whole_sample() {
+        let mut app = app_with_source_sample(vec![1000, -2000, 500]);
+        assert!(app.apply_sample_op(SampleOp::Reverse));
+        let src = app.song.samples[0].source.as_ref().unwrap();
+        assert_eq!(src.samples, vec![500, -2000, 1000]);
+        assert!(app.apply_sample_op(SampleOp::Normalize));
+        let src = app.song.samples[0].source.as_ref().unwrap();
+        assert_eq!(
+            src.samples[2], 16384,
+            "normalize scales the peak to full scale (1000 * 32767 / 2000, rounded)"
+        );
+    }
+
+    #[test]
+    fn trim_and_cut_resize_the_sample_and_clear_the_selection() {
+        let mut app = app_with_source_sample(vec![1, 2, 3, 4]);
+        app.sample_sel = Some(sample_edit::Selection::new(1, 3));
+        assert!(app.apply_sample_op(SampleOp::Trim));
+        assert_eq!(
+            app.song.samples[0].source.as_ref().unwrap().samples,
+            vec![2, 3]
+        );
+        assert_eq!(app.sample_sel, None, "a resize drops the stale selection");
+        app.sample_sel = Some(sample_edit::Selection::new(0, 1));
+        assert!(app.apply_sample_op(SampleOp::Cut));
+        assert_eq!(app.song.samples[0].source.as_ref().unwrap().samples, vec![3]);
+        // The DAC cache follows the source (same rate -> 1:1 bytes).
+        assert_eq!(app.song.samples[0].data, resolved(&app));
+    }
+
+    #[test]
+    fn sample_op_with_no_effect_is_not_an_undo_step() {
+        let mut app = app_with_source_sample(vec![100, 200]);
+        assert!(!app.apply_sample_op(SampleOp::Gain(100)), "100% changes nothing");
+        assert_eq!(app.undo.depth(), 0);
+        assert!(!app.apply_sample_op(SampleOp::Trim), "whole-sample trim is a no-op");
+        assert_eq!(app.undo.depth(), 0);
+    }
+
+    #[test]
+    fn editing_a_legacy_sample_keeps_its_exported_bytes() {
+        // No source: the DAC bytes are authoritative. Reverse must convert to a
+        // source and produce exactly the reversed original bytes.
+        let mut app = blank();
+        app.song.samples.push(SongSample {
+            name: "legacy".into(),
+            data: vec![0, 5, 11, 21],
+            source: None,
+            loop_start: None,
+        });
+        app.selection.sample = 0;
+        assert_eq!(resolved(&app), vec![0, 5, 11, 21]);
+        assert!(app.apply_sample_op(SampleOp::Reverse));
+        assert!(app.song.samples[0].source.is_some(), "converted to a source");
+        assert_eq!(resolved(&app), vec![21, 11, 5, 0], "bytes follow the edit");
+        assert_eq!(
+            app.song.samples[0].source.as_ref().unwrap().rate_hz,
+            app.sample_target_rate(),
+            "the conversion keeps a 1:1 rate so nothing is resampled"
+        );
+    }
+
+    #[test]
+    fn sample_loop_start_is_clamped_and_undoable() {
+        let mut app = app_with_source_sample(vec![0; 8]);
+        let profile = app.song.target.profile();
+        let rate = app.sample_target_rate();
+        app.song.samples[0].refresh_cache(&profile, rate);
+        assert!(app.set_sample_loop_start(Some(4)));
+        assert_eq!(app.song.samples[0].loop_start, Some(4));
+        assert_eq!(app.undo.depth(), 1);
+        assert!(
+            !app.set_sample_loop_start(Some(4)),
+            "unchanged is not an undo step"
+        );
+        // Past the end: cleared instead of stored.
+        assert!(app.set_sample_loop_start(Some(99)));
+        assert_eq!(app.song.samples[0].loop_start, None);
+        app.undo_edit();
+        assert_eq!(app.song.samples[0].loop_start, Some(4), "undo restores it");
+    }
+
+    #[test]
+    fn sample_play_note_refuses_an_empty_sample() {
+        // No audio device is needed: the guard runs before the stream is opened.
+        let mut app = blank();
+        app.song.samples.push(SongSample {
+            name: "empty".into(),
+            data: Vec::new(),
+            source: None,
+            loop_start: None,
+        });
+        app.selection.sample = 0;
+        app.preview_sample_play_note(48);
+        assert!(
+            app.status.as_deref().unwrap().contains("empty"),
+            "the status explains why nothing played: {:?}",
+            app.status
+        );
     }
 }
 

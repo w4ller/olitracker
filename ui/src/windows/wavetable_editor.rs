@@ -434,7 +434,10 @@ fn draw_points(
 }
 
 /// Paint a read-only quantized preview as a connected line (values `0..=max`).
-fn draw_values(ui: &mut egui::Ui, data: &[u8], max: u8, size: egui::Vec2) {
+///
+/// Shared with the sample editor, which previews the resolved sample bytes with
+/// the same palette.
+pub(crate) fn draw_values(ui: &mut egui::Ui, data: &[u8], max: u8, size: egui::Vec2) {
     let (rect, _resp) = ui.allocate_exact_size(size, egui::Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 2.0, egui::Color32::from_gray(24));
