@@ -374,6 +374,50 @@ import, and the same quantized path for preview and export.
   `envelope` are unit-tested (4 tests), the app-side behaviour has 7 more.
 - 179 tests green (1 ignored hardware test), warning-free; no `.bin`, snapshot,
   `Cargo.toml`/`Cargo.lock` change; player/TH3/timing/root 2 untouched.
+## Left-column rework + tabbed right panel (UI step 8g, done)
+
+Layout only: no song/model/TH3/timing change, no new dependencies, eframe 0.27,
+rustc 1.75, `Cargo.toml`/`Cargo.lock`, `.bin`, snapshots and root 2 untouched.
+
+- **Left column** (`windows/columns.rs::left`): one `SidePanel::left` (resizable,
+  default 230 px, `width_range(180..=460)`, id `left_panel`). Inside it a **nested
+  resizable `TopBottomPanel::top("orders_panel")`** draws the Orders area and owns
+  the draggable separator; the rest of the panel is the tabbed lists. Minimum
+  heights are in rows (`ORDERS_MIN_ROWS`/`LISTS_MIN_ROWS` = 8) converted with
+  `windows::text_row_height(ui)` (monospace text height + `item_spacing.y`) plus a
+  documented chrome estimate; both areas use `ScrollArea::vertical()
+  .auto_shrink([false; 2])`, so 8 rows are always fully visible. On a short window
+  the Orders area shrinks first (`max_height` = available − lists minimum).
+- **Follow** (`windows/orders.rs`): pure `ensure_visible(top, visible, target,
+  total) -> Option<usize>` returns the new top row only when the playing order is
+  outside the window (target lands on the last visible row; clamped to
+  `total - visible`), applied with `ScrollArea::vertical_scroll_offset`. The grid
+  stores its top row in `OliTrackerApp::orders_top_row` after each frame, so
+  manual scrolling is respected while the playhead is on screen.
+- **Lists** (`windows/lists.rs`): three tabs, each with its own toolbar (`+ dup
+  del ↑ ↓`, `wav` in Samples), `name:` field and scrolling list; an entry click
+  selects it, sets `audition_source = List` and switches the editor tab to the
+  matching kind.
+- **Right column** (`windows/columns.rs::right`): one `SidePanel::right` (default
+  340 px, `width_range(300..=720)`, id `right_panel`) with the tab bar + the
+  selected editor inside a `ScrollArea::vertical().auto_shrink([false; 2])`. The
+  three editors are unchanged; the wavetable editor gained the same
+  "click ⇒ `List` audition source" region check as the other two.
+- **Tabs** (`windows/tabs.rs`): `EditorTab { Instrument, Wavetable, Sample }`,
+  `Column { Lists, Editors }`, `TabState { list, editor, link }` with
+  `select_list`/`select_editor`/`set_link`/`selection`/`select` (pure, 7 tests);
+  `tab_bar()` renders the tabs plus the `☑ link tabs` checkbox (default on,
+  turning it on syncs editors ← list). All UI state: not in `.olt`, not undone.
+- **Menu**: `Window` → **`View`** with `Left column (orders + lists)`,
+  `Editors (instrument/wavetable/sample)`, `Pattern`, `Speed / transport`,
+  `Export`, `Reset layout`. `WindowVisibility` lost `orders`, `lists`,
+  `instrument_editor`, `wavetable_editor`, `sample_editor`; gained `left`,
+  `editors`. The old standalone windows are gone but nothing is lost: they are
+  the Orders split / lists tabs / editor tabs.
+- 90 UI tests + 70 core tests green (1 ignored hardware test), warning-free;
+  `cargo fmt` is *not* enforced in this repo (it was already dirty before 8g).
+
+
 
 ## Pattern key routing: hex vs note keys (done)
 

@@ -4,6 +4,69 @@ egui/eframe frontend for olitracker. Fixed Furnace-like panels (no docking for
 now, decision 14). The model is `olitracker_core::song`; export is
 `olitracker_core::th3`. `core` stays headless and std-only.
 
+## Layout (step 8g)
+
+Furnace-like three-column layout: fixed **left column**, **central pattern**,
+**right editor panel**, plus the transport bar on top and the status bar at the
+bottom. Every column is user-resizable; nothing about it is stored in the `.olt`
+file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
+
+```text
+┌ top menu: File Edit Settings View Help ────────────────────────────────────────┐
+├ transport bar (target · BPM · tempo mode · length · play) ─────────────────────┤
+│┌ left column ──────┐┌ pattern (centre, unchanged) ────────┐┌ right panel ─────┐│
+││ Orders            ││  row │ CH1 .. CHn                  ││ Instrument │Wavetable││
+││  (title, toolbar) ││  00 │ .. .. .. ..                 ││ Sample   ☑link tabs││
+││  00 01 02 03      ││  01 │ .. .. .. ..                 ││ ────────────────  ││
+││  ...  min 8 rows  ││  ...│                             ││ <the editor of   ││
+││ ══ drag separator ││     │                             ││  the selected    ││
+││ [Ins|Wav|Sample]  ││     │                             ││  item>           ││
+││  + dup del ↑ ↓    ││     │                             ││                  ││
+││  name: ______     ││     │                             ││                  ││
+││  00 Bass     min  ││     │                             ││                  ││
+││  8 rows (scroll)  ││     │                             ││                  ││
+│└───────────────────┘└───────────────────────────────────┘└──────────────────┘│
+├ status bar (cursor / alerts / audition source) ───────────────────────────────┤
+```
+
+- **Left column** — one `SidePanel::left` (resizable, default 230 px, clamped
+  180..=460 px) with two stacked areas:
+  - **TOP: Orders**, drawn in a nested resizable `TopBottomPanel` whose
+    separator is the drag handle between the two areas. Minimum height shows
+    **8 order rows** without scrolling; longer order lists scroll
+    (`ScrollArea::vertical().auto_shrink([false; 2])`). The playing-order
+    highlight and the follow behaviour are unchanged, and follow scrolls the
+    playing order back into view when it leaves the visible window
+    (`windows::orders::ensure_visible`, pure + unit-tested).
+  - **BOTTOM: tabbed lists** — one tab per list (`Instruments`, `Wavetables`,
+    `Samples`), each with its own toolbar (`+ dup del ↑ ↓`, `wav` in Samples), the
+    selected item's `name:` field and the list itself; minimum height ≈ 8 rows,
+    longer lists scroll.
+- **Right panel** — one `SidePanel::right` (resizable, default 340 px, clamped
+  300..=720 px) holding a single tabbed editor panel: `Instrument`,
+  `Wavetable`, `Sample`. Each tab is the previous editor content unchanged and
+  shows the currently selected item of the matching list.
+- **Linked tabs** — the `☑ link tabs` toggle (right panel, default **on**) keeps
+  the two tab bars in sync: picking a tab on either side switches the other.
+  Selecting an entry in a list always shows its editor tab. Tabs and the toggle
+  are UI state (`windows::tabs::TabState`, pure + unit-tested), never saved in the
+  `.olt` file.
+- **Audition source** is unchanged: a click in a list or in any editor tab makes
+  the selected list item the audition source; a click in the pattern grid makes
+  the pattern cursor the source (shown in the status bar).
+- **View menu**: `Left column (orders + lists)`, `Editors
+  (instrument/wavetable/sample)`, `Pattern`, `Speed / transport`, `Export`,
+  `Reset layout`. The old standalone *Orders*, *Lists*, *Instrument editor*,
+  *Wavetable editor* and *Sample editor* entries are gone — those areas are now
+  parts of the two columns (nothing was lost: each is a tab or a split of a
+  column).
+- **egui 0.27 notes:** there is no splitter widget, so the Orders/lists split is a
+  nested `TopBottomPanel::top(...).resizable(true).show_inside(...)` inside the
+  left `SidePanel` — its drag handle is the separator and its height lives in
+  egui's `PanelState` memory. `auto_shrink([false; 2])` on the scroll areas keeps
+  the minimum heights and the full panel width. `SidePanel::width_range` is the
+  0.27 name for the width clamp.
+
 ## Conventions
 
 - Notes are shown as musical names: `C-0`..`B-7`, `OFF` for note-off, matching the
@@ -85,20 +148,25 @@ now, decision 14). The model is `olitracker_core::song`; export is
   - *Edit:* Undo, Redo, Cut/Copy/Paste (cell and block), Select All.
   - *Settings:* shortcuts, theme, font, audio device, row highlight (added last,
     decision 15).
-  - *Window:* show/hide each window; reset layout.
+  - *View:* show/hide the left column, the right editor panel, the pattern and the
+    speed/export areas; reset layout.
   - *Help:* About, TH3 format link, variant→player matrix link.
 - **Not copied from Furnace:** file-format auto-update dialogs and the multi
   format "save as module" matrix (we have exactly one format: `.olt`).
 
 ## Orders window
 
+- **Where:** top half of the left column (step 8g), above the tabbed lists and
+  separated from them by a draggable separator; it shows at least 8 order rows and
+  scrolls beyond that.
 - **Purpose:** arrange patterns per channel per order.
 - **Data read/written:** `song.orders` — one column per channel, one pattern
   index per channel (decision 5).
 - **Actions:** add/remove/reorder orders, edit a pattern index (hex), insert a new
   pattern, play from order. Channel count comes from the target profile
   (decision 11). The order row (and its cells) currently sounding during playback
-  is highlighted green (shared `Engine::position()` playhead).
+  is highlighted green (shared `Engine::position()` playhead) and the follow
+  scrolls that order into view when it leaves the visible rows.
 - **Not copied from Furnace:** per-order tempo/name columns and multiple
   subsongs (out of scope).
 
@@ -135,6 +203,9 @@ now, decision 14). The model is `olitracker_core::song`; export is
 
 ## Instruments / Wavetables / Samples lists
 
+- **Where:** bottom half of the left column (step 8g) as three **tabs** —
+  `Instruments`, `Wavetables`, `Samples` — one list visible at a time, each with
+  its own toolbar, its `name:` field and a scrolling list (min ≈ 8 rows).
 - **Purpose:** navigate the three flat named lists (decision 2).
 - **Data read/written:** `song.instruments`, `song.wavetables`, `song.samples`
   (names only here).
@@ -155,6 +226,8 @@ now, decision 14). The model is `olitracker_core::song`; export is
 
 ## Instrument editor
 
+- **Where:** `Instrument` tab of the right editor panel (step 8g); shows the
+  selected instrument of the Instruments list.
 - **Purpose:** edit one instrument.
 - **Data read/written:** `Instrument { name, source, volume }`.
 - **Actions:** rename (`TextEdit`, undo per commit); pick source type (radio
@@ -176,6 +249,7 @@ now, decision 14). The model is `olitracker_core::song`; export is
 
 ## Wavetable editor
 
+- **Where:** `Wavetable` tab of the right editor panel (step 8g).
 - **Purpose:** edit one wavetable.
 - **Data read/written:** `Wavetable { name, width, height, points }` where each
   point is in `0..=height` and `points.len() == width`. Length (width) and
@@ -202,6 +276,7 @@ now, decision 14). The model is `olitracker_core::song`; export is
 
 ## Sample editor
 
+- **Where:** `Sample` tab of the right editor panel (step 8g).
 - **Purpose:** edit one sample at source resolution.
 - **Data read/written:** `Sample { name, data, source, loop_start }`.
   `source: Option<SourcePcm>` keeps the full-resolution mono data from WAV
@@ -277,16 +352,24 @@ The eframe frontend is split into modules (step 8a). `ui/src/main.rs` only start
 eframe; state + layout live in `app`, each panel/menu in `windows`:
 
 - `app.rs` — `OliTrackerApp` (song, selection, placeholder undo stack, audio
-  stream/error, window visibility, path dialog, status) and `update`, which
-  builds the fixed panel layout (top menu + transport, left orders/lists, right
-  editors, central pattern, bottom status) and delegates to the modules below.
-  Also holds the unchanged cpal playback helpers and the atomic `.olt` save.
-- `windows/menu.rs` — File / Edit / Settings / Window / Help + About.
+  stream/error, window visibility, path dialog, status, `tabs`, `orders_top_row`)
+  and `update`, which builds the fixed panel layout (top menu + transport, left
+  column, right editor panel, central pattern, bottom status) and delegates to the
+  modules below. Also holds the unchanged cpal playback helpers and the atomic
+  `.olt` save.
+- `windows/menu.rs` — File / Edit / Settings / View / Help + About.
 - `windows/speed.rs` — transport bar (target, BPM, tempo mode, pattern length,
   Play/Stop, "player ≈ BPM", audio-error line); unchanged from milestone 2.
-- `windows/orders.rs`, `windows/pattern.rs`, `windows/lists.rs` — main windows.
+- `windows/columns.rs` — the left column (Orders + draggable split + tabbed lists)
+  and the right tabbed editor panel; holds the minimum-height constants and the
+  row→pixel helpers (step 8g).
+- `windows/tabs.rs` — `EditorTab` / `TabState` (tab selection of both columns and
+  the *link tabs* toggle) and the shared tab-bar renderer; pure selection logic
+  with unit tests (step 8g).
+- `windows/orders.rs`, `windows/pattern.rs`, `windows/lists.rs` — main windows
+  (`orders::ensure_visible` is the unit-tested follow math).
 - `windows/instrument_editor.rs`, `windows/wavetable_editor.rs`,
-  `windows/sample_editor.rs` — the three editors.
+  `windows/sample_editor.rs` — the three editors (one per tab of the right panel).
 - `windows/export_popup.rs` — TH3 export popup.
 
 Steps after 8a fill in the editing behaviour behind these placeholders. Step 8b
@@ -313,7 +396,13 @@ by the target budget/tuning). Step 8f makes the **sample** editor real: std-only
 WAV import (`core/src/wav.rs` + pure ops in `core/src/sample_edit.rs`), a
 zoomable source plot with drag selection, trim/cut/reverse/normalize/gain/remove
 DC/fades/silence on the retained source with one undo snapshot each, loop
-toggle/start, an audition button and the quantized preview beside it. Pattern
+toggle/start, an audition button and the quantized preview beside it. Step 8g
+rebuilds the **layout only** (no model change): one resizable left `SidePanel`
+with Orders above a draggable split and the tabbed lists below, one resizable
+right `SidePanel` with the three editors as tabs, linked tab bars with an
+opt-in/out `link tabs` toggle, and a View menu of column toggles replacing the old
+standalone Orders/Lists/editor entries. The playing-order follow now scrolls the
+grid too (`orders::ensure_visible`). Pattern
 editing helpers live on the model (`Song::{row, row_mut,
 set_pattern_length, insert_row, delete_row, add_pattern, order_pattern}`,
 `Row::is_empty`); the sounding row comes from a read-only `Engine::position()`

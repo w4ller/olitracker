@@ -390,6 +390,51 @@
         input-level through `egui::Context::run`, 2 `key_auditions`). 194 tests
         green (1 ignored hardware test), warning-free; player/TH3/timing, `.bin`,
         snapshots and the Cargo files untouched.
+- [x] UI step 8g — left-column rework + tabbed right editor panel (**layout
+      only, no model/song/TH3/timing change**; no new dependencies, eframe 0.27,
+      rustc 1.75, Cargo files untouched, no `.bin`/snapshot change).
+      - **Left column** = one `SidePanel::left` (resizable, default 230 px,
+        `width_range 180..=460`): Orders on top in a **nested resizable
+        `TopBottomPanel`** (the separator between the two areas is its drag
+        handle) and the tabbed lists below. Minimum heights in **rows**
+        (`ORDERS_MIN_ROWS`/`LISTS_MIN_ROWS` = 8) converted with the real monospace
+        row height (`windows::text_row_height`) plus a documented chrome
+        estimate; both areas scroll with `ScrollArea::vertical()
+        .auto_shrink([false; 2])`. On a short window the Orders area gives way
+        until its own minimum.
+      - **Follow**: `windows::orders::ensure_visible` (pure, 6 tests) decides the
+        new top row; `OliTrackerApp::orders_top_row` remembers where the grid is
+        so a user scroll is only overridden while the playing order is off screen
+        (target lands on the last visible row, clamped to `total - visible`).
+      - **Lists tabs**: Instruments / Wavetables / Samples, each with its own
+        toolbar (`+ dup del ↑ ↓`, `wav` in Samples), the selected item's `name:`
+        field and a scrolling list. Clicking an entry selects it, sets the
+        audition source to `List` and shows the matching editor tab.
+      - **Right column** = one `SidePanel::right` (resizable, default 340 px,
+        `width_range 300..=720`) with a single tabbed panel: Instrument /
+        Wavetable / Sample, the three existing editors unchanged (content only
+        moved into tabs, scroll area `auto_shrink([false; 2])`).
+      - **Linked tabs**: `windows::tabs::TabState` (`list`, `editor`, `link`)
+        with `select_list`/`select_editor`/`set_link`, pure + 7 tests; the
+        `☑ link tabs` toggle (right tab bar, default ON) and both tab selections
+        are UI state only — never in the `.olt` file. Turning the link on syncs
+        the editors to the shown list.
+      - **Menu**: the Window menu became **View** with column toggles (`Left
+        column (orders + lists)`, `Editors (instrument/wavetable/sample)`,
+        `Pattern`, `Speed / transport`, `Export`, `Reset layout`).
+        `WindowVisibility` dropped `orders`, `lists`, `instrument_editor`,
+        `wavetable_editor`, `sample_editor` and gained `left`, `editors`. Nothing
+        was removed functionally: the five old standalone windows are now the
+        Orders split, the lists tabs and the editor tabs.
+      - **Audition source** rules unchanged; the wavetable editor gained the same
+        "click in the editor ⇒ `List`" region check the instrument/sample editors
+        already had (tabs do not change the rule).
+      - New modules `windows/columns.rs` + `windows/tabs.rs`; `windows/lists.rs`
+        and `windows/orders.rs` rewritten around them. 90 UI tests (+13) and 70
+        core tests green (1 ignored hardware test), build warning-free;
+        `tools/calibrate.py` unchanged.
+
+
 
 ## In progress
 
