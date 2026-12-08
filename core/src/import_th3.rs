@@ -1,0 +1,1475 @@
+//! TH3 (`.bin`) importer: read a released olitracker3v binary back into a
+//! [`Song`].
+//!
+//! Supports the three frozen variants (0x03, 0x04, 0x05; see
+//! docs/TH3_FORMAT.md). The importer is **read-only**: it never changes the
+//! exporter, the players or the byte layouts, and it is std-only/headless so the
+//! core keeps building without extra crates.
+//!
+//! # What survives the round trip
+//!
+//! For a binary written by [`crate::th3`] the import is byte-exact: exporting the
+//! imported song reproduces the input file. [`ImportReport::round_trip`] verifies
+//! this and reports the first differing byte (with the section that holds it) when
+//! it does not hold.
+//!
+//! The TH3 format does not store everything the model holds, and it stores some
+//! things in a state-based (RLE) form. The mapping is therefore:
+//!
+//! - **notes**: the frequency counter is inverted through the variant's frozen
+//!   frequency table, so a stored counter maps back to exactly one note;
+//! - **volumes**: the stored 22-byte block is matched against the 16 rows of
+//!   [`crate::volume::VOLUME_TABLE`];
+//! - **wavetables / samples**: imported at the DAC resolution actually stored
+//!   (256 x 21 points, 6-bit levels), one instrument per stored block/sample;
+//! - **tempo**: the stored `samples_per_row` integers are inverted through the
+//!   frozen [`crate::engine::Timing::samples_per_row_mode`] formula, event 0
+//!   becoming the song BPM and later events `0xF0` effects on channel 0;
+//! - **row layout**: `pattern_length` becomes the longest `playLength` and every
+//!   order that is shorter gets a synthesized break (`0x0D`) on a channel where
+//!   the truncation is byte-invisible;
+//! - **cells**: every RLE record start gets an explicit note (the players reset
+//!   the channel phase on each new record, so a record start *is* a retrigger)
+//!   plus the instrument/volume the record carries; rows inside a record are left
+//!   empty so they keep compressing.
+//!
+//! Anything the format cannot express is defaulted and listed in
+//! [`ImportReport::warnings`]: names, author, rows-per-beat, effect columns,
+//! instrument default volume, `TempoMode` (always [`TempoMode::Legacy`]) and the
+//! physical sample layout (offsets/gaps).
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use crate::engine::{freq_table, Timing};
+use crate::song::{
+    Effect, Instrument, InstrumentSource, Pattern, Sample, Song, Target, TempoMode, Wavetable,
+    EFFECT_BPM, EFFECT_BREAK, MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_LEN, WAVE_MAX,
+};
+use crate::volume::{VOLUME_TABLE, WAVE_VALUES};
+
+/// Record width of a 0x03/0x04 pattern record (`note`, `ins`/`sample`, `vol`,
+/// `repeat`).
+const STRIDE_4: usize = 4;
+/// Record width of a 0x05 pattern record (`note`, `repeat`).
+const STRIDE_2: usize = 2;
+/// Header length per variant.
+const HEADER_V03: usize = 14;
+const HEADER_V04: usize = 15;
+const HEADER_V05: usize = 12;
+/// `0xFF` in a 0x04 channel-2 record means "no note" (inherit / RLE-able).
+const NOTE_INHERIT: u8 = 0xFF;
+/// `0x60` in a 0x04 channel-2 record means note off (pause).
+const NOTE_OFF_CH2: u8 = 0x60;
+/// Directory sentinel for "one-shot sample, no loop".
+const NO_LOOP: u16 = 0xFFFF;
+/// Hard cap on the imported pattern length. `playLength` is a u8 (<= 255) and
+/// `repeat` bytes can cover far more rows than that in a corrupt file, so the
+/// reconstruction stops here instead of allocating an unbounded pattern.
+const MAX_IMPORT_ROWS: usize = 256;
+/// Highest BPM the tempo-table inversion scans (`Song::bpm` is a u16).
+const MAX_BPM: u16 = 65535;
+
+
+/// Result of [`import`]: the imported song plus everything the UI should tell the
+/// user about what could and could not be represented.
+#[derive(Clone, Debug)]
+pub struct Imported {
+    pub song: Song,
+    pub report: ImportReport,
+}
+
+/// Counts read straight from the binary header/sections. Useful as a cross-check
+/// against the inspector and as a compact "what did I just load" summary.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    /// Variant byte (0x03, 0x04 or 0x05).
+    pub variant: u8,
+    /// Number of orders (playback positions).
+    pub order_count: usize,
+    /// Patterns per channel.
+    pub pattern_count: [usize; 3],
+    /// Entries in the used-notes list (including note 96 = pause).
+    pub used_notes: usize,
+    /// Entries in the used-volumes list (0 for 0x05, which has no volume table).
+    pub used_volumes: usize,
+    /// Stored wavetable blocks (used instruments for 0x03/0x04, always 3 for 0x05).
+    pub wavetable_blocks: usize,
+    /// Stored PCM samples (0x04 only).
+    pub used_samples: usize,
+    /// Tempo-table events.
+    pub tempo_events: usize,
+    /// Rows per pattern after the import (the longest `playLength`).
+    pub pattern_length: usize,
+    /// `playLength` of every order, in order.
+    pub play_lengths: Vec<usize>,
+    /// File size in bytes.
+    pub file_size: usize,
+}
+
+/// Outcome of the export-after-import self-check: does re-exporting the imported
+/// song reproduce the input file byte for byte?
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoundTrip {
+    /// Re-exporting the imported song reproduces the input exactly.
+    Identical,
+    /// The first byte that differs, with the section it belongs to and both
+    /// values, so a lossy input is easy to explain (e.g. an `Exact`-mode tempo
+    /// table).
+    Diff {
+        offset: usize,
+        field: String,
+        in_file: u8,
+        reexport: u8,
+    },
+    /// The self-check could not run (the exporter refused the imported song).
+    Unreproducible(String),
+}
+
+impl RoundTrip {
+    pub fn is_identical(&self) -> bool {
+        matches!(self, RoundTrip::Identical)
+    }
+
+    /// One-line, user-facing description of the self-check result.
+    pub fn describe(&self) -> String {
+        match self {
+            RoundTrip::Identical => "re-export is byte-identical to the file".into(),
+            RoundTrip::Diff {
+                offset,
+                field,
+                in_file,
+                reexport,
+            } => format!(
+                "re-export differs at offset {offset} ({field}): file 0x{in_file:02X}, re-export 0x{reexport:02X}"
+            ),
+            RoundTrip::Unreproducible(why) => format!("re-export not verified: {why}"),
+        }
+    }
+}
+
+impl Default for RoundTrip {
+    fn default() -> Self {
+        RoundTrip::Unreproducible("self-check did not run".into())
+    }
+}
+
+/// Everything the import learned, including the bytes that could not be
+/// represented faithfully.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub summary: Summary,
+    /// Human-readable, ordered list of lossy mappings and dropped data. Empty
+    /// for a binary produced by this program from a project that only used what
+    /// the format can express.
+    pub warnings: Vec<String>,
+    pub round_trip: RoundTrip,
+}
+
+impl ImportReport {
+    pub fn has_warnings(&self) -> bool {
+        !self.warnings.is_empty()
+    }
+
+    /// Multi-line summary for the import dialog / logs.
+    pub fn text(&self) -> String {
+        let s = &self.summary;
+        let extra = if s.variant == 0x04 {
+            format!(", {} sample(s)", s.used_samples)
+        } else {
+            String::new()
+        };
+        let mut out = format!(
+            "TH3 0x{:02X}: {} order(s), {} pattern(s) ({}/{}/{}), {} note(s), {} volume(s), {} wavetable(s){}, {} tempo event(s), {} row(s)\n",
+            s.variant,
+            s.order_count,
+            s.pattern_count.iter().sum::<usize>(),
+            s.pattern_count[0],
+            s.pattern_count[1],
+            s.pattern_count[2],
+            s.used_notes,
+            s.used_volumes,
+            s.wavetable_blocks,
+            extra,
+            s.tempo_events,
+            s.pattern_length,
+        );
+        out.push_str(&format!("Self-check: {}\n", self.round_trip.describe()));
+        if self.warnings.is_empty() {
+            out.push_str("No lossy conversions.\n");
+        } else {
+            out.push_str(&format!("{} warning(s):\n", self.warnings.len()));
+            for w in &self.warnings {
+                out.push_str("  - ");
+                out.push_str(w);
+                out.push('\n');
+            }
+        }
+        out
+    }
+}
+
+/// Import a TH3 `.bin` held in memory. The song is named `imported 0xNN`; use
+/// [`import_file`] to derive the name from a path.
+pub fn import(bin: &[u8]) -> Result<Imported, String> {
+    import_named(bin, None)
+}
+
+/// Import a TH3 `.bin` from disk, naming the song after the file stem.
+pub fn import_file(path: &Path) -> Result<Imported, String> {
+    let bin =
+        std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty());
+    import_named(&bin, stem)
+}
+
+/// Shared entry point: parse, decode, build, self-check.
+fn import_named(bin: &[u8], name: Option<&str>) -> Result<Imported, String> {
+    let raw = parse(bin)?;
+    let layout = raw.layout.clone();
+    let mut warnings: Vec<String> = Vec::new();
+    let (song, summary) = build(raw, bin.len(), name, &mut warnings)?;
+    let round_trip = self_check(&song, bin, &layout);
+    Ok(Imported {
+        song,
+        report: ImportReport {
+            summary,
+            warnings,
+            round_trip,
+        },
+    })
+}
+
+/// One byte range of the input with a human-readable label, used to turn a
+/// differing offset into "wavetable block 0" and similar.
+#[derive(Clone, Debug)]
+struct Layout {
+    regions: Vec<(usize, usize, String)>,
+}
+
+impl Layout {
+    fn new() -> Self {
+        Layout {
+            regions: Vec::new(),
+        }
+    }
+
+    /// Record that `[start, end)` holds `label`.
+    fn add(&mut self, start: usize, end: usize, label: impl Into<String>) {
+        self.regions.push((start, end, label.into()));
+    }
+
+    /// Label of the region containing `offset`, or a generic description.
+    fn label(&self, offset: usize) -> String {
+        for (start, end, label) in &self.regions {
+            if offset >= *start && offset < *end {
+                return format!("{label} +{}", offset - start);
+            }
+        }
+        "beyond the last section".to_string()
+    }
+}
+
+/// Bounds-checked sequential reader over the whole file. Every failure names the
+/// variant, the section and the offsets, so a truncated file is self-explaining.
+struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    variant: u8,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(buf: &'a [u8], pos: usize, variant: u8) -> Self {
+        Cursor { buf, pos, variant }
+    }
+
+    fn err(&self, what: &str, need: usize) -> String {
+        format!(
+            "TH3 0x{:02X}: {what} is truncated (need {need} byte(s) at offset {}, file is {} byte(s))",
+            self.variant,
+            self.pos,
+            self.buf.len()
+        )
+    }
+
+    fn bytes(&mut self, n: usize, what: &str) -> Result<&'a [u8], String> {
+        let end = self.pos.checked_add(n).ok_or_else(|| self.err(what, n))?;
+        if end > self.buf.len() {
+            return Err(self.err(what, n));
+        }
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self, what: &str) -> Result<u8, String> {
+        Ok(self.bytes(1, what)?[0])
+    }
+
+    fn u16be(&mut self, what: &str) -> Result<u16, String> {
+        let b = self.bytes(2, what)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    /// Everything from the cursor to the end of the file (the 0x04 sample data
+    /// block has no declared length: it runs to EOF).
+    fn rest(&mut self) -> &'a [u8] {
+        let start = self.pos.min(self.buf.len());
+        self.pos = self.buf.len();
+        &self.buf[start..]
+    }
+}
+
+/// One RLE record as stored in the file: `(note, ins/sample, volume, repeat)`.
+/// For 0x05 the `ins`/`vol` bytes do not exist and are left at 0.
+#[derive(Clone, Copy, Debug)]
+struct Record {
+    note: u8,
+    ins: u8,
+    vol: u8,
+    /// Extra logical rows covered by this record (`0` = one row).
+    repeat: usize,
+}
+
+/// One pattern as stored: its decoded records (one per directory entry).
+#[derive(Clone, Debug)]
+struct RawPattern {
+    records: Vec<Record>,
+}
+
+/// One raw PCM sample (0x04): DAC bytes plus loop start.
+#[derive(Clone, Debug)]
+struct RawSample {
+    data: Vec<u8>,
+    loop_start: Option<u16>,
+}
+
+/// The whole file decoded into flat, variant-neutral tables. `build` turns this
+/// into a [`Song`].
+#[derive(Clone, Debug)]
+struct Raw {
+    variant: u8,
+    layout: Layout,
+    tempo: Vec<(u16, u16)>,
+    /// `(pat0, pat1, pat2, playLength)` per order.
+    orders: Vec<[u8; 4]>,
+    pat_counts: [usize; 3],
+    patterns: [Vec<RawPattern>; 3],
+    /// Frequency counters, in used-notes order.
+    note_counters: Vec<u16>,
+    /// 22-byte volume blocks, in used-volumes order.
+    volume_blocks: Vec<[u8; WAVE_VALUES]>,
+    /// 256-byte wavetable blocks (one per channel for 0x05).
+    wave_blocks: Vec<[u8; WAVE_LEN]>,
+    samples: Vec<RawSample>,
+    /// 0x04 PCM increment table (regenerated on export, only used to warn).
+    pcm_incs: Vec<u32>,
+    /// Bytes after the last known section (normally 0).
+    trailing: usize,
+}
+
+/// Parse the file into flat tables. Structural problems (bad magic, unknown
+/// variant, truncation, out-of-range offsets) are errors; everything that is
+/// merely unusual is left for `build` to warn about.
+fn parse(bin: &[u8]) -> Result<Raw, String> {
+    if bin.len() < 4 {
+        return Err(format!(
+            "TH3: file is {} byte(s), shorter than the 4-byte magic",
+            bin.len()
+        ));
+    }
+    if &bin[0..3] != b"TH3" {
+        return Err(format!(
+            "not a TH3 file (magic {:02X} {:02X} {:02X}, expected 54 48 33)",
+            bin[0], bin[1], bin[2]
+        ));
+    }
+    let variant = bin[3];
+    let (header, stride) = match variant {
+        0x03 => (HEADER_V03, STRIDE_4),
+        0x04 => (HEADER_V04, STRIDE_4),
+        0x05 => (HEADER_V05, STRIDE_2),
+        other => {
+            return Err(format!(
+                "TH3 0x{other:02X} is not supported by the importer (only 0x03/0x04/0x05)"
+            ))
+        }
+    };
+    if bin.len() < header {
+        return Err(format!(
+            "TH3 0x{variant:02X}: header is truncated (need {header} byte(s), file is {} byte(s))",
+            bin.len()
+        ));
+    }
+
+    // ---- Header ----
+    let order_count = u16::from_be_bytes([bin[4], bin[5]]) as usize;
+    let pat_counts = [bin[6] as usize, bin[7] as usize, bin[8] as usize];
+    let (note_count, vol_count, ins_count, sample_count, tempo_count) = match variant {
+        0x04 => (
+            bin[9] as usize,
+            bin[10] as usize,
+            bin[11] as usize,
+            bin[12] as usize,
+            u16::from_be_bytes([bin[13], bin[14]]) as usize,
+        ),
+        0x05 => (
+            bin[9] as usize,
+            0,
+            0,
+            0,
+            u16::from_be_bytes([bin[10], bin[11]]) as usize,
+        ),
+        _ => (
+            bin[9] as usize,
+            bin[10] as usize,
+            bin[11] as usize,
+            0,
+            u16::from_be_bytes([bin[12], bin[13]]) as usize,
+        ),
+    };
+
+    let mut layout = Layout::new();
+    layout.add(0, header, "header");
+    let mut cur = Cursor::new(bin, header, variant);
+
+    // ---- 1. Tempo table ----
+    let region = cur.pos;
+    let mut tempo = Vec::with_capacity(tempo_count);
+    for _ in 0..tempo_count {
+        let row = cur.u16be("tempo table")?;
+        let spr = cur.u16be("tempo table")?;
+        tempo.push((row, spr));
+    }
+    layout.add(region, cur.pos, "tempo table");
+
+    // ---- 2. Order table ----
+    let region = cur.pos;
+    let mut orders = Vec::with_capacity(order_count);
+    for _ in 0..order_count {
+        let p0 = cur.u8("order table")?;
+        let p1 = cur.u8("order table")?;
+        let p2 = cur.u8("order table")?;
+        let play_length = cur.u8("order table")?;
+        orders.push([p0, p1, p2, play_length]);
+    }
+    layout.add(region, cur.pos, "order table");
+
+    // ---- 3. Pattern directory ----
+    let region = cur.pos;
+    let mut dir: [Vec<(usize, usize)>; 3] = Default::default();
+    for (ch, entries) in dir.iter_mut().enumerate() {
+        for _ in 0..pat_counts[ch] {
+            let off = cur.u16be("pattern directory")? as usize;
+            let phys = cur.u8("pattern directory")? as usize;
+            entries.push((off, phys));
+        }
+    }
+    layout.add(region, cur.pos, "pattern directory");
+    let dir_end = cur.pos;
+
+    // ---- 4. Pattern data (absolute offsets from the pattern directory) ----
+    let mut patterns: [Vec<RawPattern>; 3] = Default::default();
+    let mut data_end = dir_end;
+    for (ch, entries) in dir.iter().enumerate() {
+        for (pi, &(offset, phys)) in entries.iter().enumerate() {
+            let want = phys * stride;
+            let end = offset.checked_add(want).ok_or_else(|| {
+                format!("TH3 0x{variant:02X}: channel {ch} pattern {pi} offset {offset} overflows")
+            })?;
+            if end > bin.len() {
+                return Err(format!(
+                    "TH3 0x{variant:02X}: channel {ch} pattern {pi} is truncated (needs {want} byte(s) at offset {offset}, file is {} byte(s))",
+                    bin.len()
+                ));
+            }
+            let mut records = Vec::with_capacity(phys);
+            for i in 0..phys {
+                let base = offset + i * stride;
+                records.push(Record {
+                    note: bin[base],
+                    ins: if stride == STRIDE_4 { bin[base + 1] } else { 0 },
+                    vol: if stride == STRIDE_4 { bin[base + 2] } else { 0 },
+                    repeat: bin[base + stride - 1] as usize,
+                });
+            }
+            layout.add(offset, end, format!("channel {ch} pattern {pi}"));
+            patterns[ch].push(RawPattern { records });
+            data_end = data_end.max(end);
+        }
+    }
+    let mut cur = Cursor::new(bin, data_end, variant);
+
+    // ---- 5. Wavetables (one per used instrument; always 3 for 0x05) ----
+    let wave_count = if variant == 0x05 { 3 } else { ins_count };
+    let region = cur.pos;
+    let mut wave_blocks = Vec::with_capacity(wave_count);
+    for _ in 0..wave_count {
+        let bytes = cur.bytes(WAVE_LEN, "wavetable blocks")?;
+        let mut block = [0u8; WAVE_LEN];
+        block.copy_from_slice(bytes);
+        wave_blocks.push(block);
+    }
+    layout.add(region, cur.pos, "wavetable blocks");
+
+    // ---- 6. Frequency table ----
+    let region = cur.pos;
+    let mut note_counters = Vec::with_capacity(note_count);
+    for _ in 0..note_count {
+        note_counters.push(cur.u16be("frequency table")?);
+    }
+    layout.add(region, cur.pos, "frequency table");
+
+    // ---- 7. 0x04 PCM increment table (regenerated on export) ----
+    let mut pcm_incs: Vec<u32> = Vec::new();
+    if variant == 0x04 {
+        let region = cur.pos;
+        for _ in 0..note_count {
+            let lo = cur.u16be("PCM increment table")? as u32;
+            let hi = cur.u16be("PCM increment table")? as u32;
+            pcm_incs.push((hi << 16) | lo);
+        }
+        layout.add(region, cur.pos, "PCM increment table");
+    }
+
+    // ---- 8. Volume table ----
+    let region = cur.pos;
+    let mut volume_blocks = Vec::with_capacity(vol_count);
+    for _ in 0..vol_count {
+        let bytes = cur.bytes(WAVE_VALUES, "volume table")?;
+        let mut block = [0u8; WAVE_VALUES];
+        block.copy_from_slice(bytes);
+        volume_blocks.push(block);
+    }
+    layout.add(region, cur.pos, "volume table");
+
+    // ---- 9. 0x04 sample directory + data block ----
+    let mut samples = Vec::new();
+    let trailing;
+    if variant == 0x04 && sample_count > 0 {
+        let region = cur.pos;
+        let mut entries = Vec::with_capacity(sample_count);
+        for _ in 0..sample_count {
+            let offset = cur.u16be("sample directory")? as usize;
+            let length = cur.u16be("sample directory")? as usize;
+            let loop_start = cur.u16be("sample directory")?;
+            entries.push((offset, length, loop_start));
+        }
+        layout.add(region, cur.pos, "sample directory");
+        let data_start = cur.pos;
+        let block = cur.rest();
+        let mut used_end = 0usize;
+        for (i, &(offset, length, loop_start)) in entries.iter().enumerate() {
+            let end = offset.checked_add(length).unwrap_or(usize::MAX);
+            if end > block.len() {
+                return Err(format!(
+                    "TH3 0x04: sample {i} is truncated (offset {offset} + {length} byte(s) > {} byte(s) of sample data)",
+                    block.len()
+                ));
+            }
+            used_end = used_end.max(end);
+            samples.push(RawSample {
+                data: block[offset..end].to_vec(),
+                loop_start: if loop_start == NO_LOOP {
+                    None
+                } else {
+                    Some(loop_start)
+                },
+            });
+        }
+        layout.add(data_start, data_start + used_end, "sample data");
+        trailing = block.len() - used_end;
+    } else {
+        trailing = bin.len().saturating_sub(cur.pos);
+        layout.add(cur.pos, bin.len(), "trailing bytes");
+    }
+
+    Ok(Raw {
+        variant,
+        layout,
+        tempo,
+        orders,
+        pat_counts,
+        patterns,
+        note_counters,
+        volume_blocks,
+        wave_blocks,
+        samples,
+        pcm_incs,
+        trailing,
+    })
+}
+
+/// Per-section decoders: map a stored byte back to a model value, warning once
+/// per out-of-range index.
+struct Decode {
+    variant: u8,
+    /// Note value per used-notes index.
+    notes: Vec<u8>,
+    /// Volume level per used-volumes index.
+    volumes: Vec<u8>,
+    /// Number of wavetable instruments (their index range is `0..wave_count`).
+    wave_count: usize,
+    /// Number of PCM samples; their instruments are `wave_count..+sample_count`.
+    sample_count: usize,
+    warned_notes: BTreeSet<u8>,
+    warned_volumes: BTreeSet<u8>,
+    warned_instruments: BTreeSet<u8>,
+}
+
+impl Decode {
+    fn note(&mut self, idx: u8, w: &mut Vec<String>) -> Option<u8> {
+        match self.notes.get(idx as usize) {
+            Some(&n) => Some(n),
+            None => {
+                if self.warned_notes.insert(idx) {
+                    w.push(format!(
+                        "note index {idx} is out of range (the file lists {} note(s)); the cell is left empty",
+                        self.notes.len()
+                    ));
+                }
+                None
+            }
+        }
+    }
+
+    fn volume(&mut self, idx: u8, w: &mut Vec<String>) -> Option<u8> {
+        // The exporter writes the running volume index even when the song has no
+        // volume at all (the table is then empty and `unwrap_or(0)` yields 0), so
+        // an index into an empty table is normal, not an error.
+        if self.volumes.is_empty() {
+            return None;
+        }
+        match self.volumes.get(idx as usize) {
+            Some(&v) => Some(v),
+            None => {
+                if self.warned_volumes.insert(idx) {
+                    w.push(format!(
+                        "volume index {idx} is out of range (the file lists {} volume(s)); the cell is left empty",
+                        self.volumes.len()
+                    ));
+                }
+                None
+            }
+        }
+    }
+
+    /// Global instrument index for a stored `ins` (0x03, channels 0/1 of 0x04) or
+    /// `sample` byte (0x04 channel 2, where bit 7 marks a wavetable entry).
+    fn instrument(&mut self, ch: usize, byte: u8, w: &mut Vec<String>) -> Option<u8> {
+        // Same as `volume`: with no instrument in the file the exporter still
+        // writes the running index (0), which addresses nothing.
+        if self.wave_count + self.sample_count == 0 {
+            return None;
+        }
+        let ch2 = self.variant == 0x04 && ch == 2;
+        let from_sample = ch2 && byte & 0x80 == 0;
+        let pos = if ch2 && !from_sample {
+            (byte & 0x7F) as usize
+        } else {
+            byte as usize
+        };
+        if from_sample {
+            if pos < self.sample_count {
+                return Some((self.wave_count + pos) as u8);
+            }
+        } else if pos < self.wave_count {
+            return Some(pos as u8);
+        }
+        if self.warned_instruments.insert(byte) {
+            w.push(format!(
+                "TH3 0x{:02X} channel {ch}: instrument byte 0x{byte:02X} is out of range ({} wavetable(s), {} sample(s)); the cell is left empty",
+                self.variant, self.wave_count, self.sample_count
+            ));
+        }
+        None
+    }
+}
+
+/// Turn the parsed sections into a [`Song`]. Only structurally impossible files
+/// are rejected; everything else is imported plus a warning per lossy mapping.
+fn build(
+    raw: Raw,
+    file_size: usize,
+    name: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Result<(Song, Summary), String> {
+    let variant = raw.variant;
+    let target = match variant {
+        0x03 => Target::Th3V03,
+        0x04 => Target::Th3V04,
+        _ => Target::Th3V05,
+    };
+    let banner = format!("TH3 0x{variant:02X}");
+    let timing = Timing::for_target(target);
+    let table = freq_table(target);
+
+    if raw.orders.is_empty() {
+        return Err(format!(
+            "{banner}: the file has no orders, so there is nothing to import"
+        ));
+    }
+    for (oi, order) in raw.orders.iter().enumerate() {
+        for ch in 0..3 {
+            let pid = order[ch] as usize;
+            if pid >= raw.pat_counts[ch] {
+                return Err(format!(
+                    "{banner}: order {oi} channel {ch} references pattern {pid}, but the channel stores only {} pattern(s)",
+                    raw.pat_counts[ch]
+                ));
+            }
+        }
+    }
+    let instrument_count = raw.wave_blocks.len() + raw.samples.len();
+    if instrument_count > u8::MAX as usize {
+        return Err(format!(
+            "{banner}: {instrument_count} instruments cannot be addressed with a single byte"
+        ));
+    }
+
+    // -- byte -> model value tables -----------------------------------------
+    let mut dec = Decode {
+        variant,
+        notes: Vec::new(),
+        volumes: Vec::new(),
+        wave_count: raw.wave_blocks.len(),
+        sample_count: raw.samples.len(),
+        warned_notes: BTreeSet::new(),
+        warned_volumes: BTreeSet::new(),
+        warned_instruments: BTreeSet::new(),
+    };
+    for (i, &counter) in raw.note_counters.iter().enumerate() {
+        let (note, exact) = nearest_note(counter, &table);
+        if !exact {
+            warnings.push(format!(
+                "{banner}: frequency entry {i} (counter {counter}) matches no note exactly; imported as note {note} (counter {})",
+                table[note as usize]
+            ));
+        }
+        dec.notes.push(note);
+    }
+    for (i, block) in raw.volume_blocks.iter().enumerate() {
+        let (level, exact) = nearest_volume(block);
+        if !exact {
+            warnings.push(format!(
+                "{banner}: volume block {i} matches no reference level exactly; imported as level {level}"
+            ));
+        }
+        dec.volumes.push(level);
+    }
+
+    // The 0x04 PCM increment table is derived from the note list, so a stored
+    // entry that disagrees with it cannot survive the re-export.
+    if !raw.pcm_incs.is_empty() {
+        let mut bad: Vec<String> = Vec::new();
+        for (i, &stored) in raw.pcm_incs.iter().enumerate() {
+            let note = dec.notes.get(i).copied().unwrap_or(NOTE_PAUSE);
+            let want = if note <= 95 {
+                crate::freq::pcm_increment(note)
+            } else {
+                0
+            };
+            if stored != want {
+                bad.push(format!("{i} (file 0x{stored:08X}, regenerated 0x{want:08X})"));
+            }
+        }
+        if !bad.is_empty() {
+            warnings.push(format!(
+                "{banner}: {} PCM increment entr(y/ies) disagree with the note list and are regenerated on export: {}",
+                bad.len(),
+                bad.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+
+    // -- pattern length ------------------------------------------------------
+    let mut pattern_length = raw.orders.iter().map(|o| o[3] as usize).max().unwrap_or(1);
+    for ch in 0..3 {
+        for rp in &raw.patterns[ch] {
+            let logical: usize = rp.records.iter().map(|r| r.repeat as usize + 1).sum();
+            pattern_length = pattern_length.max(logical);
+        }
+    }
+    if pattern_length > MAX_IMPORT_ROWS {
+        warnings.push(format!(
+            "{banner}: the pattern data covers {pattern_length} row(s); only the first {MAX_IMPORT_ROWS} rows are imported"
+        ));
+        pattern_length = MAX_IMPORT_ROWS;
+    }
+    let pattern_length = pattern_length.max(1);
+
+    // -- patterns ------------------------------------------------------------
+    let mut patterns: [Vec<Pattern>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut record_starts: [Vec<Vec<usize>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    // Channel 2 (0x04) row bytes, kept to rebuild record boundaries that only
+    // the compressor could have produced (see the pass below).
+    let mut ch2_bytes: Vec<Vec<(u8, u8, u8)>> = Vec::new();
+
+    for ch in 0..3 {
+        for (pi, rp) in raw.patterns[ch].iter().enumerate() {
+            let mut pat = Pattern::new(pattern_length);
+            let mut starts: Vec<usize> = Vec::new();
+            let mut triples: Vec<(u8, u8, u8)> = Vec::new();
+            let mut row = 0usize;
+            for rec in &rp.records {
+                let span = rec.repeat as usize + 1;
+                if row < pattern_length {
+                    starts.push(row);
+                    let note = match (variant, ch) {
+                        (0x04, 2) => match rec.note {
+                            NOTE_INHERIT => None,
+                            NOTE_OFF_CH2 => Some(NOTE_PAUSE),
+                            idx => dec.note(idx, warnings),
+                        },
+                        _ => dec.note(rec.note, warnings),
+                    };
+                    let instrument = if variant == 0x05 {
+                        None
+                    } else {
+                        dec.instrument(ch, rec.ins, warnings)
+                    };
+                    let volume = if variant == 0x05 {
+                        None
+                    } else {
+                        dec.volume(rec.vol, warnings)
+                    };
+                    if let Some(cell) = pat.rows.get_mut(row) {
+                        cell.note = note;
+                        cell.instrument = instrument;
+                        cell.volume = volume;
+                    }
+                }
+                for _ in 0..span {
+                    if triples.len() < pattern_length {
+                        triples.push((rec.note, rec.ins, rec.vol));
+                    }
+                }
+                row = row.saturating_add(span);
+            }
+            if ch == 2 && variant == 0x04 {
+                ch2_bytes.push(triples);
+            }
+            let played = raw
+                .orders
+                .iter()
+                .filter(|o| o[ch] as usize == pi)
+                .map(|o| o[3] as usize)
+                .max();
+            match played {
+                Some(played) => {
+                    if row != played {
+                        warnings.push(format!(
+                            "{banner}: channel {ch} pattern {pi} stores {row} row(s) but the orders play {played}; the re-export follows the orders"
+                        ));
+                    }
+                }
+                None => warnings.push(format!(
+                    "{banner}: channel {ch} pattern {pi} is not played by any order and is dropped on export"
+                )),
+            }
+            record_starts[ch].push(starts);
+            patterns[ch].push(pat);
+        }
+    }
+
+    // -- channel 2 (0x04) record boundaries ---------------------------------
+    // The compressor opens a new record where the (note, ins, vol) triple changes
+    // or where the cell carries an explicit note. On channel 2 byte 0xFF means
+    // "inherit" (no cell), so a boundary the note rule cannot explain can only
+    // exist because that cell carried an effect, i.e. a break. Rebuilding it keeps
+    // the record layout byte-identical.
+    if variant == 0x04 {
+        for (pi, triples) in ch2_bytes.iter().enumerate() {
+            let starts = &record_starts[2][pi];
+            let mut run = 0usize;
+            for r in 1..triples.len() {
+                let same = triples[r] == triples[run];
+                let explained = !same || triples[r].0 != NOTE_INHERIT;
+                if explained {
+                    run = r;
+                } else if starts.binary_search(&r).is_ok() {
+                    if let Some(cell) = patterns[2][pi].rows.get_mut(r) {
+                        if cell.primary_effect().is_none() {
+                            cell.set_effect(0, Some(Effect { kind: EFFECT_BREAK, param: 0 }));
+                        }
+                    }
+                    run = r;
+                }
+            }
+        }
+    }
+
+    // -- tempo --------------------------------------------------------------
+    // Event 0 is the song BPM; later events are 0xF0 effects on channel 0. Their
+    // row is absolute (orders played back to back), so the mapping uses the stored
+    // `playLength` values: that is what the file's own tempo table was built from.
+    let mut bpm: u16 = 120;
+    if raw.tempo.is_empty() {
+        warnings.push(format!(
+            "{banner}: the file has no tempo events; the song BPM is {bpm}"
+        ));
+    } else {
+        let (row, spr) = raw.tempo[0];
+        if row != 0 {
+            warnings.push(format!(
+                "{banner}: the first tempo event is at absolute row {row}, not 0; it is used as the song BPM"
+            ));
+        }
+        bpm = match bpm_for_spr(&timing, TempoMode::Legacy, spr) {
+            Some(b) => b,
+            None => {
+                match bpm_for_spr(&timing, TempoMode::Exact, spr) {
+                    Some(b) => {
+                        warnings.push(format!(
+                            "{banner}: {spr} samples/row only matches TempoMode::Exact ({b} BPM); imported as Legacy {b} BPM, so the tempo table differs on export"
+                        ));
+                        b
+                    }
+                    None => {
+                        let b = nearest_bpm(&timing, TempoMode::Legacy, spr);
+                        warnings.push(format!(
+                            "{banner}: {spr} samples/row matches no whole BPM; imported the nearest, {b} BPM ({} samples/row)",
+                            timing.samples_per_row_mode(b as u32, TempoMode::Legacy)
+                        ));
+                        b
+                    }
+                }
+            }
+        };
+    }
+    if raw.tempo.len() > 1 {
+        let mut starts: Vec<u32> = Vec::with_capacity(raw.orders.len() + 1);
+        let mut acc = 0u32;
+        for order in &raw.orders {
+            starts.push(acc);
+            acc = acc.saturating_add(order[3].max(1) as u32);
+        }
+        starts.push(acc);
+        for (i, &(abs, spr)) in raw.tempo.iter().enumerate().skip(1) {
+            if abs == 0 {
+                warnings.push(format!(
+                    "{banner}: tempo event {i} repeats absolute row 0, which holds the song BPM; it is dropped"
+                ));
+                continue;
+            }
+            let abs32 = abs as u32;
+            let idx = starts.partition_point(|&s| s <= abs32);
+            if idx == 0 || idx > raw.orders.len() {
+                warnings.push(format!(
+                    "{banner}: tempo event {i} at absolute row {abs} lies past the end of the song; it is dropped"
+                ));
+                continue;
+            }
+            let oi = idx - 1;
+            let row = (abs32 - starts[oi]) as usize;
+            if row >= raw.orders[oi][3].max(1) as usize {
+                warnings.push(format!(
+                    "{banner}: tempo event {i} at absolute row {abs} lies past the break of order {oi}; it is dropped"
+                ));
+                continue;
+            }
+            let value = match bpm_for_spr(&timing, TempoMode::Legacy, spr) {
+                Some(b) => b,
+                None => {
+                    let b = nearest_bpm(&timing, TempoMode::Legacy, spr);
+                    warnings.push(format!(
+                        "{banner}: {spr} samples/row (tempo event {i}) matches no whole BPM; imported the nearest, {b} BPM"
+                    ));
+                    b
+                }
+            };
+            if value > 255 {
+                warnings.push(format!(
+                    "{banner}: tempo event {i} needs {value} BPM, beyond the 0xF0 parameter range (1..=255); it is dropped"
+                ));
+                continue;
+            }
+            let pid = raw.orders[oi][0] as usize;
+            let Some(cell) = patterns[0][pid].rows.get_mut(row) else {
+                continue;
+            };
+            if cell.primary_effect().is_some() {
+                warnings.push(format!(
+                    "{banner}: tempo event {i} collides with another effect at order {oi} row {row}; it is dropped"
+                ));
+                continue;
+            }
+            cell.set_effect(0, Some(Effect { kind: EFFECT_BPM, param: value as u8 }));
+        }
+    }
+
+    // -- break placement ----------------------------------------------------
+    // An order's play length is `1 + (first row carrying a break on any
+    // channel)`, so an order shorter than the pattern needs a break at row
+    // `playLength - 1`. That is byte-neutral only on a row where a record already
+    // starts (a break on an interior row would split the record) and on a channel
+    // whose pattern is not shared with a longer order (the break would truncate
+    // that one too).
+    for oi in 0..raw.orders.len() {
+        let order = raw.orders[oi];
+        let play = order[3] as usize;
+        if play == 0 {
+            warnings.push(format!(
+                "{banner}: order {oi} stores playLength 0, which the format cannot express; the order plays at least one row"
+            ));
+            continue;
+        }
+        if play >= pattern_length {
+            continue;
+        }
+        let target = play - 1;
+        if (0..3).any(|ch| break_at(&patterns[ch][order[ch] as usize], target)) {
+            continue;
+        }
+        let mut placed = false;
+        for pass in 0..2 {
+            for ch in 0..3 {
+                let pid = order[ch] as usize;
+                if pass == 0
+                    && raw
+                        .orders
+                        .iter()
+                        .any(|o| o[ch] as usize == pid && o[3] as usize > play)
+                {
+                    continue;
+                }
+                if record_starts[ch][pid].binary_search(&target).is_err() {
+                    continue;
+                }
+                let Some(cell) = patterns[ch][pid].rows.get_mut(target) else {
+                    continue;
+                };
+                if cell.primary_effect().is_some() {
+                    continue;
+                }
+                cell.set_effect(0, Some(Effect { kind: EFFECT_BREAK, param: 0 }));
+                placed = true;
+                break;
+            }
+            if placed {
+                break;
+            }
+        }
+        if !placed {
+            warnings.push(format!(
+                "{banner}: order {oi} plays {play} row(s), but no channel has a record boundary at row {target} to carry the break; the re-export plays a different length"
+            ));
+        }
+    }
+
+    // Play length each order will actually get from the reconstructed breaks;
+    // also the absolute row layout used to place the 0xF0 tempo events.
+    let mut play_lengths: Vec<usize> = Vec::with_capacity(raw.orders.len());
+    for (oi, order) in raw.orders.iter().enumerate() {
+        let mut derived = pattern_length;
+        'rows: for r in 0..pattern_length {
+            for ch in 0..3 {
+                if break_at(&patterns[ch][order[ch] as usize], r) {
+                    derived = r + 1;
+                    break 'rows;
+                }
+            }
+        }
+        if derived != order[3] as usize {
+            warnings.push(format!(
+                "{banner}: order {oi} stores playLength {}, but the reconstructed breaks give {derived}",
+                order[3]
+            ));
+        }
+        play_lengths.push(derived);
+    }
+
+    // -- waveforms, instruments, samples ------------------------------------
+    let mut wavetables: Vec<Wavetable> = Vec::with_capacity(raw.wave_blocks.len());
+    let mut clamped = 0usize;
+    for (i, block) in raw.wave_blocks.iter().enumerate() {
+        let mut points = Vec::with_capacity(WAVE_LEN);
+        for &b in block.iter() {
+            if b > WAVE_MAX {
+                clamped += 1;
+            }
+            points.push(b.min(WAVE_MAX) as u16);
+        }
+        let wave = Wavetable::new(
+            format!("wave {i}"),
+            WAVE_LEN,
+            Wavetable::STANDARD_HEIGHT,
+            points,
+        )
+        .map_err(|e| format!("{banner}: {e}"))?;
+        wavetables.push(wave);
+    }
+    if clamped > 0 {
+        warnings.push(format!(
+            "{banner}: {clamped} waveform value(s) above the 6-bit DAC maximum {WAVE_MAX} were clamped"
+        ));
+    }
+    let mut instruments: Vec<Instrument> = (0..wavetables.len())
+        .map(|i| Instrument {
+            name: format!("ins {i}"),
+            source: InstrumentSource::Wavetable(i),
+            volume: 15,
+        })
+        .collect();
+
+    let mut samples: Vec<Sample> = Vec::with_capacity(raw.samples.len());
+    for (i, s) in raw.samples.iter().enumerate() {
+        let loop_start = match s.loop_start {
+            Some(l) if s.data.len() >= 2 && (l as usize) < s.data.len() => Some(l),
+            Some(l) => {
+                warnings.push(format!(
+                    "{banner}: sample {i} has loop start {l} outside its {} byte(s); imported as one-shot",
+                    s.data.len()
+                ));
+                None
+            }
+            None => None,
+        };
+        if s.data.len() > MAX_SAMPLE_LEN {
+            warnings.push(format!(
+                "{banner}: sample {i} is {} byte(s), more than the {MAX_SAMPLE_LEN}-byte export limit; the tail is truncated on export",
+                s.data.len()
+            ));
+        }
+        samples.push(Sample {
+            name: format!("sample {i}"),
+            data: s.data.clone(),
+            source: None,
+            loop_start,
+        });
+        instruments.push(Instrument {
+            name: format!("sample {i}"),
+            source: InstrumentSource::Sample(i),
+            volume: 15,
+        });
+    }
+    if !samples.is_empty() {
+        warnings.push(format!(
+            "{banner}: the header stores no sample rate, so the {} PCM sample(s) are imported as DAC data (`source: None`); there is no source-resolution copy to re-quantize",
+            samples.len()
+        ));
+    }
+
+    // 0x05 has no per-cell instrument: a channel plays the instrument of its
+    // first wavetable cell, falling back to the fixed 0/21 square when it has
+    // none. Point each channel at its own waveform unless it already holds the
+    // fallback, and do it on the first cell scanned for that channel (order 0,
+    // row 0) so the exporter resolves the same block.
+    if variant == 0x05 {
+        let fallback: Vec<u8> = (0..WAVE_LEN)
+            .map(|j| if j < WAVE_LEN / 2 { WAVE_MAX } else { 0 })
+            .collect();
+        for ch in 0..3 {
+            if raw
+                .wave_blocks
+                .get(ch)
+                .map(|b| b.as_slice() == fallback.as_slice())
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let pid = raw.orders[0][ch] as usize;
+            if let Some(cell) = patterns[ch].get_mut(pid).and_then(|p| p.rows.get_mut(0)) {
+                cell.instrument = Some(ch as u8);
+            }
+        }
+    }
+
+    check_references(&raw, &dec, warnings);
+
+    // -- assembly -----------------------------------------------------------
+    let mut song = Song::new(target);
+    song.name = match name {
+        Some(n) => n.to_string(),
+        None => format!("imported 0x{variant:02X}"),
+    };
+    song.author.clear();
+    song.bpm = bpm;
+    song.rows_per_beat = 4;
+    song.tempo_mode = TempoMode::Legacy;
+    song.pattern_length = pattern_length;
+    song.effect_columns = 1;
+    song.instruments = instruments;
+    song.wavetables = wavetables;
+    song.samples = samples;
+    song.patterns = patterns.into_iter().collect();
+    song.orders = raw
+        .orders
+        .iter()
+        .map(|o| [o[0], o[1], o[2]])
+        .collect();
+    if raw.trailing > 0 {
+        warnings.push(format!(
+            "{banner}: {} byte(s) after the last known section were ignored",
+            raw.trailing
+        ));
+    }
+    warnings.push(format!(
+        "{banner}: the song name, author, rows per beat (4) and per-instrument default volume (15) are not stored in the file and were defaulted"
+    ));
+
+    let summary = Summary {
+        variant,
+        order_count: raw.orders.len(),
+        pattern_count: raw.pat_counts,
+        used_notes: raw.note_counters.len(),
+        used_volumes: raw.volume_blocks.len(),
+        wavetable_blocks: raw.wave_blocks.len(),
+        used_samples: raw.samples.len(),
+        tempo_events: raw.tempo.len(),
+        pattern_length,
+        play_lengths,
+        file_size,
+    };
+    Ok((song, summary))
+}
+
+/// Is there a break effect in column 0 of `pat` at `row`?
+fn break_at(pat: &Pattern, row: usize) -> bool {
+    pat.rows
+        .get(row)
+        .and_then(|c| c.primary_effect())
+        .map(|e| e.kind)
+        == Some(EFFECT_BREAK)
+}
+
+/// Note whose frozen frequency counter is closest to `counter`; the flag is
+/// `false` when the match is not exact (a hand-edited or foreign file).
+fn nearest_note(counter: u16, table: &[u16; 97]) -> (u8, bool) {
+    let mut best = (NOTE_PAUSE, u32::MAX);
+    for (note, &c) in table.iter().enumerate() {
+        let diff = (c as i32 - counter as i32).unsigned_abs();
+        if diff == 0 {
+            return (note as u8, true);
+        }
+        if diff < best.1 {
+            best = (note as u8, diff);
+        }
+    }
+    (best.0, false)
+}
+
+/// Volume level whose 22-byte block is closest to `block` (sum of absolute
+/// differences); the flag is `false` when the match is not exact.
+fn nearest_volume(block: &[u8; WAVE_VALUES]) -> (u8, bool) {
+    let mut best = (15u8, u32::MAX);
+    for (level, row) in VOLUME_TABLE.iter().enumerate() {
+        let diff: u32 = row
+            .iter()
+            .zip(block.iter())
+            .map(|(a, b)| (*a as i32 - *b as i32).unsigned_abs())
+            .sum();
+        if diff == 0 {
+            return (level as u8, true);
+        }
+        if diff < best.1 {
+            best = (level as u8, diff);
+        }
+    }
+    (best.0, false)
+}
+
+/// Smallest BPM whose `samples_per_row` is `<= target`.
+///
+/// `samples_per_row` is non-increasing in BPM (row time falls as BPM rises, both
+/// modes round monotonically and clamp monotonically), so the map can be
+/// inverted by bisection instead of scanning all 65535 tempos.
+fn search_bpm(timing: &Timing, mode: TempoMode, target: u32) -> u16 {
+    let (mut lo, mut hi) = (1u32, MAX_BPM as u32);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if timing.samples_per_row_mode(mid, mode) <= target {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo as u16
+}
+
+/// BPM whose `samples_per_row` is exactly `spr` (the smallest one, so a clamped
+/// plateau always imports to the same BPM).
+fn bpm_for_spr(timing: &Timing, mode: TempoMode, spr: u16) -> Option<u16> {
+    let target = spr as u32;
+    let bpm = search_bpm(timing, mode, target);
+    (timing.samples_per_row_mode(bpm as u32, mode) == target).then_some(bpm)
+}
+
+/// Closest whole BPM when the exact inversion fails.
+fn nearest_bpm(timing: &Timing, mode: TempoMode, spr: u16) -> u16 {
+    let bpm = search_bpm(timing, mode, spr as u32);
+    if bpm > 1 {
+        let here = (timing.samples_per_row_mode(bpm as u32, mode) as i64 - spr as i64).abs();
+        let before =
+            (timing.samples_per_row_mode(bpm as u32 - 1, mode) as i64 - spr as i64).abs();
+        if before < here {
+            return bpm - 1;
+        }
+    }
+    bpm
+}
+
+/// Re-export the imported song and compare it byte for byte with the input.
+fn self_check(song: &Song, bin: &[u8], layout: &Layout) -> RoundTrip {
+    let reexport = match crate::th3::export(song) {
+        Ok(bytes) => bytes,
+        Err(e) => return RoundTrip::Unreproducible(e),
+    };
+    if reexport == bin {
+        return RoundTrip::Identical;
+    }
+    let mut offset = 0usize;
+    while offset < reexport.len() && offset < bin.len() && reexport[offset] == bin[offset] {
+        offset += 1;
+    }
+    let mut field = layout.label(offset);
+    if reexport.len() != bin.len() {
+        field.push_str(&format!(
+            " (re-export {} B, file {} B)",
+            reexport.len(),
+            bin.len()
+        ));
+    }
+    RoundTrip::Diff {
+        offset,
+        field,
+        in_file: bin.get(offset).copied().unwrap_or(0),
+        reexport: reexport.get(offset).copied().unwrap_or(0),
+    }
+}
+
+/// Comma-separated preview of a short list (at most 8 entries).
+fn csv(vals: &[u8]) -> String {
+    let shown: Vec<String> = vals.iter().take(8).map(|v| v.to_string()).collect();
+    shown.join(", ")
+}
+
+/// Warn about table entries that no pattern record references.
+///
+/// The exporter rebuilds every table from the cells it scans (and forces note 96
+/// and, for 0x04, volume 15), so a stored entry that no played row reaches - or a
+/// forced entry the file does not store - changes the header counts on re-export.
+/// This is an over-approximation of the scan (it reads every record, including
+/// rows past a break), so it never reports a false loss.
+fn check_references(raw: &Raw, dec: &Decode, warnings: &mut Vec<String>) {
+    let variant = raw.variant;
+    let banner = format!("TH3 0x{variant:02X}");
+    let mut notes: BTreeSet<u8> = BTreeSet::new();
+    let mut volumes: BTreeSet<u8> = BTreeSet::new();
+    let mut waves: BTreeSet<u8> = BTreeSet::new();
+    let mut samples: BTreeSet<u8> = BTreeSet::new();
+
+    for (ch, pats) in raw.patterns.iter().enumerate() {
+        for rp in pats {
+            for rec in &rp.records {
+                let note_idx = match (variant, ch) {
+                    (0x04, 2) => match rec.note {
+                        NOTE_INHERIT => continue,
+                        NOTE_OFF_CH2 => {
+                            notes.insert(NOTE_PAUSE);
+                            continue;
+                        }
+                        idx => idx,
+                    },
+                    _ => rec.note,
+                };
+                if let Some(&n) = dec.notes.get(note_idx as usize) {
+                    notes.insert(n);
+                }
+                if variant == 0x05 {
+                    continue;
+                }
+                if let Some(&v) = dec.volumes.get(rec.vol as usize) {
+                    volumes.insert(v);
+                }
+                if variant == 0x04 && ch == 2 && rec.ins & 0x80 == 0 {
+                    samples.insert(rec.ins);
+                } else {
+                    let pos = if variant == 0x04 && ch == 2 {
+                        rec.ins & 0x7F
+                    } else {
+                        rec.ins
+                    };
+                    waves.insert(pos);
+                }
+            }
+        }
+    }
+
+    // Entries the exporter always emits.
+    notes.insert(NOTE_PAUSE);
+    if variant == 0x04 {
+        volumes.insert(15);
+    } else if volumes.is_empty() {
+        volumes.insert(15);
+    }
+
+    let stored_notes: BTreeSet<u8> = dec.notes.iter().copied().collect();
+    if stored_notes.len() != dec.notes.len() {
+        warnings.push(format!(
+            "{banner}: several stored frequency entries decode to the same note, so the re-export lists fewer notes"
+        ));
+    }
+    let unused: Vec<u8> = stored_notes.difference(&notes).copied().collect();
+    if !unused.is_empty() {
+        warnings.push(format!(
+            "{banner}: note value(s) {} are stored but never played; the re-export drops them",
+            csv(&unused)
+        ));
+    }
+    let added: Vec<u8> = notes.difference(&stored_notes).copied().collect();
+    if !added.is_empty() && variant != 0x05 {
+        warnings.push(format!(
+            "{banner}: the note list does not store {} although the exporter always emits it",
+            csv(&added)
+        ));
+    }
+
+    if variant != 0x05 {
+        let stored_vols: BTreeSet<u8> = dec.volumes.iter().copied().collect();
+        let unused: Vec<u8> = stored_vols.difference(&volumes).copied().collect();
+        if !unused.is_empty() {
+            warnings.push(format!(
+                "{banner}: volume level(s) {} are stored but never played; the re-export drops them",
+                csv(&unused)
+            ));
+        }
+        let added: Vec<u8> = volumes.difference(&stored_vols).copied().collect();
+        if !added.is_empty() {
+            warnings.push(format!(
+                "{banner}: the volume table does not store level(s) {}, which the exporter adds",
+                csv(&added)
+            ));
+        }
+
+        let missing: Vec<u8> = (0..dec.wave_count as u8)
+            .filter(|p| !waves.contains(p))
+            .collect();
+        if !missing.is_empty() {
+            warnings.push(format!(
+                "{banner}: wavetable block(s) {} are stored but never played; the re-export drops them",
+                csv(&missing)
+            ));
+        }
+        if let Some(&extra) = waves.iter().find(|&&p| p as usize >= dec.wave_count) {
+            warnings.push(format!(
+                "{banner}: pattern data references wavetable {extra}, but only {} block(s) are stored",
+                dec.wave_count
+            ));
+        }
+
+        let missing: Vec<u8> = (0..dec.sample_count as u8)
+            .filter(|p| !samples.contains(p))
+            .collect();
+        if !missing.is_empty() {
+            warnings.push(format!(
+                "{banner}: PCM sample(s) {} are stored but never played on channel 2; the re-export drops them",
+                csv(&missing)
+            ));
+        }
+    }
+}
+
