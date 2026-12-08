@@ -314,6 +314,16 @@ pub struct OliTrackerApp {
     /// Whether the About window is open (Help → About).
     pub show_about: bool,
 
+    // --- Wavetable editor view state (not song data; excluded from undo) ---
+    /// Wavetable plot as connected Lines (`true`) or Steps (`false`).
+    pub wavetable_lines: bool,
+    /// Show the numeric row in hex (`true`) or decimal (`false`).
+    pub wavetable_hex: bool,
+    /// Square-preset duty cycle as a percentage (`1..=99`).
+    pub wavetable_duty: u8,
+    /// Previous draw position of the in-progress freehand stroke `(index, value)`.
+    pub wavetable_draw_prev: Option<(usize, u16)>,
+
     // --- Pattern / orders editing state ---
     /// Which window gets keyboard editing input.
     pub focus: EditFocus,
@@ -377,6 +387,10 @@ impl Default for OliTrackerApp {
             path: None,
             quit_requested: false,
             show_about: false,
+            wavetable_lines: false,
+            wavetable_hex: true,
+            wavetable_duty: 50,
+            wavetable_draw_prev: None,
             focus: EditFocus::Pattern,
             cursor: PatternCursor::default(),
             anchor: None,
