@@ -10,15 +10,16 @@
 use eframe::egui;
 use olitracker_core::song::{quantize_wavetable, Wavetable, WAVE_MAX};
 
-use crate::app::OliTrackerApp;
+use crate::app::{AuditionSource, OliTrackerApp};
 
 /// Upper bounds on editable wavetable dimensions (points are `u16`; the export
 /// stage resamples to the target's 256 slots regardless of width).
 const MAX_WT_WIDTH: usize = 4096;
 const MAX_WT_HEIGHT: u16 = 1024;
 
-/// Render the wavetable editor into the given UI (inside the right side panel).
+/// Render the wavetable editor into the given UI (inside the right editor panel).
 pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
+    let region_start = ui.cursor().min;
     ui.heading("Wavetable");
     let i = app.selection.wavetable;
     if app.song.wavetables.get(i).is_none() {
@@ -167,6 +168,20 @@ pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.monospace(row);
         });
+
+    // The wavetable editor is a "list" audition panel: a click anywhere in its
+    // drawn area makes the selected instrument the audition source (step 8g keeps
+    // the rule across the tabbed editor panel).
+    let drawn = ui.min_rect();
+    let region = egui::Rect::from_min_max(region_start, drawn.right_bottom());
+    if ui.input(|i| i.pointer.any_click())
+        && ui
+            .ctx()
+            .pointer_interact_pos()
+            .map_or(false, |p| region.contains(p))
+    {
+        app.audition_source = AuditionSource::List;
+    }
 }
 
 

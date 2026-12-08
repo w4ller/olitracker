@@ -91,17 +91,10 @@ pub fn menu_bar(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
             ui.add_enabled(false, egui::Button::new("Preferences"));
         });
 
-        ui.menu_button("Window", |ui| {
-            ui.checkbox(&mut app.windows.orders, "Orders");
+        ui.menu_button("View", |ui| {
+            ui.checkbox(&mut app.windows.left, "Left column (orders + lists)");
+            ui.checkbox(&mut app.windows.editors, "Editors (instrument/wavetable/sample)");
             ui.checkbox(&mut app.windows.pattern, "Pattern");
-            ui.checkbox(
-                &mut app.windows.lists,
-                "Lists (instruments/wavetables/samples)",
-            );
-            ui.separator();
-            ui.checkbox(&mut app.windows.instrument_editor, "Instrument editor");
-            ui.checkbox(&mut app.windows.wavetable_editor, "Wavetable editor");
-            ui.checkbox(&mut app.windows.sample_editor, "Sample editor");
             ui.separator();
             ui.checkbox(&mut app.windows.speed, "Speed / transport");
             ui.checkbox(&mut app.windows.export_popup, "Export");

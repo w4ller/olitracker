@@ -266,16 +266,16 @@ pub struct Selection {
 }
 
 
-/// Which windows are visible. All start visible so the milestone-2 layout is
-/// preserved; the Window menu toggles them and "Reset layout" turns all back on.
+/// Which window areas are visible (step 8g: the left column bundles Orders and the
+/// tabbed lists, the right column the tabbed editors, the pattern stays central).
+/// The View menu toggles them and "Reset layout" turns them all back on.
 #[derive(Clone, Copy)]
 pub struct WindowVisibility {
-    pub orders: bool,
+    /// Left column: Orders (top) above the tabbed Instruments/Wavetables/Samples.
+    pub left: bool,
+    /// Right column: the tabbed Instrument / Wavetable / Sample editor panel.
+    pub editors: bool,
     pub pattern: bool,
-    pub lists: bool,
-    pub instrument_editor: bool,
-    pub wavetable_editor: bool,
-    pub sample_editor: bool,
     pub speed: bool,
     pub export_popup: bool,
 }
@@ -283,12 +283,9 @@ pub struct WindowVisibility {
 impl Default for WindowVisibility {
     fn default() -> Self {
         WindowVisibility {
-            orders: true,
+            left: true,
+            editors: true,
             pattern: true,
-            lists: true,
-            instrument_editor: true,
-            wavetable_editor: true,
-            sample_editor: true,
             speed: true,
             export_popup: false,
         }
@@ -296,7 +293,7 @@ impl Default for WindowVisibility {
 }
 
 impl WindowVisibility {
-    /// Show every window again (Window → Reset layout).
+    /// Show every window area again (View → Reset layout).
     pub fn reset(&mut self) {
         *self = WindowVisibility::default();
         self.export_popup = false;
@@ -441,6 +438,12 @@ pub struct OliTrackerApp {
     pub export_tempo_mode: TempoMode,
     /// Which panel last received a click, deciding the audition source.
     pub audition_source: AuditionSource,
+    /// Left/right column tab selection and the *link tabs* toggle (step 8g). UI
+    /// state only: it is never saved in the `.olt` file.
+    pub tabs: crate::windows::tabs::TabState,
+    /// Topmost visible row of the Orders list, in rows. Kept so the follow logic can
+    /// tell whether the playing order is on screen (UI state, never saved).
+    pub orders_top_row: usize,
 }
 
 /// Sentinel stored in [`OliTrackerApp::playhead`] when playback is not running.
@@ -496,6 +499,8 @@ impl Default for OliTrackerApp {
             playhead: Arc::new(AtomicUsize::new(PLAYHEAD_IDLE)),
             export_tempo_mode: TempoMode::Legacy,
             audition_source: AuditionSource::Pattern,
+            tabs: crate::windows::tabs::TabState::default(),
+            orders_top_row: 0,
         }
     }
 }
@@ -2445,43 +2450,24 @@ impl OliTrackerApp {
             });
         });
 
-        // Left column: orders (top) + lists (bottom).
-        if self.windows.orders || self.windows.lists {
+        // Left column: Orders (top, min 8 rows) above the tabbed Instruments /
+        // Wavetables / Samples lists (bottom, min 8 rows). The separator between
+        // them is the draggable split of the nested panel (step 8g).
+        if self.windows.left {
             egui::SidePanel::left("left_panel")
                 .resizable(true)
                 .default_width(230.0)
-                .show(ctx, |ui| {
-                    if self.windows.orders {
-                        windows::orders::show(self, ui);
-                        ui.separator();
-                    }
-                    if self.windows.lists {
-                        windows::lists::show(self, ui);
-                    }
-                });
+                .width_range(180.0..=460.0)
+                .show(ctx, |ui| windows::columns::left(self, ui));
         }
 
-        // Right column: the three editors.
-        if self.windows.instrument_editor
-            || self.windows.wavetable_editor
-            || self.windows.sample_editor
-        {
+        // Right column: one tabbed editor panel (instrument / wavetable / sample).
+        if self.windows.editors {
             egui::SidePanel::right("right_panel")
                 .resizable(true)
-                .default_width(300.0)
-                .show(ctx, |ui| {
-                    if self.windows.instrument_editor {
-                        windows::instrument_editor::show(self, ui);
-                        ui.separator();
-                    }
-                    if self.windows.wavetable_editor {
-                        windows::wavetable_editor::show(self, ui);
-                        ui.separator();
-                    }
-                    if self.windows.sample_editor {
-                        windows::sample_editor::show(self, ui);
-                    }
-                });
+                .default_width(340.0)
+                .width_range(300.0..=720.0)
+                .show(ctx, |ui| windows::columns::right(self, ui));
         }
 
         // Central: pattern editor (stub grid). Always render a central panel; the
@@ -2490,7 +2476,7 @@ impl OliTrackerApp {
             if self.windows.pattern {
                 windows::pattern::show(self, ui);
             } else {
-                ui.weak("Pattern window hidden — enable it from the Window menu.");
+                ui.weak("Pattern window hidden — enable it from the View menu.");
             }
         });
 

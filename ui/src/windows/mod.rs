@@ -1,8 +1,10 @@
 //! Window and menu modules. Each file renders one panel/menu item; the fixed
-//! Furnace-like layout that arranges them lives in [`crate::app`].
+//! Furnace-like layout that arranges them lives in [`crate::app`] and, for the
+//! left/right columns added in step 8g, in [`columns`].
 
 use eframe::egui;
 
+pub mod columns;
 pub mod export_popup;
 pub mod instrument_editor;
 pub mod lists;
@@ -11,7 +13,15 @@ pub mod orders;
 pub mod pattern;
 pub mod sample_editor;
 pub mod speed;
+pub mod tabs;
 pub mod wavetable_editor;
+
+/// Height of one monospace text row plus the grid spacing: the row height the
+/// Orders grid and the lists use, needed to convert "N rows" minimum heights and
+/// the follow scroll offset into pixels (step 8g).
+pub(crate) fn text_row_height(ui: &egui::Ui) -> f32 {
+    ui.text_style_height(&egui::TextStyle::Monospace) + ui.spacing().item_spacing.y
+}
 
 /// Consume a key press with no modifiers. `consume_key` ignores extra Shift/Alt
 /// (see egui docs), so this also matches Shift+key; callers read the Shift state
