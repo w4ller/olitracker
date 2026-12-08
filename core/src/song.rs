@@ -900,6 +900,79 @@ impl Song {
         }
         users
     }
+
+    /// Swap wavetables `a` and `b`, remapping every instrument whose source
+    /// referenced one of them so it keeps resolving the same waveform (the list
+    /// order is only an editor index). Adjacent swaps implement move up/down.
+    /// Returns `false` for a no-op (`a == b`) or an out-of-range index, and then
+    /// the song is untouched.
+    pub fn swap_wavetables(&mut self, a: usize, b: usize) -> bool {
+        if a == b || a >= self.wavetables.len() || b >= self.wavetables.len() {
+            return false;
+        }
+        self.wavetables.swap(a, b);
+        for ins in &mut self.instruments {
+            if let InstrumentSource::Wavetable(k) = ins.source {
+                ins.source = InstrumentSource::Wavetable(swap_index(k, a, b));
+            }
+        }
+        true
+    }
+
+    /// Swap samples `a` and `b` with the same source remapping as
+    /// [`Song::swap_wavetables`]. Returns `false` for a no-op or out-of-range.
+    pub fn swap_samples(&mut self, a: usize, b: usize) -> bool {
+        if a == b || a >= self.samples.len() || b >= self.samples.len() {
+            return false;
+        }
+        self.samples.swap(a, b);
+        for ins in &mut self.instruments {
+            if let InstrumentSource::Sample(k) = ins.source {
+                ins.source = InstrumentSource::Sample(swap_index(k, a, b));
+            }
+        }
+        true
+    }
+
+    /// Swap instruments `a` and `b`, remapping every pattern cell that used one
+    /// of them so it keeps playing the same instrument data (cells reference
+    /// instruments by index, so reordering the list swaps the references).
+    /// Returns `false` for a no-op or out-of-range index.
+    pub fn swap_instruments(&mut self, a: usize, b: usize) -> bool {
+        if a == b || a >= self.instruments.len() || b >= self.instruments.len() {
+            return false;
+        }
+        self.instruments.swap(a, b);
+        // Cells store the instrument index as a `u8`; anything past 255 cannot be
+        // referenced there, so nothing to remap in that (unrealistic) case.
+        let (Ok(ra), Ok(rb)) = (u8::try_from(a), u8::try_from(b)) else {
+            return true;
+        };
+        for channel in &mut self.patterns {
+            for pattern in channel.iter_mut() {
+                for row in pattern.rows.iter_mut() {
+                    row.instrument = match row.instrument {
+                        Some(x) if x == ra => Some(rb),
+                        Some(x) if x == rb => Some(ra),
+                        other => other,
+                    };
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Remap a single index for a swap of positions `a` and `b`: `a -> b`, `b -> a`,
+/// everything else unchanged. Pure helper for the list reordering methods.
+fn swap_index(k: usize, a: usize, b: usize) -> usize {
+    if k == a {
+        b
+    } else if k == b {
+        a
+    } else {
+        k
+    }
 }
 
 #[cfg(test)]
@@ -1451,5 +1524,66 @@ mod tests {
 
         // Out-of-range removal is a no-op.
         assert_eq!(song.remove_instrument(99), 0);
+    }
+
+    #[test]
+    fn swap_wavetables_remaps_instrument_sources() {
+        let mut song = Song::new(Target::Th3V03);
+        song.wavetables.push(Wavetable::standard("w1", &square_points_vec()));
+        song.instruments.push(Instrument {
+            name: "i1".into(),
+            source: InstrumentSource::Wavetable(1),
+            volume: 10,
+        });
+        // Swap 0 and 1: instrument 0 (used 0) -> 1, instrument 1 (used 1) -> 0.
+        assert!(song.swap_wavetables(0, 1));
+        assert_eq!(song.instruments[0].source, InstrumentSource::Wavetable(1));
+        assert_eq!(song.instruments[1].source, InstrumentSource::Wavetable(0));
+        // A source pointing elsewhere is untouched, and names follow the swap.
+        assert_eq!(song.wavetables[0].name, "w1");
+        // No-ops leave the song untouched and report false.
+        assert!(!song.swap_wavetables(1, 1));
+        assert!(!song.swap_wavetables(0, 9));
+    }
+
+    #[test]
+    fn swap_samples_remaps_instrument_sources() {
+        let mut song = Song::new(Target::Th3V03);
+        for n in ["s0", "s1"] {
+            song.samples.push(Sample {
+                name: n.into(),
+                data: vec![1, 2, 3],
+                source: None,
+                loop_start: None,
+            });
+        }
+        song.instruments[0].source = InstrumentSource::Sample(0);
+        assert!(song.swap_samples(0, 1));
+        assert_eq!(song.instruments[0].source, InstrumentSource::Sample(1));
+        assert_eq!(song.samples[0].name, "s1");
+        assert!(!song.swap_samples(0, 0));
+        assert!(!song.swap_samples(5, 6));
+    }
+
+    #[test]
+    fn swap_instruments_remaps_pattern_cells() {
+        let mut song = Song::new(Target::Th3V03);
+        song.set_pattern_length(2);
+        song.instruments.push(Instrument {
+            name: "i1".into(),
+            source: InstrumentSource::Wavetable(0),
+            volume: 10,
+        });
+        // Cell 0 uses ins 0, cell 1 uses ins 1.
+        song.patterns[0][0].rows[0].instrument = Some(0);
+        song.patterns[0][0].rows[1].instrument = Some(1);
+        assert!(song.swap_instruments(0, 1));
+        // References are swapped so each cell keeps playing the same data.
+        assert_eq!(song.patterns[0][0].rows[0].instrument, Some(1));
+        assert_eq!(song.patterns[0][0].rows[1].instrument, Some(0));
+        // Instrument data followed the swap.
+        assert_eq!(song.instruments[0].name, "i1");
+        assert!(!song.swap_instruments(0, 0));
+        assert!(!song.swap_instruments(0, 9));
     }
 }

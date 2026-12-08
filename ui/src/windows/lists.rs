@@ -44,6 +44,28 @@ fn toolbar(app: &mut OliTrackerApp, ui: &mut egui::Ui, kind: ListKind) {
                 ListKind::Sample => app.delete_sample(),
             }
         }
+        if ui
+            .small_button("↑")
+            .on_hover_text("Move the selected item up (rewrites references)")
+            .clicked()
+        {
+            match kind {
+                ListKind::Instrument => app.move_instrument_up(),
+                ListKind::Wavetable => app.move_wavetable_up(),
+                ListKind::Sample => app.move_sample_up(),
+            }
+        }
+        if ui
+            .small_button("↓")
+            .on_hover_text("Move the selected item down (rewrites references)")
+            .clicked()
+        {
+            match kind {
+                ListKind::Instrument => app.move_instrument_down(),
+                ListKind::Wavetable => app.move_wavetable_down(),
+                ListKind::Sample => app.move_sample_down(),
+            }
+        }
     });
 }
 

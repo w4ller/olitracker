@@ -1350,6 +1350,76 @@ impl OliTrackerApp {
         ));
     }
 
+    // --- List reordering (move up/down, remap references) -----------------
+
+    /// Move the selected instrument one slot up, keeping the selection on it.
+    pub fn move_instrument_up(&mut self) {
+        self.move_instrument(-1);
+    }
+
+    /// Move the selected instrument one slot down, keeping the selection on it.
+    pub fn move_instrument_down(&mut self) {
+        self.move_instrument(1);
+    }
+
+    fn move_instrument(&mut self, delta: isize) {
+        let i = self.selection.instrument;
+        let Some(target) = step_index(i, delta, self.song.instruments.len()) else {
+            return;
+        };
+        self.push_undo();
+        if self.song.swap_instruments(i, target) {
+            self.selection.instrument = target;
+            self.audition_source = AuditionSource::List;
+            self.status = Some(format!("Moved instrument {i:02X} -> {target:02X}"));
+        }
+    }
+
+    /// Move the selected wavetable one slot up, keeping the selection on it.
+    pub fn move_wavetable_up(&mut self) {
+        self.move_wavetable(-1);
+    }
+
+    /// Move the selected wavetable one slot down, keeping the selection on it.
+    pub fn move_wavetable_down(&mut self) {
+        self.move_wavetable(1);
+    }
+
+    fn move_wavetable(&mut self, delta: isize) {
+        let i = self.selection.wavetable;
+        let Some(target) = step_index(i, delta, self.song.wavetables.len()) else {
+            return;
+        };
+        self.push_undo();
+        if self.song.swap_wavetables(i, target) {
+            self.selection.wavetable = target;
+            self.status = Some(format!("Moved wavetable {i:02X} -> {target:02X}"));
+        }
+    }
+
+    /// Move the selected sample one slot up, keeping the selection on it.
+    pub fn move_sample_up(&mut self) {
+        self.move_sample(-1);
+    }
+
+    /// Move the selected sample one slot down, keeping the selection on it.
+    pub fn move_sample_down(&mut self) {
+        self.move_sample(1);
+    }
+
+    fn move_sample(&mut self, delta: isize) {
+        let i = self.selection.sample;
+        let Some(target) = step_index(i, delta, self.song.samples.len()) else {
+            return;
+        };
+        self.push_undo();
+        if self.song.swap_samples(i, target) {
+            self.selection.sample = target;
+            self.status = Some(format!("Moved sample {i:02X} -> {target:02X}"));
+        }
+    }
+
+    // --- Audition source (status-bar readout, future audio preview) --------
     /// Render the confirmation dialog (if open) and run its action on "Yes".
     pub fn confirm_ui(&mut self, ctx: &egui::Context) {
         let mut take = false;
@@ -1638,6 +1708,17 @@ pub fn pattern_captures_tab(
 /// after finishing BPM, pattern-length or any other field.
 pub fn should_blur_on_key(focused: bool, enter: bool, escape: bool) -> bool {
     focused && (enter || escape)
+}
+
+/// Index `i + delta` when it stays within `0..len`, else `None`. Pure helper for
+/// the move-up/down list operations.
+fn step_index(i: usize, delta: isize, len: usize) -> Option<usize> {
+    let target = i as isize + delta;
+    if len == 0 || target < 0 || target as usize >= len {
+        None
+    } else {
+        Some(target as usize)
+    }
 }
 
 /// Cancel egui's pending Tab focus move for the current frame.
