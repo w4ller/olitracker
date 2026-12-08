@@ -67,6 +67,8 @@ Milestone 1; the workspace is green:
   engine's mono signal is written to every device channel; f32/i16/u16 output
   formats are supported, other formats surface an error in the transport bar.
   Play while playing rebuilds the stream (restart); Stop drops it.
+  *(Superseded by "Audible audition (UI step 8e)" below: there is now a single
+  persistent stream and Stop only drops the `Engine`.)*
 - `docs/EXPORT_MATRIX.md` (new, authoritative): variant 0x03→`main.asm`,
   0x04→`main_pcm_loop.asm`, 0x05→`main_simple.asm`, all MO6/TO8; frozen-variant
   rule; CoCo = future 0x06+ with a new exporter + new 6809 player reusing the
@@ -308,13 +310,43 @@ Audition-source readout, a full wavetable editor, and list reordering
   player/TH3/timing/root 2 untouched. `cargo fmt` is unavailable on this machine
   (no rustfmt) — code kept rustfmt-styled by hand.
 
+## Audible audition (UI step 8e, done)
+
+`ui/src/audio.rs` (new) holds **one persistent cpal stream** for the whole app
+lifetime, shared by the song engine and the keyboard-audition voices
+(`AudioShared { engine, voices, host_rate, tick_cycles }` in one `Mutex`, taken
+by the callback with `try_lock`; mono mix summed on the 6-bit `0..=63` budget and
+written to every channel; f32/i16/u16). It is opened lazily by `ensure_audio()`
+on the first Play *or* note key, so audition sounds while the transport is
+stopped. `app.playing` (not `stream.is_some()`) now means "playing".
+
+- Preview data is the **exporter's own bytes** (`quantize_wavetable` /
+  `resolved_sample_data` at `pcm_tick_rate()`), the increment table is
+  `engine::freq_table(target)` and the voice tick clock is
+  `Timing::for_target(..).tick_cycles_for(false)` — preview and export cannot
+  drift apart.
+- Up to 3 voices (`MAX_PREVIEW_VOICES` = one per target channel, oldest stolen);
+  note keys work with EDIT ON and OFF, events are left unconsumed so pattern note
+  entry still writes them, repeats ignored, focus loss silences held notes, Play
+  and loading a song silence the preview. Instrument editor has "Play note".
+- Idle (no engine, no active voice) writes true silence `0.0` instead of
+  `dac_to_sample(0) = -1.0`, so the always-open stream carries no DC offset.
+- Verified on the real device by capturing the monitor output: 3 gated voices on
+  notes 36/40/43 = one 360 ms burst peaking at 130/165/200 Hz (C/E/G, in tune
+  with the freq table), exact zeros at rest. 141 tests green, warning-free.
+
 ## Not verified yet (needs the user)
 
-- **Audio was not smoke-tested here** (no desktop session). Run
-  `cargo run -p olitracker-ui`, press Play: the built-in demo arpeggio should
-  loop; Stop should silence it. The default song is seeded with that arpeggio
-  (`preview_song()` in `ui/src/main.rs`) because the pattern editor does not
-  exist yet (milestone 3).
+- **Interactive audition was not smoke-tested here** (no desktop session). The
+  device path itself *is* verified: capturing the monitor output of the default
+  sink while `cargo test -p olitracker-ui -- --ignored
+  audio_device_renders_the_preview` runs shows the three notes' fundamentals.
+  Still to check by hand in `cargo run -p olitracker-ui`:
+  `Q`+`E`+`T` together give a chord (highest 3 voices), `Z`-row notes an octave
+  below; EDIT OFF still plays without writing to the pattern; START silences the
+  preview; the instrument editor's "Play note" sounds and stops by itself; losing
+  window focus stops a held drone; Play still loops the demo arpeggio
+  (`preview_song()` in `ui/src/main.rs`) and Stop silences it.
 
 ## Toolchain constraints (important)
 
@@ -352,9 +384,10 @@ The machine has rustc/cargo **1.75.0** (no rustup); both crates declare
   `docs/DECISIONS.md` #3/#6): effect columns are editor/storage only; the
   exporter and engine read only the first column until effect ID 0x06 is
   ratified.
-- Live song edits while previewing: currently the engine holds a snapshot and
-  the stream is rebuilt on Play; a command channel / `Arc<Mutex>` hot-reload is
-  postponed to milestone 3 (pattern editor).
+- Live song edits while previewing: the stream is now persistent and the mixer
+  state sits behind an `Arc<Mutex<AudioShared>>`, so swapping the engine or
+  voices takes effect immediately; a full command channel (send edits into the
+  running engine without restarting the row) is still postponed to milestone 3.
 - Song file format: decided (`docs/DECISIONS.md` #16) — hand-rolled, std-only,
   versioned text `.olt` in `core` (no serde). The earlier MessagePack/rmp-serde
   idea is dropped.

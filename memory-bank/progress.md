@@ -270,6 +270,54 @@
         UI 35 unit tests and the core integration suites pass, warning-free; no
         `.bin`/snapshot/Cargo change; player/TH3/timing/root 2 untouched.
 
+- [x] UI step 8e — audible polyphonic keyboard audition (max 3 voices), no new
+      dependencies (commits `446b128`, `f77a1fe`, `52c37ae`).
+      - **One persistent stream.** `ui/src/audio.rs` (new) owns
+        `AudioShared { engine: Option<Engine>, voices: PreviewBank, host_rate,
+        tick_cycles }` behind a single `Mutex`, shared with the callback through
+        an `Arc`; `build_stream::<T>` (f32/i16/u16) takes it with `try_lock`
+        once per buffer (never blocks, never allocates; contention repeats the
+        last sample) and sums song + preview voices on the same 6-bit budget,
+        clipped to `0..=63`. The playhead atomic is published from here.
+      - `ensure_audio()` builds the stream lazily on the first Play *or* note
+        key and keeps it alive; `start_playback_at` installs a fresh `Engine` and
+        silences the preview voices, `stop_playback` drops only the engine.
+        `app.playing` (not `stream.is_some()`) drives the repaint loop and the
+        transport's "playing" label.
+      - **No DC offset when idle:** `AudioShared::is_silent()` (no engine, no
+        active voice) makes the callback write true silence `0.0` instead of
+        `dac_to_sample(0) = -1.0` (the DAC bottom rail), which matters now that
+        the stream is open all the time. Everything that sounds still uses the
+        frozen mapping.
+      - **Preview == export bytes:** `voice_data_for()` resolves the instrument
+        through `quantize_wavetable` / `resolved_sample_data` at
+        `Timing::for_target(..).pcm_tick_rate()`, the same path the exporters use.
+        `preview_note_on` / `preview_note_off` are slot-matched to the held key;
+        `preview_play_note` gates ~0.5 s; `handle_audition_keys` maps note keys
+        (EDIT ON and OFF, key repeats ignored, events left unconsumed so note
+        entry still writes them, any window, blocked while a text field/dialog
+        has the keyboard) and silences held notes on focus loss. New/replaced
+        song and Play both silence the preview. The voice tick clock follows
+        `tick_cycles_for(false)` and the increment table `engine::freq_table(target)`.
+      - **Instrument editor:** a "Play note (C-4)" button auditions the selected
+        instrument at the cursor note, gated so it stops by itself (a click has
+        no key-up); the "audible audition not implemented yet" note is gone.
+      - Tests: core `max_voices_matches_every_target_channel_count`,
+        `wavetable_period_matches_the_freq_table`,
+        `gated_voice_lasts_its_tick_budget_at_the_host_rate`; UI
+        `mixer_sums_song_and_preview_inside_the_dac_range`,
+        `preview_sounds_with_the_transport_stopped`,
+        `idle_stream_is_true_silence`, `playhead_is_idle_while_stopped`, the four
+        audition `voice_data_for`/resolver tests, plus the `--ignored`
+        `audio_device_renders_the_preview` hardware test.
+      - Hardware check (monitor capture of the device, `parec`): three gated
+        voices on notes 36/40/43 gave a single 360 ms burst whose peaks are
+        exactly 130/165/200 Hz (+ 3rd harmonics at 395/500/595), i.e. the C/E/G
+        chord in tune with the demo's `freq_table`, and the stream returns to
+        exact zeros at rest — no DC. 141 tests green, warning-free; no `.bin`,
+        snapshot, `Cargo.toml`/`Cargo.lock` change; player/TH3/timing/root 2
+        untouched.
+
 ## In progress
 
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
