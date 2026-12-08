@@ -14,19 +14,21 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
+use cpal::{SampleFormat, StreamConfig};
 use eframe::egui;
-use olitracker_core::engine::Engine;
+use olitracker_core::engine::{freq_table, Engine, Timing};
+use olitracker_core::preview::{PreviewBank, VoiceKind};
 use olitracker_core::save;
 use olitracker_core::song::{
-    Instrument, InstrumentSource, Pattern, Row, Sample as SongSample, Song, Target, TempoMode,
-    Wavetable, NOTE_PAUSE, WAVE_LEN, WAVE_MAX,
+    quantize_wavetable, resolved_sample_data, Instrument, InstrumentSource, Pattern, Row,
+    Sample as SongSample, Song, Target, TempoMode, Wavetable, NOTE_PAUSE, WAVE_LEN, WAVE_MAX,
 };
 use olitracker_core::th3;
 
+use crate::audio::{build_stream, AudioShared};
 use crate::windows;
 
 /// Snapshot-based undo/redo (decision 13). Each entry is a full [`Song`] clone
@@ -295,8 +297,18 @@ pub struct OliTrackerApp {
     pub selection: Selection,
     /// Undo/redo stack (snapshot based, decision 13).
     pub undo: UndoStack,
-    /// Active cpal output stream; `Some` while previewing. Dropping it stops audio.
+    /// Persistent cpal output stream. It carries the song engine *and* the
+    /// keyboard-audition voices, so it stays alive across Play/Stop (dropping it
+    /// silences everything). `None` until the first Play or note key.
     pub stream: Option<cpal::Stream>,
+    /// Mixer state shared with the audio callback; `Some` once built.
+    pub audio: Option<Arc<Mutex<AudioShared>>>,
+    /// Sample rate of the open stream (0 until it is built).
+    pub host_rate: u32,
+    /// Whether the song transport is playing (the stream itself is persistent).
+    pub playing: bool,
+    /// Note keys currently holding a preview voice: `(key, note, slot)`.
+    pub held_keys: Vec<(egui::Key, u8, usize)>,
     /// Last audio error, surfaced in the transport bar.
     pub audio_error: Option<String>,
     /// Which windows are currently shown.
@@ -379,6 +391,10 @@ impl Default for OliTrackerApp {
             selection: Selection::default(),
             undo: UndoStack::default(),
             stream: None,
+            audio: None,
+            host_rate: 0,
+            playing: false,
+            held_keys: Vec::new(),
             audio_error: None,
             windows: WindowVisibility::default(),
             dialog: None,
@@ -539,6 +555,8 @@ impl OliTrackerApp {
         self.pattern_len_edit = self.song.pattern_length as u32;
         self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);
         self.confirm = None;
+        // A replaced song must not leave an audition voice droning on.
+        self.silence_preview();
     }
 
     /// Number of fields per channel: note, instrument, volume, then a kind/param
@@ -1419,7 +1437,6 @@ impl OliTrackerApp {
         }
     }
 
-    // --- Audition source (status-bar readout, future audio preview) --------
     /// Render the confirmation dialog (if open) and run its action on "Yes".
     pub fn confirm_ui(&mut self, ctx: &egui::Context) {
         let mut take = false;
@@ -1576,75 +1593,281 @@ impl OliTrackerApp {
         self.start_playback_at(self.current_order, 0);
     }
 
-    /// Snapshot the song into an `Arc` and start a looping cpal stream whose
-    /// callback owns the [`Engine`], beginning at `(start_order, start_row)`. Any
-    /// previous stream is dropped first, so pressing Play while playing simply
-    /// restarts preview at the new position.
+    /// Snapshot the song into an `Arc` and (re)start playback at
+    /// `(start_order, start_row)` on the persistent stream. Preview voices are
+    /// silenced first: the song takes over the DAC budget.
     fn start_playback_at(&mut self, start_order: usize, start_row: usize) {
-        self.stream = None;
+        let Some(shared) = self.ensure_audio() else {
+            return;
+        };
+        let engine = Engine::with_start(
+            Arc::new(self.song.clone()),
+            self.host_rate,
+            true,
+            start_order,
+            start_row,
+        );
+        if let Ok(mut guard) = shared.lock() {
+            guard.voices.release_all();
+            guard.engine = Some(engine);
+        }
+        self.held_keys.clear();
+        self.playing = true;
         self.audio_error = None;
+        self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);
+    }
+
+    /// Build the shared mixer stream once and return its state.
+    ///
+    /// Milestone 2 created the stream only while playing; audition needs sound
+    /// with the transport stopped, so the stream is persistent and both the song
+    /// engine and the preview voices live in the shared state. `None` (with
+    /// [`OliTrackerApp::audio_error`] set) when the device cannot be opened.
+    fn ensure_audio(&mut self) -> Option<Arc<Mutex<AudioShared>>> {
+        if let Some(shared) = &self.audio {
+            return Some(Arc::clone(shared));
+        }
 
         let host = cpal::default_host();
-        let device = match host.default_output_device() {
-            Some(device) => device,
-            None => {
-                self.audio_error = Some("no default audio output device".to_owned());
-                return;
-            }
+        let Some(device) = host.default_output_device() else {
+            self.audio_error = Some("no default audio output device".to_owned());
+            return None;
         };
         let supported = match device.default_output_config() {
             Ok(config) => config,
             Err(err) => {
                 self.audio_error = Some(format!("no default output config: {err}"));
-                return;
+                return None;
             }
         };
 
         let format = supported.sample_format();
-        let config = supported.config();
+        let config: StreamConfig = supported.config();
         let channels = (config.channels as usize).max(1);
-        // Run the engine at the device rate; per-variant timing constants still
-        // come from `Timing::for_target`. Start at the requested cell so
-        // "play from cursor"/"play from order start" begin where the user asked.
-        let engine = Engine::with_start(
-            Arc::new(self.song.clone()),
-            config.sample_rate.0,
-            true,
-            start_order,
-            start_row,
-        );
-        // Shared playhead the audio callback keeps up to date for the editor.
-        let playhead = Arc::clone(&self.playhead);
-        self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);
+        self.host_rate = config.sample_rate.0;
 
+        // Preview voices run on the same measured DAC tick clock as the engine
+        // (the wavetable one: 0x04's PCM loop is padded to the identical 200).
+        let timing = Timing::for_target(self.song.target);
+        let shared = Arc::new(Mutex::new(AudioShared {
+            engine: None,
+            voices: PreviewBank::with_freq_table(freq_table(self.song.target)),
+            host_rate: self.host_rate,
+            tick_cycles: timing.tick_cycles_for(false),
+        }));
+
+        let playhead = Arc::clone(&self.playhead);
         let built = match format {
-            SampleFormat::F32 => build_stream::<f32>(&device, &config, engine, channels, playhead),
-            SampleFormat::I16 => build_stream::<i16>(&device, &config, engine, channels, playhead),
-            SampleFormat::U16 => build_stream::<u16>(&device, &config, engine, channels, playhead),
+            SampleFormat::F32 => {
+                build_stream::<f32>(&device, &config, Arc::clone(&shared), channels, playhead)
+            }
+            SampleFormat::I16 => {
+                build_stream::<i16>(&device, &config, Arc::clone(&shared), channels, playhead)
+            }
+            SampleFormat::U16 => {
+                build_stream::<u16>(&device, &config, Arc::clone(&shared), channels, playhead)
+            }
             other => {
-                self.audio_error =
-                    Some(format!("unsupported output sample format {other:?} (f32/i16/u16 only)"));
-                return;
+                self.audio_error = Some(format!(
+                    "unsupported output sample format {other:?} (f32/i16/u16 only)"
+                ));
+                return None;
             }
         };
 
         match built {
             Ok(stream) => match stream.play() {
-                Ok(()) => self.stream = Some(stream),
-                Err(err) => self.audio_error = Some(format!("cannot start audio stream: {err}")),
+                Ok(()) => {
+                    self.stream = Some(stream);
+                    self.audio = Some(Arc::clone(&shared));
+                    self.audio_error = None;
+                    Some(shared)
+                }
+                Err(err) => {
+                    self.audio_error = Some(format!("cannot start audio stream: {err}"));
+                    None
+                }
             },
-            Err(err) => self.audio_error = Some(format!("cannot build audio stream: {err}")),
+            Err(err) => {
+                self.audio_error = Some(format!("cannot build audio stream: {err}"));
+                None
+            }
         }
     }
 
-    /// Stop previewing: drop the stream (tears down the callback thread).
+    /// Stop the song but keep the stream: keyboard audition keeps working while
+    /// the transport is stopped. Preview voices are silenced too.
     pub fn stop_playback(&mut self) {
-        self.stream = None;
+        if let Some(shared) = &self.audio {
+            if let Ok(mut guard) = shared.lock() {
+                guard.engine = None;
+                guard.voices.release_all();
+            }
+        }
+        self.held_keys.clear();
+        self.playing = false;
         self.audio_error = None;
         self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);
     }
 
-    // --- Audition source (status-bar readout, future audio preview) --------
+    // --- Audible audition (preview voices on the shared stream) ------------
+
+    /// Resolve `ins`'s source into the exact DAC bytes the exporter writes, plus
+    /// how the voice must step them. `None` when the source is missing.
+    ///
+    /// This is the "same resolved data as export" path: wavetables go through
+    /// [`quantize_wavetable`] at the target's frame range, samples through
+    /// [`resolved_sample_data`] at the target's PCM tick rate.
+    fn voice_data_for(&self, ins: usize) -> Option<(Arc<[u8]>, VoiceKind)> {
+        let profile = self.song.target.profile();
+        match self.song.instruments.get(ins)?.source {
+            InstrumentSource::Wavetable(idx) => {
+                let wave = self.song.wavetables.get(idx)?;
+                let quantized = quantize_wavetable(wave, &profile);
+                Some((Arc::from(quantized.as_slice()), VoiceKind::Wavetable))
+            }
+            InstrumentSource::Sample(idx) => {
+                let sample = self.song.samples.get(idx)?;
+                let rate = Timing::for_target(self.song.target).pcm_tick_rate();
+                let data = resolved_sample_data(sample, &profile, rate);
+                Some((Arc::from(data.as_ref()), VoiceKind::Sample))
+            }
+        }
+    }
+
+    /// Start a preview voice for `note` using the current audition source and
+    /// volume (the same resolver the status-bar readout uses). Returns the voice
+    /// slot so the matching key-up can release exactly this voice.
+    pub fn preview_note_on(&mut self, note: u8) -> Option<usize> {
+        let (ins, vol) = self.current_audition()?;
+        let (data, kind) = self.voice_data_for(ins)?;
+        self.trigger_preview(data, kind, note, vol, 0)
+    }
+
+    /// Audition the **selected** instrument (instrument editor "Play note"),
+    /// gated to ~0.5 s of DAC ticks so it stops by itself: a button click has no
+    /// matching key-up event.
+    pub fn preview_play_note(&mut self, note: u8) {
+        let ins = self.selection.instrument;
+        let Some(volume) = self.song.instruments.get(ins).map(|i| i.volume.min(15)) else {
+            return;
+        };
+        let Some((data, kind)) = self.voice_data_for(ins) else {
+            return;
+        };
+        let tick = Timing::for_target(self.song.target).tick_cycles_for(false);
+        let ticks = (500_000.0 / tick).max(1.0) as u32;
+        let _ = self.trigger_preview(data, kind, note, volume, ticks);
+    }
+
+    /// Open the stream if needed and start one preview voice.
+    fn trigger_preview(
+        &mut self,
+        data: Arc<[u8]>,
+        kind: VoiceKind,
+        note: u8,
+        volume: u8,
+        ticks: u32,
+    ) -> Option<usize> {
+        let shared = self.ensure_audio()?;
+        let table = freq_table(self.song.target);
+        // Keep the preview tick clock in step with the export target (its DAC
+        // clock is per variant and can change at runtime).
+        let tick = Timing::for_target(self.song.target).tick_cycles_for(false);
+        let mut guard = shared.lock().ok()?;
+        guard.tick_cycles = tick;
+        guard.voices.set_freq_table(table);
+        guard.voices.trigger_gated(data, kind, note, volume, ticks)
+    }
+
+    /// Release the voice started by a key-up.
+    pub fn preview_note_off(&mut self, slot: usize, note: u8) {
+        if let Some(shared) = &self.audio {
+            if let Ok(mut guard) = shared.lock() {
+                guard.voices.release_slot_if(slot, note);
+            }
+        }
+    }
+
+    /// Silence every preview voice and forget the held keys.
+    pub fn silence_preview(&mut self) {
+        if let Some(shared) = &self.audio {
+            if let Ok(mut guard) = shared.lock() {
+                guard.voices.release_all();
+            }
+        }
+        self.held_keys.clear();
+    }
+
+    /// Start/release preview voices for note-key down/up events.
+    ///
+    /// Works with EDIT OFF (keys play but never write) and EDIT ON (keys play
+    /// *and* the pattern editor writes them), in any window, but never while a
+    /// text field or dialog holds the keyboard. Key repeats are ignored, and the
+    /// events are **not** consumed, so pattern note entry still sees them.
+    fn handle_audition_keys(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() || self.dialog.is_some() {
+            return;
+        }
+        // A lost window focus swallows the key-ups: stop whatever is still held
+        // instead of leaving a note droning.
+        if !ctx.input(|input| input.focused) {
+            if !self.held_keys.is_empty() {
+                self.silence_preview();
+            }
+            return;
+        }
+        // Snapshot this frame's note-key events first: a `ctx.input` closure may
+        // not borrow `self`.
+        let mut pressed: Vec<egui::Key> = Vec::new();
+        let mut released: Vec<egui::Key> = Vec::new();
+        ctx.input(|input| {
+            for event in &input.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: down,
+                    repeat,
+                    ..
+                } = event
+                {
+                    if crate::windows::note_semitone(*key).is_none() {
+                        continue;
+                    }
+                    if *down {
+                        // Repeats are auto-repeat, not a new note.
+                        if !*repeat {
+                            pressed.push(*key);
+                        }
+                    } else {
+                        released.push(*key);
+                    }
+                }
+            }
+        });
+
+        for key in pressed {
+            if self.held_keys.iter().any(|(held, _, _)| *held == key) {
+                continue; // already sounding
+            }
+            let Some(semitone) = crate::windows::note_semitone(key) else {
+                continue;
+            };
+            let Some(note) = self.note_for_semitone(semitone) else {
+                continue;
+            };
+            if let Some(slot) = self.preview_note_on(note) {
+                self.held_keys.push((key, note, slot));
+            }
+        }
+        for key in released {
+            if let Some(pos) = self.held_keys.iter().position(|(held, _, _)| *held == key) {
+                let (_, note, slot) = self.held_keys.remove(pos);
+                self.preview_note_off(slot, note);
+            }
+        }
+    }
+
+    // --- Audition source (status-bar readout + keyboard notes) -------------
 
     /// The pattern cursor (order/channel/row) used to resolve the audition source.
     pub fn audition_cursor(&self) -> AuditionCursor {
@@ -1749,12 +1972,18 @@ fn absorb_tab_focus(ctx: &egui::Context) {
 
 impl eframe::App for OliTrackerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Keep redrawing while audio is playing: egui otherwise repaints only on
-        // input, which makes the playhead highlight jump. Stop requesting once the
-        // stream is dropped (Playback stopped), so an idle app stays cheap.
-        if self.stream.is_some() {
+        // Keep redrawing while the song is playing: egui otherwise repaints only
+        // on input, which makes the playhead highlight jump. The audio stream
+        // itself is persistent (keyboard audition needs it while stopped), so
+        // request repaints from `playing`, not from the stream, and an idle app
+        // stays cheap.
+        if self.playing {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
+
+        // Note keys audition (polyphonic, EDIT ON or OFF) before the windows run:
+        // the pattern editor consumes the same events afterwards to write them.
+        self.handle_audition_keys(ctx);
 
         // Keep Tab for the pattern editor while editing: it writes OFF (handled in
         // windows::pattern::handle_input) instead of moving egui keyboard focus.
@@ -1796,7 +2025,7 @@ impl eframe::App for OliTrackerApp {
         // intentionally left unassigned.
         if !ctx.wants_keyboard_input() && self.dialog.is_none() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
-                if self.stream.is_some() {
+                if self.playing {
                     self.stop_playback();
                 } else {
                     self.start_playback();
@@ -2012,43 +2241,8 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Build an output stream for a concrete sample type. The engine is mono, so its
-/// single sample is copied into every channel of each device frame.
-fn build_stream<T>(
-    device: &cpal::Device,
-    config: &StreamConfig,
-    engine: Engine,
-    channels: usize,
-    playhead: Arc<AtomicUsize>,
-) -> Result<cpal::Stream, cpal::BuildStreamError>
-where
-    T: SizedSample + FromSample<f32>,
-{
-    let mut engine = engine;
-    device.build_output_stream(
-        config,
-        move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
-            write_mono(data, channels, &mut engine);
-            // Publish the sounding row for the editor playhead highlight.
-            let (order, row) = engine.position();
-            playhead.store(pack_position(order, row), Ordering::Relaxed);
-        },
-        |err| eprintln!("olitracker: audio stream error: {err}"),
-        None,
-    )
-}
-
-fn write_mono<T>(data: &mut [T], channels: usize, engine: &mut Engine)
-where
-    T: Sample + FromSample<f32>,
-{
-    for frame in data.chunks_mut(channels) {
-        let value = T::from_sample(engine.next_sample());
-        for sample in frame.iter_mut() {
-            *sample = value;
-        }
-    }
-}
+// The output stream itself lives in [`crate::audio`]: it is shared by the song
+// engine and the keyboard-audition voices (see `OliTrackerApp::ensure_audio`).
 
 #[cfg(test)]
 mod tests {
@@ -2518,6 +2712,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn audition_voice_uses_the_export_wavetable_bytes() {
+        // The preview must render exactly the bytes the exporter writes.
+        let app = blank();
+        let (data, kind) = app.voice_data_for(0).expect("wavetable instrument");
+        assert_eq!(kind, VoiceKind::Wavetable);
+        let profile = app.song.target.profile();
+        let expected = quantize_wavetable(&app.song.wavetables[0], &profile);
+        assert_eq!(&data[..], &expected[..], "preview = exported wavetable bytes");
+    }
 
+    #[test]
+    fn audition_voice_uses_the_resolved_sample_data() {
+        let mut app = blank();
+        app.song.samples.push(SongSample {
+            name: "s".into(),
+            data: vec![5, 9, 21, 0],
+            source: None,
+            loop_start: None,
+        });
+        app.song.instruments[0].source = InstrumentSource::Sample(0);
+        let (data, kind) = app.voice_data_for(0).expect("sample instrument");
+        assert_eq!(kind, VoiceKind::Sample);
+        assert_eq!(&data[..], &[5, 9, 21, 0], "legacy data is authoritative");
+    }
+
+    #[test]
+    fn audition_voice_is_none_for_a_missing_source() {
+        let mut app = blank();
+        app.song.instruments[0].source = InstrumentSource::Wavetable(9);
+        assert!(app.voice_data_for(0).is_none(), "missing wavetable is silent");
+        assert!(app.voice_data_for(5).is_none(), "missing instrument is silent");
+    }
+
+    #[test]
+    fn audition_notes_resolve_instrument_and_volume_without_audio() {
+        // The note-on path resolves through the same audition resolver the status
+        // bar uses; only the cpal stream is device dependent.
+        let mut app = blank();
+        app.song.instruments[0].volume = 12;
+        app.audition_source = AuditionSource::List;
+        app.selection.instrument = 0;
+        assert_eq!(app.current_audition(), Some((0, 12)));
+        assert!(app.voice_data_for(0).is_some());
+    }
 }
 

@@ -96,7 +96,7 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         if ui.button("Stop").clicked() {
             app.stop_playback();
         }
-        if app.stream.is_some() {
+        if app.playing {
             ui.colored_label(egui::Color32::LIGHT_GREEN, "playing");
         }
     });

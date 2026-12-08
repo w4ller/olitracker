@@ -6,6 +6,7 @@
 //! Pattern and Orders windows editable.
 //!
 //! - `menu`: File / Edit / Settings / Window / Help
+//! - `audio`: the single persistent cpal stream (song + keyboard audition)
 //! - `speed`: transport bar (target, BPM, tempo mode, Play/Stop, pattern length)
 //! - `orders`, `pattern`: editable order grid and pattern grid
 //! - `lists`: instruments/wavetables/samples navigation (placeholder editing)
@@ -13,6 +14,7 @@
 //! - `export_popup`: TH3 export popup (placeholder)
 
 mod app;
+mod audio;
 mod windows;
 
 use eframe::egui;
