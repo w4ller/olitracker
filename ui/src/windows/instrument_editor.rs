@@ -9,7 +9,8 @@
 use eframe::egui;
 use olitracker_core::engine::Timing;
 use olitracker_core::song::{
-    quantize_wavetable, resolved_sample_data, InstrumentSource, NOTE_PAUSE, WAVE_MAX,
+    quantize_wavetable, resolved_sample_data, sample_size_warning, InstrumentSource, NOTE_PAUSE,
+    MAX_SAMPLE_LEN, WAVE_MAX,
 };
 
 use crate::app::{AuditionSource, OliTrackerApp};
@@ -167,6 +168,7 @@ pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
     });
 
     let profile = app.song.target.profile();
+    let rate = Timing::for_target(app.song.target).pcm_tick_rate();
     match app.song.instruments[i].source {
         InstrumentSource::Wavetable(idx) => {
             if let Some(wt) = app.song.wavetables.get(idx) {
@@ -178,9 +180,18 @@ pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         }
         InstrumentSource::Sample(idx) => {
             if let Some(sample) = app.song.samples.get(idx) {
-                let rate = Timing::for_target(app.song.target).pcm_tick_rate();
                 let data = resolved_sample_data(sample, &profile, rate);
                 waveform(ui, &data);
+                // The same size warning the sample editor and the export popup show.
+                if let Some(len) = sample_size_warning(sample, &profile, rate) {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        format!(
+                            "warning: sample {idx:02X} is {len} B at {rate} Hz, over the \
+                             {MAX_SAMPLE_LEN} B limit (the export truncates it)"
+                        ),
+                    );
+                }
             } else {
                 ui.weak("(sample not found)");
             }

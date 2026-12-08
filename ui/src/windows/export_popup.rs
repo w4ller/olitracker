@@ -5,8 +5,13 @@
 //! uses; it works on a clone of the song, so it never edits the project or the
 //! committed demo `.bin` files.
 
+use std::collections::BTreeSet;
+
 use eframe::egui;
-use olitracker_core::song::{InstrumentSource, Song, Target, TempoMode};
+use olitracker_core::engine::Timing;
+use olitracker_core::song::{
+    sample_size_warning, InstrumentSource, Song, Target, TempoMode, MAX_SAMPLE_LEN,
+};
 use olitracker_core::th3;
 
 use crate::app::OliTrackerApp;
@@ -115,6 +120,53 @@ fn target_row(app: &mut OliTrackerApp, ui: &mut egui::Ui, target: Target) {
             );
         }
     }
+    // Oversized samples: the exporter truncates them, so warn here as well as in
+    // the sample and instrument editors.
+    for (index, len) in oversized_used_samples(app, target) {
+        ui.colored_label(
+            egui::Color32::YELLOW,
+            format!(
+                "  warning: sample {index:02X} is {len} B, over the {} B player limit (truncated)",
+                MAX_SAMPLE_LEN
+            ),
+        );
+    }
+}
+
+/// Samples referenced by instruments used by a cell whose resolved length exceeds
+/// the player budget for `target` (`(sample index, length)`).
+///
+/// Only targets with a PCM channel export samples at all, and only *used*
+/// instruments are emitted, so this mirrors exactly what the exporter truncates.
+fn oversized_used_samples(app: &OliTrackerApp, target: Target) -> Vec<(usize, usize)> {
+    if !target.has_pcm_channel() {
+        return Vec::new();
+    }
+    let profile = target.profile();
+    let rate = Timing::for_target(target).pcm_tick_rate();
+    let mut samples = BTreeSet::new();
+    for channel in &app.song.patterns {
+        for pattern in channel {
+            for row in &pattern.rows {
+                let Some(ins) = row.instrument else {
+                    continue;
+                };
+                if let Some(InstrumentSource::Sample(s)) =
+                    app.song.instruments.get(ins as usize).map(|i| i.source)
+                {
+                    samples.insert(s);
+                }
+            }
+        }
+    }
+    samples
+        .into_iter()
+        .filter_map(|s| {
+            let sample = app.song.samples.get(s)?;
+            let len = sample_size_warning(sample, &profile, rate)?;
+            Some((s, len))
+        })
+        .collect()
 }
 
 /// Count the distinct instruments referenced by any cell, split by source type.
