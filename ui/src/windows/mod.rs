@@ -6,6 +6,7 @@ use eframe::egui;
 
 pub mod columns;
 pub mod export_popup;
+pub mod file_browser;
 pub mod instrument_editor;
 pub mod lists;
 pub mod menu;

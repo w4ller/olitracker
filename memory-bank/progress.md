@@ -434,6 +434,40 @@
         `ensure_visible`, 2 headless column smoke tests); 213 workspace tests
         green (1 ignored hardware test), build warning-free; `tools/calibrate.py`
         unchanged.
+- [x] UI step 8h — internal file browser dialog (**no new dependencies**; eframe
+      0.27, rustc 1.75, Cargo files untouched, no `.bin`/snapshot change;
+      player/TH3/timing/root 2 untouched).
+      - Replaces the three "type the whole path" text prompts (Open `.olt`, Save
+        As `.olt`, Import WAV) with one reusable `egui::Window`: modes *Open file*
+        / *Save file* / *Choose folder*, kinds `.olt` / `.wav` / `.bin`.
+      - Layout: small editable `path:` row (Enter = jump: a directory is entered,
+        a file is selected in its own folder), `Up`, `⟳` reload, `hidden` /
+        `all files` toggles plus the active filter, the scrolling entry list
+        (directories first with a trailing `/`, then files, case-insensitive
+        sort) and the error line + confirm/Cancel buttons. Click selects (Save
+        also prefills `name:`), double click opens a directory or confirms a
+        file, Enter confirms, Escape cancels; Save asks **Overwrite?** once. The
+        resolved target path is printed on the button row.
+      - The last directory is remembered **per kind**
+        (`OliTrackerApp::browser_dirs`, indexed by `FileKind::slot`) — UI state
+        only: never in the `.olt`, never undoable. A directory that disappeared
+        falls back to the project folder, then to the working directory.
+      - Export popup gained a `folder:` row (`Change…` opens the browser in
+        folder mode, `reset` restores the project folder) feeding
+        `export_dir_and_stem`; the exported file names and bytes are unchanged.
+      - Keyboard gating unchanged: `browser.is_some()` replaces `dialog.is_some()`
+        in `handle_audition_keys`, `pattern_captures_tab`, the transport keys and
+        `windows::pattern`/`windows::orders::handle_input`; closing the dialog
+        calls `surrender_focus`.
+      - Pure part in `ui/src/fs_browse.rs` (std-only, no egui): `FileKind`/`Mode`,
+        `list_dir` (filter + sort + `show_all`), `is_hidden`/`has_extension`,
+        `sort_entries`, `parent`/`join`, `initial_dir`, `save_name`; the state
+        machine (`set_dir`/`enter`/`up`/`jump`/`confirm_path`) lives in
+        `windows/file_browser.rs` and is unit-tested without egui. 18 new tests
+        (7 `fs_browse`; 6 `file_browser`, one of them a headless one-pass render
+        per mode; 5 app-level: remembered dir, open, failure, export folder);
+        231 workspace tests green (1 ignored hardware test), build warning-free;
+        `tools/calibrate.py` unchanged.
 
 
 

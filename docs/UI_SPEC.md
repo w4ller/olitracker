@@ -143,8 +143,9 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
 - **Purpose:** global actions.
 - **Data read/written:** current song, save/load paths, audio stream.
 - **Actions:**
-  - *File:* New, Open `.olt`, Save, Save As, Export (opens the Export popup),
-    Quit.
+  - *File:* New, Open `.olt`, Save, Save As, Import WAV… (Open / Save As / Import
+    all go through the internal **file browser**, see below), Export (opens the
+    Export popup), Quit.
   - *Edit:* Undo, Redo, Cut/Copy/Paste (cell and block), Select All.
   - *Settings:* shortcuts, theme, font, audio device, row highlight (added last,
     decision 15).
@@ -296,9 +297,10 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   mono or stereo (averaged down to mono), extra chunks skipped with the RIFF pad
   byte, sizes clamped. The bit depth is canonicalised to i16 in `source`; the
   file's own depth/channel count is only shown in the status line.
-- **Actions:** File → **Import WAV…** (path text field, no new dependency) or the
-  `wav` button in the Samples list — one undo snapshot, the new sample becomes
-  the selection, status reports rate/length (and the oversize warning);
+- **Actions:** File → **Import WAV…** (the internal file browser filtered to
+  `.wav`; no new dependency) or the `wav` button in the Samples list — one undo
+  snapshot, the new sample becomes the selection, status reports rate/length (and
+  the oversize warning);
   rename; **drag on the source plot** to select (click clears it — no selection
   means the whole sample); **trim / cut / reverse / normalize / gain (1–800 %) /
   remove DC / fade in / fade out / silence**, each one undo snapshot and a no-op
@@ -340,11 +342,54 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
 - **Actions:** one row per TH3 target (0x03/0x04/0x05) showing exported size and
   the warnings; a tempo-mode selector (Legacy/Exact, applied to a **clone** so
   exporting never edits the project); a summary of used wavetable/sample
-  instruments; and an **Export** button per row that writes `<project>_vXX.bin`
-  next to the project with the **same atomic writer as Save**. The committed demo
-  `.bin` files are never touched.
+  instruments; a **folder** row (`Change…` opens the internal file browser in
+  folder mode, `reset` returns to the project folder — UI state only, never in the
+  `.olt`); and an **Export** button per row that writes `<project>_vXX.bin` in that
+  folder with the **same atomic writer as Save**. The committed demo `.bin` files
+  are never touched.
 - **Not copied from Furnace:** the multi-format/streaming export queue — this is
   a single TH3 export per target with a plain summary.
+
+## File browser dialog (step 8h)
+
+- **Where:** one modal `egui::Window` shared by File → Open `.olt`, File → Save As,
+  File → Import WAV…, the Samples list `wav` button and the Export popup's folder
+  row. There is still **no file-dialog dependency**: the browser is drawn with
+  egui and only uses `std::fs`.
+- **Purpose:** choose a path — open a file, name a file to write, or choose a
+  folder — without the old "type the whole path" text field.
+- **Modes:** *Open file*, *Save file* (with a `name:` field, the kind's extension
+  added when missing and a one-step **Overwrite?** confirmation) and *Choose
+  folder* (used for the export destination).
+- **Kinds (extension filters):** `project` → `.olt`, `WAV sample` → `.wav`,
+  `TH3 export` → `.bin` (folder mode lists every file, unfiltered).
+- **Layout:** a small `path:` row first — still editable, **Enter** (or `Go`)
+  jumps to the typed path: a directory is entered, a file is selected in its own
+  directory — then `Up`, a `⟳` reload, the `hidden` / `all files` toggles with the
+  active filter, the scrolling entry list (directories first, trailing `/`) and
+  the error line + `Open`/`Save`/`Choose` + `Cancel` buttons. The resolved target
+  path is shown on the button row, so the confirm is never a guess.
+- **Interaction:** a click selects (and, in Save mode, prefills the name); a
+  **double click** opens a directory or selects+confirms a file; Enter confirms;
+  Escape (or `Cancel`) closes. Sorting is case-insensitive, directories first.
+  Dot-files are hidden unless `hidden` is on; read errors (permissions, a
+  directory that disappeared) are shown in red in the dialog and never panic.
+- **Remembered state:** the last directory is remembered **per kind** (project /
+  WAV / export) and reused next time; a remembered directory that no longer
+  exists falls back to the project's folder, then to the working directory. This
+  is UI state only — nothing here is written to the `.olt` file, and nothing here
+  is undoable.
+- **Keyboard rules:** while the dialog is open the Pattern/Orders grids take no
+  keys and the transport keys (Enter/Space) are ignored, exactly as before;
+  closing the dialog surrenders egui focus so the tracker shortcuts work on the
+  next frame.
+- **Pure part:** everything that does not need egui (`FileKind`/`Mode`, listing,
+  hidden/extension filtering, case-insensitive sorting, `parent`/`join`, the
+  initial directory and the "add the extension" rule) lives in `ui/src/fs_browse.rs`
+  and is unit-tested there; `ui/src/windows/file_browser.rs` only adds the state
+  machine and the window.
+- **Not copied from Furnace:** no native/portal file dialogs, no file previews,
+  no recent-files list and no multi-select.
 
 ## Code layout (ui)
 
@@ -352,11 +397,15 @@ The eframe frontend is split into modules (step 8a). `ui/src/main.rs` only start
 eframe; state + layout live in `app`, each panel/menu in `windows`:
 
 - `app.rs` — `OliTrackerApp` (song, selection, placeholder undo stack, audio
-  stream/error, window visibility, path dialog, status, `tabs`, `orders_top_row`)
-  and `update`, which builds the fixed panel layout (top menu + transport, left
-  column, right editor panel, central pattern, bottom status) and delegates to the
-  modules below. Also holds the unchanged cpal playback helpers and the atomic
-  `.olt` save.
+  stream/error, window visibility, file browser + remembered directories, export
+  folder, status, `tabs`, `orders_top_row`) and `update`, which builds the fixed
+  panel layout (top menu + transport, left column, right editor panel, central
+  pattern, bottom status) and delegates to the modules below. Also holds the
+  unchanged cpal playback helpers, the atomic `.olt` save and
+  `browser_ui`/`apply_browser_choice` (what a chosen path means).
+- `fs_browse.rs` — pure, std-only file-browser helpers: `FileKind` / `Mode`,
+  `list_dir` (filter + sort), hidden/extension rules, `parent`/`join`,
+  `initial_dir`, `save_name`; unit-tested without egui (step 8h).
 - `windows/menu.rs` — File / Edit / Settings / View / Help + About.
 - `windows/speed.rs` — transport bar (target, BPM, tempo mode, pattern length,
   Play/Stop, "player ≈ BPM", audio-error line); unchanged from milestone 2.
@@ -370,7 +419,11 @@ eframe; state + layout live in `app`, each panel/menu in `windows`:
   (`orders::ensure_visible` is the unit-tested follow math).
 - `windows/instrument_editor.rs`, `windows/wavetable_editor.rs`,
   `windows/sample_editor.rs` — the three editors (one per tab of the right panel).
-- `windows/export_popup.rs` — TH3 export popup.
+- `windows/export_popup.rs` — TH3 export popup (with the folder picker).
+- `windows/file_browser.rs` — the internal file browser: `FileBrowser` state
+  machine (`set_dir`/`enter`/`up`/`jump`/`confirm_path`, unit-tested) and the
+  `show(ctx, &mut browser)` window returning `Outcome::{None, Cancel, Chosen}`
+  (step 8h).
 
 Steps after 8a fill in the editing behaviour behind these placeholders. Step 8b
 made the **Pattern** and **Orders** windows editable (grid, keyboard/mouse cursor,
@@ -406,7 +459,10 @@ grid too (`orders::ensure_visible`). Pattern
 editing helpers live on the model (`Song::{row, row_mut,
 set_pattern_length, insert_row, delete_row, add_pattern, order_pattern}`,
 `Row::is_empty`); the sounding row comes from a read-only `Engine::position()`
-shared through an `AtomicUsize` by the audio callback. There is no file-dialog
-dependency: Open / Save As use a path text field in a modal `egui::Window` (a new
-crate needs approval first).
+shared through an `AtomicUsize` by the audio callback. Step 8h replaces the
+path text fields with one reusable internal **file browser** (open / save /
+choose folder, extension filters, hidden-file toggle, remembered directory per
+kind, overwrite confirmation — still no new dependency); it chooses paths only,
+so `.olt` content, the TH3 layouts and the exported `.bin` bytes are unchanged
+(the export folder is UI state).
 

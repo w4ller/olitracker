@@ -183,7 +183,7 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
     if app.focus != EditFocus::Orders || ctx.wants_keyboard_input() {
         return;
     }
-    if app.dialog.is_some() {
+    if app.browser.is_some() {
         return;
     }
     if take_key(ctx, egui::Key::ArrowUp) {

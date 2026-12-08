@@ -46,13 +46,29 @@ pub fn show(app: &mut OliTrackerApp, ctx: &egui::Context) {
                 "used: {wt} wavetable instrument(s), {sm} sample instrument(s)"
             ));
             let (dir, stem) = app.export_dir_and_stem();
+            ui.horizontal(|ui| {
+                ui.label("folder:");
+                ui.monospace(dir.display().to_string());
+                if ui
+                    .button("Change…")
+                    .on_hover_text("Pick the folder the .bin files are written to")
+                    .clicked()
+                {
+                    app.export_dir_dialog();
+                }
+                if app.export_dir.is_some()
+                    && ui
+                        .small_button("reset")
+                        .on_hover_text("Write next to the project again")
+                        .clicked()
+                {
+                    app.export_dir = None;
+                }
+            });
             ui.label(
-                egui::RichText::new(format!(
-                    "writes {stem}_vXX.bin in {}",
-                    dir.display()
-                ))
-                .small()
-                .weak(),
+                egui::RichText::new(format!("writes {stem}_vXX.bin in {}", dir.display()))
+                    .small()
+                    .weak(),
             );
             ui.separator();
 

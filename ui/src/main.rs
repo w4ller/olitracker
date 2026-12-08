@@ -7,6 +7,7 @@
 //!
 //! - `menu`: File / Edit / Settings / Window / Help
 //! - `audio`: the single persistent cpal stream (song + keyboard audition)
+//! - `fs_browse`: pure, std-only helpers of the internal file browser (step 8h)
 //! - `speed`: transport bar (target, BPM, tempo mode, Play/Stop, pattern length)
 //! - `orders`, `pattern`: editable order grid and pattern grid
 //! - `lists`: instruments/wavetables/samples navigation (placeholder editing)
@@ -15,6 +16,7 @@
 
 mod app;
 mod audio;
+mod fs_browse;
 mod windows;
 
 use eframe::egui;

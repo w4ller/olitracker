@@ -230,8 +230,8 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
     if app.focus != EditFocus::Pattern || ctx.wants_keyboard_input() {
         return;
     }
-    // Don't edit the grid behind the modal path dialog.
-    if app.dialog.is_some() {
+    // Don't edit the grid behind the file browser dialog.
+    if app.browser.is_some() {
         return;
     }
     let shift = ctx.input(|i| i.modifiers.shift);

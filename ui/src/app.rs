@@ -300,21 +300,30 @@ impl WindowVisibility {
     }
 }
 
-/// Which action a simple path-entry dialog performs. There is no file-dialog
-/// dependency (a new crate needs approval), so Open/Save As/Import use a text
-/// field.
-pub enum PathDialogKind {
-    Open,
-    SaveAs,
-    /// Import a WAV file as a new sample (step 8f).
-    ImportWav,
+/// Which kind of file the internal browser is picking ([`crate::fs_browse::FileKind`]).
+/// There is no file-dialog dependency (a new crate needs approval), so Open / Save
+/// As / Import WAV / the export folder all use the one internal dialog in
+/// [`crate::windows::file_browser`].
+pub use crate::fs_browse::FileKind;
+
+/// The last directory each [`FileKind`] was used in, so re-opening a dialog starts
+/// where the previous one ended. UI state only: never written to the `.olt` file
+/// (indexed with [`FileKind::slot`]).
+#[derive(Clone, Default)]
+pub struct BrowserDirs {
+    dirs: [Option<PathBuf>; 3],
 }
 
-/// State for the modal path-entry dialog used by Open / Save As.
-pub struct PathDialog {
-    pub kind: PathDialogKind,
-    pub path: String,
-    pub error: Option<String>,
+impl BrowserDirs {
+    /// The remembered directory for `kind`, if any.
+    pub fn get(&self, kind: FileKind) -> Option<&Path> {
+        self.dirs[kind.slot()].as_deref()
+    }
+
+    /// Remember `dir` for `kind` (clears it for `None`).
+    pub fn set(&mut self, kind: FileKind, dir: Option<&Path>) {
+        self.dirs[kind.slot()] = dir.map(Path::to_path_buf);
+    }
 }
 
 /// A destructive action that needs explicit confirmation. Shown in a modal
@@ -363,8 +372,12 @@ pub struct OliTrackerApp {
     pub audio_error: Option<String>,
     /// Which windows are currently shown.
     pub windows: WindowVisibility,
-    /// Open path-entry dialog, if any (Open / Save As).
-    pub dialog: Option<PathDialog>,
+    /// The open file browser, if any (Open / Save As / Import WAV / export folder).
+    pub browser: Option<crate::windows::file_browser::FileBrowser>,
+    /// Last directory used per file kind (UI state, per-session; never in `.olt`).
+    pub browser_dirs: BrowserDirs,
+    /// Folder chosen for exported `.bin` files; `None` writes next to the project.
+    pub export_dir: Option<PathBuf>,
     /// Open confirmation dialog, if any (destructive delete / effect shrink).
     pub confirm: Option<ConfirmDialog>,
     /// Last status message (save/open/edit results), shown in the status bar.
@@ -469,7 +482,9 @@ impl Default for OliTrackerApp {
             held_keys: Vec::new(),
             audio_error: None,
             windows: WindowVisibility::default(),
-            dialog: None,
+            browser: None,
+            browser_dirs: BrowserDirs::default(),
+            export_dir: None,
             confirm: None,
             status: None,
             path: None,
@@ -518,62 +533,62 @@ impl OliTrackerApp {
         self.status = Some("New project".to_owned());
     }
 
-    /// File → Open: open the path-entry dialog for a `.olt` file.
-    pub fn open_dialog(&mut self) {
-        self.dialog = Some(PathDialog {
-            kind: PathDialogKind::Open,
-            path: self
+    /// Open the internal file browser for `kind`/`mode`, starting in the last
+    /// directory used for that kind (else next to the project, else the cwd).
+    pub fn browser_open(&mut self, kind: FileKind, mode: crate::fs_browse::Mode) {
+        let remembered = self.browser_dirs.get(kind).map(Path::to_path_buf);
+        let dir = crate::fs_browse::initial_dir(remembered.as_deref(), self.path.as_deref());
+        let name = match mode {
+            crate::fs_browse::Mode::Save => self
                 .path
                 .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            error: None,
-        });
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| kind.default_name().to_owned()),
+            _ => String::new(),
+        };
+        self.browser = Some(crate::windows::file_browser::FileBrowser::new(
+            kind, mode, dir, name,
+        ));
     }
 
-    /// File → Save As: open the path-entry dialog prefilled with the current path.
+    /// Remember the directory a browser action ended in (per kind, UI state only).
+    fn remember_browser_dir(&mut self, kind: FileKind, dir: Option<&Path>) {
+        self.browser_dirs.set(kind, dir);
+    }
+
+    /// File → Open: browse for a `.olt` project.
+    pub fn open_dialog(&mut self) {
+        self.browser_open(FileKind::Project, crate::fs_browse::Mode::Open);
+    }
+
+    /// File → Save As: browse for a `.olt` destination, prefilled with the current
+    /// file name (or `song.olt`).
     pub fn save_as_dialog(&mut self) {
-        let path = self
-            .path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "song.olt".to_owned());
-        self.dialog = Some(PathDialog {
-            kind: PathDialogKind::SaveAs,
-            path,
-            error: None,
-        });
+        self.browser_open(FileKind::Project, crate::fs_browse::Mode::Save);
+    }
+
+    /// Export popup → "Change…": pick the folder the `.bin` files are written to.
+    pub fn export_dir_dialog(&mut self) {
+        self.browser_open(FileKind::Bin, crate::fs_browse::Mode::Folder);
     }
 
     /// File → Save: write to the known path, or fall back to Save As.
     pub fn save(&mut self) {
         match self.path.clone() {
-            Some(path) => self.write_song(&path),
+            Some(path) => {
+                let _ = self.write_song(&path);
+            }
             None => self.save_as_dialog(),
         }
     }
 
     // --- WAV import (sample editor, step 8f) -------------------------------
 
-    /// Prompt for a `.wav` path (File → Import WAV…, or the Samples list button).
-    /// Prefilled with the project directory so an import usually needs one click.
+    /// Browse for a `.wav` file (File → Import WAV…, or the Samples list button).
+    /// Starts next to the project so an import usually takes two clicks.
     pub fn import_wav_dialog(&mut self) {
-        let dir = self
-            .path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        self.dialog = Some(PathDialog {
-            kind: PathDialogKind::ImportWav,
-            path: if dir.is_empty() {
-                String::new()
-            } else {
-                format!("{dir}/")
-            },
-            error: None,
-        });
+        self.browser_open(FileKind::Wav, crate::fs_browse::Mode::Open);
     }
 
     /// Import `path` as a new sample and select it (one undo snapshot).
@@ -625,23 +640,31 @@ impl OliTrackerApp {
         Ok(idx)
     }
 
-    /// Atomically write the current song to `path` (temp file + rename).
-    fn write_song(&mut self, path: &Path) {
+    /// Atomically write the current song to `path` (temp file + rename). The status
+    /// line is updated either way; the error is also returned so the file browser
+    /// can show it inline and stay open.
+    fn write_song(&mut self, path: &Path) -> Result<(), String> {
         match atomic_save(&self.song, path) {
             Ok(()) => {
                 self.path = Some(path.to_path_buf());
                 self.status = Some(format!("Saved {}", path.display()));
+                Ok(())
             }
-            Err(err) => self.status = Some(format!("Save failed: {err}")),
+            Err(err) => {
+                let message = format!("Save failed: {err}");
+                self.status = Some(message.clone());
+                Err(message)
+            }
         }
     }
 
     // --- Export ----------------------------------------------------------
 
-    /// Directory + file stem used to place exported `.bin` files next to the
-    /// project (falls back to the current dir / song name when unsaved).
+    /// Directory + file stem used to place exported `.bin` files: the folder picked
+    /// in the Export popup when one was chosen, else next to the project (falling
+    /// back to the current dir when unsaved).
     pub fn export_dir_and_stem(&self) -> (PathBuf, String) {
-        match &self.path {
+        let (project_dir, stem) = match &self.path {
             Some(path) => {
                 let dir = path
                     .parent()
@@ -656,7 +679,10 @@ impl OliTrackerApp {
                 (dir, stem)
             }
             None => (PathBuf::from("."), sanitize_stem(&self.song.name)),
-        }
+        };
+        // The Export popup's folder picker (UI state) wins over the project folder.
+        let dir = self.export_dir.clone().unwrap_or(project_dir);
+        (dir, stem)
     }
 
     /// Full path for exporting `target` (e.g. `<stem>_v03.bin`).
@@ -1656,99 +1682,68 @@ impl OliTrackerApp {
         }
     }
 
-    /// Render the path-entry dialog (if open) and act on OK/Cancel.
-    pub fn path_dialog_ui(&mut self, ctx: &egui::Context) {
-        let mut confirm = false;
-        let mut cancel = false;
-        {
-            let Some(dialog) = self.dialog.as_mut() else {
-                return;
-            };
-            let mut open = true;
-            let (title, label) = match dialog.kind {
-                PathDialogKind::Open => ("Open project (.olt)", "Path to .olt file:"),
-                PathDialogKind::SaveAs => ("Save project as (.olt)", "Path to .olt file:"),
-                PathDialogKind::ImportWav => ("Import WAV sample (.wav)", "Path to .wav file:"),
-            };
-            egui::Window::new(title)
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label(label);
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut dialog.path).desired_width(420.0),
-                    );
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        confirm = true;
-                    }
-                    if let Some(err) = &dialog.error {
-                        ui.colored_label(egui::Color32::RED, err);
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button("OK").clicked() {
-                            confirm = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            cancel = true;
-                        }
-                    });
-                });
-            if !open {
-                cancel = true;
-            }
-        }
+    /// Draw the internal file browser (if open) and perform the chosen action.
+    ///
+    /// The browser only chooses a path; Open / Save As / Import WAV and the export
+    /// folder are applied here. On an error the dialog stays open with the message
+    /// inline (so a bad pick never loses the dialog), and the last directory of each
+    /// kind is remembered for the next time (UI state, never in the `.olt`).
+    pub fn browser_ui(&mut self, ctx: &egui::Context) {
+        use crate::windows::file_browser::Outcome;
 
-        if cancel {
-            self.dialog = None;
-            return;
-        }
-        if !confirm {
-            return;
-        }
-
-        let Some(dialog) = self.dialog.take() else {
+        let Some(mut browser) = self.browser.take() else {
             return;
         };
-        let path = PathBuf::from(dialog.path.trim());
-        match dialog.kind {
-            PathDialogKind::ImportWav => {
-                if path.as_os_str().is_empty() {
-                    self.dialog = Some(PathDialog {
-                        kind: PathDialogKind::ImportWav,
-                        path: dialog.path,
-                        error: Some("path is empty".to_owned()),
-                    });
-                    return;
-                }
-                if let Err(err) = self.import_wav(&path) {
-                    self.dialog = Some(PathDialog {
-                        kind: PathDialogKind::ImportWav,
-                        path: dialog.path,
-                        error: Some(format!("Import failed: {err}")),
-                    });
-                }
+        let (kind, mode) = (browser.kind, browser.mode);
+        match crate::windows::file_browser::show(ctx, &mut browser) {
+            Outcome::None => self.browser = Some(browser),
+            Outcome::Cancel => {
+                // Closing the window leaves no widget focused: clear the focus too so
+                // the tracker shortcuts work on the very next frame.
+                crate::windows::surrender_focus(ctx);
             }
-            PathDialogKind::Open => {
-                if let Err(err) = self.open_song(&path) {
-                    self.dialog = Some(PathDialog {
-                        kind: PathDialogKind::Open,
-                        path: dialog.path,
-                        error: Some(err),
-                    });
+            Outcome::Chosen(path) => match self.apply_browser_choice(kind, mode, &path) {
+                Ok(()) => {
+                    let dir = match mode {
+                        // A folder choice remembers the folder itself.
+                        crate::fs_browse::Mode::Folder => Some(path.as_path()),
+                        // A file choice remembers its directory.
+                        _ => path.parent().filter(|p| !p.as_os_str().is_empty()),
+                    };
+                    self.remember_browser_dir(kind, dir);
+                    crate::windows::surrender_focus(ctx);
                 }
-            }
-            PathDialogKind::SaveAs => {
-                if path.as_os_str().is_empty() {
-                    self.dialog = Some(PathDialog {
-                        kind: PathDialogKind::SaveAs,
-                        path: dialog.path,
-                        error: Some("path is empty".to_owned()),
-                    });
-                    return;
+                Err(err) => {
+                    browser.error = Some(err);
+                    self.browser = Some(browser);
                 }
-                self.write_song(&path);
-            }
+            },
+        }
+    }
+
+    /// Perform the action a chosen path stands for. `Err` keeps the dialog open.
+    fn apply_browser_choice(
+        &mut self,
+        kind: FileKind,
+        mode: crate::fs_browse::Mode,
+        path: &Path,
+    ) -> Result<(), String> {
+        use crate::fs_browse::Mode;
+
+        if mode == Mode::Folder {
+            // The only folder choice is where the export writes (UI state only: the
+            // exported bytes and their file names do not change).
+            self.export_dir = Some(path.to_path_buf());
+            self.status = Some(format!("Export folder: {}", path.display()));
+            return Ok(());
+        }
+        match kind {
+            FileKind::Project if mode == Mode::Open => self.open_song(path),
+            FileKind::Project => self.write_song(path),
+            FileKind::Wav if mode == Mode::Open => self.import_wav(path).map(|_| ()),
+            // A `.bin` is never opened or saved from the UI: exporting writes it
+            // (`export_target_to_file`); only its folder is chosen (above).
+            _ => Err(format!("{}: no action for this file kind", path.display())),
         }
     }
 
@@ -2144,7 +2139,7 @@ impl OliTrackerApp {
     /// ([`Self::key_auditions`]); a key-up always releases its voice, whatever the
     /// cursor column did in between.
     fn handle_audition_keys(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() || self.dialog.is_some() {
+        if ctx.wants_keyboard_input() || self.browser.is_some() {
             return;
         }
         // A lost window focus swallows the key-ups: stop whatever is still held
@@ -2344,7 +2339,7 @@ impl OliTrackerApp {
             self.edit_mode,
             self.focus == EditFocus::Pattern && self.windows.pattern,
             ctx.wants_keyboard_input(),
-            self.dialog.is_some(),
+            self.browser.is_some(),
         ) && ctx.input(|i| i.key_pressed(egui::Key::Tab))
         {
             absorb_tab_focus(ctx);
@@ -2371,7 +2366,7 @@ impl OliTrackerApp {
         // Play) when stopped, and stops (same as Stop) when playing. It is
         // consumed so it does not also click a keyboard-focused button. Esc is
         // intentionally left unassigned.
-        if !ctx.wants_keyboard_input() && self.dialog.is_none() {
+        if !ctx.wants_keyboard_input() && self.browser.is_none() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
                 if self.playing {
                     self.stop_playback();
@@ -2483,7 +2478,7 @@ impl OliTrackerApp {
         // Overlay windows.
         windows::export_popup::show(self, ctx);
         windows::menu::about(self, ctx);
-        self.path_dialog_ui(ctx);
+        self.browser_ui(ctx);
         self.confirm_ui(ctx);
 
         // File → Quit.
@@ -3363,14 +3358,104 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    // --- File browser (step 8h) --------------------------------------------
+
+    /// A fresh temp directory (removed first) for the browser tests.
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "olitracker_app_browser_{}_{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the temp dir");
+        dir
+    }
+
     #[test]
-    fn import_wav_dialog_opens_with_the_wav_kind() {
+    fn import_wav_dialog_opens_the_browser_in_wav_mode() {
         let mut app = blank();
         app.path = Some(std::path::PathBuf::from("/tmp/song.olt"));
         app.import_wav_dialog();
-        let dialog = app.dialog.as_ref().expect("dialog opens");
-        assert!(matches!(dialog.kind, PathDialogKind::ImportWav));
-        assert_eq!(dialog.path, "/tmp/", "prefilled with the project directory");
+        let browser = app.browser.as_ref().expect("browser opens");
+        assert_eq!(browser.kind, FileKind::Wav);
+        assert_eq!(browser.mode, crate::fs_browse::Mode::Open);
+        assert_eq!(browser.dir, PathBuf::from("/tmp"), "starts next to the project");
+    }
+
+    #[test]
+    fn open_and_save_as_start_in_the_remembered_directory() {
+        let dir = temp_dir("remembered");
+        let mut app = blank();
+        app.path = Some(PathBuf::from("/tmp/song.olt"));
+        app.browser_dirs.set(FileKind::Project, Some(&dir));
+
+        app.open_dialog();
+        let browser = app.browser.as_ref().expect("browser opens");
+        assert_eq!(browser.dir, dir, "the remembered directory wins");
+        assert_eq!(browser.mode, crate::fs_browse::Mode::Open);
+
+        app.browser = None;
+        app.save_as_dialog();
+        let browser = app.browser.as_ref().expect("browser opens");
+        assert_eq!(browser.file_name, "song.olt", "prefilled with the current name");
+        assert_eq!(browser.mode, crate::fs_browse::Mode::Save);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_choice_opens_a_project() {
+        let dir = temp_dir("choice");
+        let path = dir.join("song.olt");
+        let mut app = blank();
+        app.song.name = "saved".into();
+        atomic_save(&app.song, &path).expect("write the project");
+
+        app.apply_browser_choice(FileKind::Project, crate::fs_browse::Mode::Open, &path)
+            .expect("opening a written project works");
+        assert_eq!(app.path.as_deref(), Some(path.as_path()));
+        assert_eq!(app.song.name, "saved", "the file's song replaced the live one");
+        assert!(app.status.as_deref().unwrap().contains("Opened"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_browser_choice_reports_instead_of_closing() {
+        let dir = temp_dir("failed");
+        let mut app = blank();
+        let missing = dir.join("nope.olt");
+        let err = app
+            .apply_browser_choice(FileKind::Project, crate::fs_browse::Mode::Open, &missing)
+            .expect_err("a missing project is an error");
+        assert!(!err.is_empty(), "the dialog shows this message");
+        assert_eq!(app.path, None, "the current project path is untouched");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_folder_choice_redirects_only_the_bin_directory() {
+        let dir = temp_dir("export_dir");
+        let mut app = blank();
+        app.path = Some(PathBuf::from("/home/me/songs/song.olt"));
+        assert_eq!(
+            app.export_path(Target::Th3V03),
+            PathBuf::from("/home/me/songs/song_v03.bin"),
+            "by default exports land next to the project"
+        );
+
+        app.apply_browser_choice(FileKind::Bin, crate::fs_browse::Mode::Folder, &dir)
+            .expect("a folder choice is accepted");
+        assert_eq!(app.export_dir.as_deref(), Some(dir.as_path()));
+        assert_eq!(
+            app.export_path(Target::Th3V03),
+            dir.join("song_v03.bin"),
+            "only the directory changes, the file name is unchanged"
+        );
+        assert!(app.status.as_deref().unwrap().contains("Export folder"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- Sample editing (step 8f, item 2) ----------------------------------

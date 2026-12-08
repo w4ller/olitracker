@@ -374,6 +374,61 @@ import, and the same quantized path for preview and export.
   `envelope` are unit-tested (4 tests), the app-side behaviour has 7 more.
 - 179 tests green (1 ignored hardware test), warning-free; no `.bin`, snapshot,
   `Cargo.toml`/`Cargo.lock` change; player/TH3/timing/root 2 untouched.
+## Internal file browser (UI step 8h, done)
+
+No new dependency (a file-dialog crate needs approval): the browser is an
+`egui::Window` drawn by the app, `std::fs` only. eframe 0.27, rustc 1.75,
+`Cargo.toml`/`Cargo.lock`, `.bin`, snapshots, player/TH3/timing and root 2
+untouched.
+
+- **One dialog, three modes** (`fs_browse::Mode`): *Open file*, *Save file* (with
+  a `name:` field, extension appended when missing, one-step **Overwrite?**) and
+  *Choose folder*. Three kinds (`fs_browse::FileKind`) give the extension filter:
+  `Project` → `.olt`, `Wav` → `.wav`, `Bin` → `.bin` (folder mode lists every
+  file). Triggers: File → Open / Save As / Import WAV…, the Samples `wav` button
+  and the Export popup's `folder: Change…`.
+- **Layout** (`windows/file_browser.rs::show`): editable `path:` row first — the
+  old text field survives as this shortcut, Enter or `Go` jumps (directory ⇒
+  enter it, file ⇒ select it in its own folder) — then `Up`, `⟳` reload, the
+  `hidden` / `all files` toggles with the active filter, a 280 px scrolling list
+  and the error line + confirm/Cancel. Click selects (Save also prefills the
+  name), double click opens a directory or confirms a file, Enter confirms,
+  Escape/`Cancel` closes. The resolved target path is drawn on the button row.
+- **State machine** (`FileBrowser`, unit-tested without egui): `new` (lists once),
+  `reload`, `set_dir`, `enter`, `up`, `jump`, `confirm_path` (Open = selected
+  file, Save = dir + name, Folder = selected dir else the current one). Filter
+  toggles re-list once per change (compared before/after the frame); directory
+  changes reload inside `set_dir`, so the list is never read every frame.
+- **Pure helpers** (`ui/src/fs_browse.rs`, std-only): `list_dir` (dot-files
+  hidden unless asked, extension filter unless `show_all`, directories first then
+  case-insensitive, `is_dir()` follows symlinks, read errors as a one-line
+  `String`), `sort_entries`, `is_hidden`, `has_extension` (case-insensitive),
+  `parent` (`None` at a root, so Windows drive roots simply disable "up"),
+  `join`, `initial_dir` and `save_name`.
+- **Remembered directories**: `OliTrackerApp::browser_dirs` (`BrowserDirs`,
+  `[Option<PathBuf>; 3]` indexed by `FileKind::slot`), set after a successful
+  action (folder choice remembers the folder, file choice its directory). UI
+  state only — never in the `.olt`, never undoable; `initial_dir` skips a
+  remembered directory that no longer exists.
+- **Export folder**: `OliTrackerApp::export_dir` (UI state) overrides the
+  project folder in `export_dir_and_stem`; the file *names* (`<stem>_vXX.bin`)
+  and the bytes are untouched, and `reset` in the popup restores the old
+  behaviour.
+- **Keyboard rules unchanged**: the gate is now `app.browser.is_some()` (instead
+  of `dialog.is_some()`) in `handle_audition_keys`, `pattern_captures_tab`, the
+  transport keys and both grid `handle_input`s; closing the dialog calls
+  `windows::surrender_focus` so shortcuts resume on the next frame.
+- `write_song` now returns `Result<(), String>` so a failed Save keeps the dialog
+  open with the message inline (File → Save just ignores it: the status bar
+  already reports it). `PathDialog`/`PathDialogKind` are gone.
+- 18 new tests: 7 `fs_browse` (hidden/extension, kinds/modes/titles, sort,
+  `list_dir` filter+hidden, missing dir, parent/join, `save_name`, `initial_dir`),
+  6 `file_browser` (walk/enter/up, toggles, jump, `confirm_path` per mode,
+  listing error, headless one-pass render per mode), 5 app-level (WAV dialog
+  opens in WAV mode, remembered dir + Save prefill, open succeeds, failure
+  reports instead of closing, export folder redirects only the directory).
+  231 workspace tests green (1 ignored), build warning-free.
+
 ## Left-column rework + tabbed right panel (UI step 8g, done)
 
 Layout only: no song/model/TH3/timing change, no new dependencies, eframe 0.27,
