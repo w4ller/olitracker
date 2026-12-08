@@ -287,6 +287,7 @@ impl Default for PreviewBank {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::song::Target;
 
     /// Flat table so every note uses the same increment.
     fn flat_table(v: u16) -> [u16; 97] {
@@ -296,6 +297,16 @@ mod tests {
     /// 256 cells at the maximum amplitude: every tick yields `WAVE_MAX`.
     fn max_wave() -> Arc<[u8]> {
         Arc::from(vec![WAVE_MAX; 256].into_boxed_slice())
+    }
+
+    /// 256-cell square wave: the amplitude flips once per half cycle.
+    fn square_wave() -> Arc<[u8]> {
+        Arc::from(
+            (0..256)
+                .map(|i| if i < 128 { WAVE_MAX } else { 0 })
+                .collect::<Vec<u8>>()
+                .into_boxed_slice(),
+        )
     }
 
     fn bank() -> PreviewBank {
@@ -411,6 +422,71 @@ mod tests {
         let mut b = bank();
         assert_eq!(b.trigger(Arc::from(&[][..]), VoiceKind::Sample, 48, 15), None);
         assert!(!b.is_active());
+    }
+
+    #[test]
+    fn max_voices_matches_every_target_channel_count() {
+        // The audition must never claim more DAC budget than the target has
+        // channels, and the mixer never clips by construction.
+        for target in [Target::Th3V03, Target::Th3V04, Target::Th3V05] {
+            let profile = target.profile();
+            assert_eq!(
+                MAX_PREVIEW_VOICES, profile.channels,
+                "{target:?} channel count"
+            );
+            assert_eq!(
+                profile.channels * profile.per_channel_max as usize,
+                DAC_MAX as usize,
+                "{target:?} mix budget"
+            );
+        }
+    }
+
+    #[test]
+    fn wavetable_period_matches_the_freq_table() {
+        // The preview must be in tune with the song: the phase accumulator has to
+        // span one wave every `65536 / increment` ticks, using the shared table.
+        let table = crate::engine::freq_table(Target::Th3V03);
+        let note = 48u8;
+        let inc = table[note as usize] as f64;
+        assert!(inc > 0.0, "note {note} has a frequency");
+        let mut b = PreviewBank::with_freq_table(table);
+        b.trigger(square_wave(), VoiceKind::Wavetable, note, 15)
+            .unwrap();
+
+        let ticks = 4000;
+        let mut prev = b.mix_tick();
+        let mut flips = 0;
+        for _ in 1..ticks {
+            let amp = b.mix_tick();
+            if amp != prev {
+                flips += 1;
+            }
+            prev = amp;
+        }
+        // Two flips per wave, one wave every 65536 / inc ticks.
+        let measured = 2.0 * ticks as f64 / flips as f64;
+        let expected = 65536.0 / inc;
+        assert!(
+            (measured - expected).abs() / expected < 0.02,
+            "phase period {measured:.1} ticks vs table {expected:.1}"
+        );
+    }
+
+    #[test]
+    fn gated_voice_lasts_its_tick_budget_at_the_host_rate() {
+        // 2200 ticks at 160 CPU cycles per tick = 6250 ticks/s -> 352 ms.
+        let mut b = bank();
+        b.trigger_gated(max_wave(), VoiceKind::Wavetable, 48, 15, 2_200)
+            .unwrap();
+        let mut frames = 0u32;
+        while b.is_active() {
+            b.next_amp(48_000, 160.0);
+            frames += 1;
+            assert!(frames < 48_000, "the gate never expired");
+        }
+        let ms = frames as f64 * 1000.0 / 48_000.0;
+        assert!((ms - 352.0).abs() < 5.0, "gate lasted {ms:.1} ms");
     }
 
     #[test]
