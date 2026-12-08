@@ -470,6 +470,56 @@
         ignored hardware test), build warning-free; `tools/calibrate.py`
         unchanged.
 
+- [x] TH3 `.bin` importer (read-only, **no new dependencies**, `core` stays
+      headless/std-only; player/TH3 layouts/timing/root 2 untouched).
+      - New `core/src/import_th3.rs` (std-only, exported from `lib.rs`): decodes
+        the three frozen variants (0x03/0x04/0x05) back into a `Song` — target,
+        BPM (tempo-table inversion), orders, pattern data (`playLength`/`repeat`
+        expanded into rows, plus a break where an order is shorter than the
+        pattern), `pattern_length` = longest play length, used-note/volume
+        tables, wavetables (per instrument on 0x03/0x04, per channel on 0x05),
+        PCM samples with loop points (0x04) and tempo changes as `0xF0` effects.
+        `rows_per_beat` = 4 and `tempo_mode` = `Legacy` always: the format's own
+        clock, so the frozen `samples_per_row` integers are reproduced.
+      - Tempo inversion is a **bisection over BPM** through
+        `Timing::samples_per_row_mode` (non-increasing in BPM in both modes):
+        `Legacy` first, `Exact` as a fallback, `nearest_bpm` as the last resort —
+        every fallback pushes a warning. No 65535-entry table is allocated
+        (`bpm_for_spr` / `nearest_bpm` take `&Timing` + `TempoMode`).
+      - Empty tables are respected: `volume()` returns `None` on an empty volume
+        list and `instrument()` on `wave_count + sample_count == 0` (the exporter
+        writes a running index 0 there), so a normal export raises no spurious
+        warning.
+      - Self-check: the importer re-exports the imported song and compares it
+        byte for byte (`RoundTrip::Identical` / `Diff { offset, field, in_file,
+        reexport }` / `Unreproducible`). `ImportReport` carries the header counts
+        (`Summary`), the warnings and the round-trip result; `text()` renders it
+        for the UI. Truncated/corrupt input is rejected or imported with
+        warnings, never panics.
+      - `core/tests/import_th3.rs` — 11 tests: the four Legacy fixtures (345 /
+        370 / 444 / 821 B) round trip byte-identically; the four `Exact`
+        snapshots re-export to the matching Legacy file and differ **only** inside
+        the tempo table (`header_len..header_len + 4*tempo_events`); every
+        truncation prefix of `demo_v03.bin` and random byte flips never panic;
+        plus synthetic multi-order / shorter-order (break) / `0xF0` tempo change /
+        looped PCM / 0x05 per-channel wavetables / pattern shrinking / file-name
+        derivation / report text.
+      - UI: File → **Import `.bin`…** (`OliTrackerApp::import_bin_dialog` →
+        `FileKind::Bin` in `Open` mode, new browser title "Import TH3 .bin") →
+        `import_bin(path)` replaces the song exactly like File → Open, clears
+        `path` (an imported song is not a `.olt` yet), resets undo/selection and
+        opens the **report window** (`windows::menu::import_report`: green
+        "byte-identical" or amber first-diff line, then the monospace report;
+        `app.import_report` is UI state only, never in the undo stack). A
+        rejected file surfaces the importer's message in the browser and leaves
+        the project untouched.
+      - 14 new tests (11 core + 3 UI: dialog kind/mode, import through
+        `apply_browser_choice` with an identical self-check + re-export,
+        rejection): 231 -> 245 workspace tests green (1 ignored hardware test),
+        build warning-free; `tools/calibrate.py` unchanged (775/622/938 @120).
+        `docs/UI_SPEC.md` gained the "TH3 `.bin` import" section and the File
+        menu line.
+
 
 
 ## In progress

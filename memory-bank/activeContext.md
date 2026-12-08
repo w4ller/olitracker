@@ -533,6 +533,41 @@ routing was **not** the cause any more; the write itself was:
   warning-free; no player/TH3/timing/`.bin`/snapshot/`Cargo.*` change.
   `docs/UI_SPEC.md` states the one-nibble volume rule.
 
+## TH3 `.bin` importer (done)
+
+- **Module:** `core/src/import_th3.rs` — std-only, read-only, no `eframe`/UI
+  dependency and no new crate. `import(&[u8]) -> Result<Imported, String>`,
+  `import_file(&Path)` (names the song after the file stem),
+  `Imported { song, report }`.
+- **Reverse of the exporter, variant by variant:** 0x03/0x04 share the 3-channel
+  layout, 0x04 adds the PCM channel + sample directory, 0x05 has per-channel
+  wavetables and no volume table. Rebuilt: target, `bpm`, orders (3 pattern
+  indices + `playLength`), pattern rows from the compressed records
+  (`repeat` RLE expanded; a **break** is written where an order is shorter than
+  the pattern and the row allows it), `pattern_length` = longest play length
+  (capped at 256 rows with a warning), used-note/used-volume tables, wavetables,
+  samples (data, `loop_start`), and later tempo events as `0xF0` effects on
+  channel 0 at their absolute row. `rows_per_beat` = 4, `tempo_mode` = `Legacy`.
+- **Tempo inversion:** bisection over BPM with
+  `Timing::samples_per_row_mode` (`Legacy` then `Exact`, then
+  `nearest_bpm`); every non-exact fallback pushes a warning. `Legacy` values are
+  the frozen ones, so a `Legacy` file re-exports byte-identically and an `Exact`
+  file differs only inside the tempo table.
+- **Self-check + report:** `RoundTrip::{Identical, Diff{offset, field, in_file,
+  reexport}, Unreproducible}` from re-exporting the imported song;
+  `ImportReport { summary, warnings, round_trip }` with `text()` for the UI.
+- **UI:** File → **Import `.bin`…** → `FileKind::Bin` browser in `Open` mode
+  (`ui/src/fs_browse.rs` title "Import TH3 .bin") → `OliTrackerApp::import_bin`
+  (replaces the song like Open, `path = None`, undo cleared) → modal
+  **report window** (`windows::menu::import_report`, `app.import_report`).
+- **Tests:** `core/tests/import_th3.rs` (11) + 3 app-level UI tests; 245
+  workspace tests green, build warning-free, `tools/calibrate.py` unchanged.
+- **No unsaved-changes prompt:** the app has no dirty tracking, so File → Open
+  and File → New already replace the song silently; the import matches that
+  (and clears `path`, so the status line plus File → Save asking for a
+  destination make the replacement visible). Adding a dirty flag would have to
+  cover Open/New/Quit too — a separate decision, not part of the importer.
+
 ## Not verified yet (needs the user)
 
 - **Interactive audition was not smoke-tested here** (no desktop session). The
@@ -554,6 +589,15 @@ routing was **not** the cause any more; the write itself was:
   Play note sounds the resolved bytes and stops by itself; zoom ±/fit/scroll keep
   the plot sensible; the quantized preview matches the export (export after an
   edit and inspect the `.bin`).
+- **TH3 import not smoke-tested by hand** (no desktop session; decoding and the
+  byte-for-byte self-check are unit-tested). To check in
+  `cargo run -p olitracker-ui`: File → Import `.bin`… on `demo_v03.bin` (green
+  "Re-export is byte-identical" line, status names the file, File → Save asks for
+  an `.olt` path), then on `demo_v04_pcm_legacy.bin` (the sample shows up in the
+  Samples list with its loop) and `demo_v05_legacy.bin` (3 per-channel
+  wavetables); export each target and `cmp` the result against the file. Also
+  point the browser at a non-TH3 file and confirm the red error line keeps the
+  dialog open with the project unchanged.
 
 ## Toolchain constraints (important)
 
@@ -578,7 +622,7 @@ The machine has rustc/cargo **1.75.0** (no rustup); both crates declare
 ## Next steps (in order)
 
 1. User smoke test: `cargo run -p olitracker-ui` (Play/Stop audio, sample editor
-   with an imported WAV).
+   with an imported WAV, File → Import `.bin`… on the three demo files).
 2. Verify the committed `demo_v03.bin` (345 bytes, magic `TH3\x03`, 1 order,
    1 tempo event) in the olitracker3v inspector (green banner expected), then
    on DCmoto with main.asm.

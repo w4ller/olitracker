@@ -143,9 +143,9 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
 - **Purpose:** global actions.
 - **Data read/written:** current song, save/load paths, audio stream.
 - **Actions:**
-  - *File:* New, Open `.olt`, Save, Save As, Import WAV… (Open / Save As / Import
-    all go through the internal **file browser**, see below), Export (opens the
-    Export popup), Quit.
+  - *File:* New, Open `.olt`, Import `.bin`…, Save, Save As, Import WAV… (Open /
+    Save As / both imports all go through the internal **file browser**, see
+    below), Export (opens the Export popup), Quit.
   - *Edit:* Undo, Redo, Cut/Copy/Paste (cell and block), Select All.
   - *Settings:* shortcuts, theme, font, audio device, row highlight (added last,
     decision 15).
@@ -350,6 +350,51 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
 - **Not copied from Furnace:** the multi-format/streaming export queue — this is
   a single TH3 export per target with a plain summary.
 
+## TH3 `.bin` import
+
+- **Purpose:** read a released TH3 binary (0x03/0x04/0x05) back into a project —
+  the inverse of the export popup, for inspecting, patching or re-mixing a tune
+  that only exists as `.bin`.
+- **Where:** File → **Import `.bin`…** opens the internal file browser filtered to
+  `.bin`, then a **report window** (below).
+- **Data read/written:** the bytes are decoded by the std-only, **read-only**
+  `core/src/import_th3.rs` (`import` / `import_file`). The current song is
+  replaced exactly like File → Open, but `path` is cleared: an imported song is
+  not a `.olt` until it is saved, so File → Save asks for a destination. A
+  rejected file (bad magic, unknown variant, truncated sections) surfaces the
+  importer's message in the browser and leaves the project **untouched**.
+- **What is reconstructed:** the target/variant, BPM, the orders table, the
+  pattern data (per-order `playLength`/`repeat` expanded back into explicit rows,
+  with a break written where an order is shorter than the pattern),
+  `pattern_length` (the longest play length), the used-note/used-volume tables,
+  wavetables (per instrument for 0x03/0x04, per channel for 0x05), PCM samples
+  with their loop points (0x04) and tempo changes as `F0` effects. `rows_per_beat`
+  is fixed at 4 and `tempo_mode` at `Legacy`, the format's own clock.
+- **Tempo:** the tempo table is inverted through
+  `Timing::samples_per_row_mode` (bisection over BPM, `Legacy` first). A table
+  that only matches `TempoMode::Exact` is imported as the nearest `Legacy` BPM
+  plus a warning, so the reconstructed project always re-exports with the frozen
+  integer `samples_per_row`; the difference is then confined to the tempo table.
+- **Self-check:** after decoding, the importer **re-exports** the song and
+  compares it byte for byte with the file (`import_th3::RoundTrip`). The report
+  window says either "Re-export is byte-identical to the file." (green) or names
+  the first differing offset, the section it belongs to and both values (amber) —
+  for a file the exporter itself produced, only an `Exact`-mode tempo table is
+  allowed to differ.
+- **Report window:** a monospace block with the counts read from the header
+  (`import_th3::ImportReport::text`) plus one line per lossy mapping: a frequency
+  entry that matches no note exactly, a volume block off the reference levels,
+  regenerated 0x04 PCM increments, a pattern beyond the 256-row cap, tempo events
+  dropped (past the song, past a break, colliding with another effect, or needing
+  more than 255 BPM), and any table entry the layout cannot express. It is UI
+  state only — never part of the song and never in the undo stack.
+- **Invariants:** the importer never touches `th3.rs`, the frozen layouts in
+  `docs/TH3_FORMAT.md`, the timing constants or the players; `song → .bin → song
+  → .bin` is byte-identical for everything the exporter can emit in `Legacy`
+  mode (covered by `core/tests/import_th3.rs`, including the committed fixtures).
+- **Not copied from Furnace:** no auto-detection of other tracker formats and no
+  "import as new module" tab — there is exactly one importable format.
+
 ## File browser dialog (step 8h)
 
 - **Where:** one modal `egui::Window` shared by File → Open `.olt`, File → Save As,
@@ -362,7 +407,8 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   added when missing and a one-step **Overwrite?** confirmation) and *Choose
   folder* (used for the export destination).
 - **Kinds (extension filters):** `project` → `.olt`, `WAV sample` → `.wav`,
-  `TH3 export` → `.bin` (folder mode lists every file, unfiltered).
+  `TH3 export` → `.bin` (open mode for *File → Import `.bin`…*, folder mode for
+  the export destination; folder mode lists every file, unfiltered).
 - **Layout:** a small `path:` row first — still editable, **Enter** (or `Go`)
   jumps to the typed path: a directory is entered, a file is selected in its own
   directory — then `Up`, a `⟳` reload, the `hidden` / `all files` toggles with the

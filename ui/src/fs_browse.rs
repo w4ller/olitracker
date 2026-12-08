@@ -24,7 +24,7 @@ pub enum FileKind {
     Project,
     /// `.wav` samples (File → Import WAV…, the Samples list `wav` button).
     Wav,
-    /// `.bin` TH3 exports — only used to pick the *folder* they are written into.
+    /// `.bin` TH3 files: the export *folder* choice and File → Import .bin….
     Bin,
 }
 
@@ -115,6 +115,7 @@ pub fn title(kind: FileKind, mode: Mode) -> String {
         (FileKind::Project, Mode::Open) => "Open project".to_owned(),
         (FileKind::Project, Mode::Save) => "Save project as".to_owned(),
         (FileKind::Wav, Mode::Open) => "Import WAV sample".to_owned(),
+        (FileKind::Bin, Mode::Open) => "Import TH3 .bin".to_owned(),
         (FileKind::Bin, Mode::Folder) => "Choose export folder".to_owned(),
         (kind, mode) => format!("{} {}", mode.verb(), kind.label()),
     }

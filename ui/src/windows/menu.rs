@@ -20,6 +20,17 @@ pub fn menu_bar(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
                 app.open_dialog();
                 ui.close_menu();
             }
+            if ui
+                .button("Import .bin…")
+                .on_hover_text(
+                    "Read a released TH3 binary (0x03/0x04/0x05) back into a project; \
+                     the file is re-exported and checked byte for byte",
+                )
+                .clicked()
+            {
+                app.import_bin_dialog();
+                ui.close_menu();
+            }
             if ui.button("Save").clicked() {
                 app.save();
                 ui.close_menu();
@@ -131,4 +142,48 @@ pub fn about(app: &mut OliTrackerApp, ctx: &egui::Context) {
             ui.label("Step 8b: editable Pattern + Orders windows.");
         });
     app.show_about = open;
+}
+
+/// Render the TH3 import report after File → Import .bin… replaced the song: what
+/// the file held, whether re-exporting the imported project is byte-identical to
+/// it, and every value the frozen format could not represent.
+pub fn import_report(app: &mut OliTrackerApp, ctx: &egui::Context) {
+    let Some(report) = app.import_report.as_ref() else {
+        return;
+    };
+    let mut open = true;
+    let mut close = false;
+    egui::Window::new("Imported TH3 .bin")
+        .collapsible(false)
+        .resizable(true)
+        .default_width(560.0)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            if report.round_trip.is_identical() {
+                ui.label(
+                    egui::RichText::new("Re-export is byte-identical to the file.")
+                        .strong()
+                        .color(egui::Color32::from_rgb(120, 200, 120)),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new("Re-export differs from the file:")
+                        .strong()
+                        .color(egui::Color32::from_rgb(230, 180, 90)),
+                );
+            }
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    // Monospace so the byte offsets in a warning line up.
+                    ui.monospace(report.text());
+                });
+            if ui.button("Close").clicked() {
+                close = true;
+            }
+        });
+    if close || !open {
+        app.import_report = None;
+        crate::windows::surrender_focus(ctx);
+    }
 }

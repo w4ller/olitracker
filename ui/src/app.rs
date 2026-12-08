@@ -20,6 +20,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use eframe::egui;
 use olitracker_core::engine::{freq_table, Engine, Timing};
+use olitracker_core::import_th3;
 use olitracker_core::preview::{PreviewBank, VoiceKind};
 use olitracker_core::sample_edit;
 use olitracker_core::save;
@@ -380,6 +381,9 @@ pub struct OliTrackerApp {
     pub export_dir: Option<PathBuf>,
     /// Open confirmation dialog, if any (destructive delete / effect shrink).
     pub confirm: Option<ConfirmDialog>,
+    /// Report of the last File → Import .bin…, shown in its own window until
+    /// dismissed. UI state only: it never enters the song or the undo stack.
+    pub import_report: Option<import_th3::ImportReport>,
     /// Last status message (save/open/edit results), shown in the status bar.
     pub status: Option<String>,
     /// Current project path for Save (None until opened/saved once).
@@ -486,6 +490,7 @@ impl Default for OliTrackerApp {
             browser_dirs: BrowserDirs::default(),
             export_dir: None,
             confirm: None,
+            import_report: None,
             status: None,
             path: None,
             quit_requested: false,
@@ -716,6 +721,55 @@ impl OliTrackerApp {
         self.undo = UndoStack::default();
         self.reset_edit_state();
         self.status = Some(format!("Opened {}", path.display()));
+        Ok(())
+    }
+
+    // --- TH3 `.bin` import ------------------------------------------------
+
+    /// Browse for a TH3 `.bin` (File → Import .bin…).
+    pub fn import_bin_dialog(&mut self) {
+        self.browser_open(FileKind::Bin, crate::fs_browse::Mode::Open);
+    }
+
+    /// Import the TH3 binary at `path` as the current song.
+    ///
+    /// The bytes are decoded by the std-only, read-only
+    /// [`olitracker_core::import_th3`] importer, which also re-exports the result
+    /// and records whether that re-export is **byte-identical** (the report window
+    /// shows both). Nothing here alters the exporter, the layouts or the players:
+    /// the bytes only ever travel `.bin` → [`Song`] → `.bin`.
+    ///
+    /// A rejected file (bad magic / unknown variant / truncated) returns `Err` and
+    /// leaves the current project untouched. On success the project is replaced
+    /// exactly like File → Open, but `path` stays `None`: the imported song is not
+    /// a `.olt` until it is saved, so File → Save asks for a destination.
+    pub fn import_bin(&mut self, path: &Path) -> Result<(), String> {
+        let imported = import_th3::import_file(path)
+            .map_err(|e| format!("Imported nothing, {}: {e}", path.display()))?;
+        let import_th3::Imported { song, report } = imported;
+        let summary = report.summary.clone();
+        let warnings = report.warnings.len();
+        let identical = report.round_trip.is_identical();
+
+        self.song = song;
+        self.path = None;
+        self.selection = Selection::default();
+        self.undo = UndoStack::default();
+        self.reset_edit_state();
+        self.status = Some(format!(
+            "Imported {}: TH3 0x{:02X}, {} order(s), {} rows/pattern, {} B file — {}",
+            path.display(),
+            summary.variant,
+            summary.order_count,
+            summary.pattern_length,
+            summary.file_size,
+            match (identical, warnings) {
+                (true, 0) => "re-export byte-identical".to_owned(),
+                (true, n) => format!("re-export byte-identical, {n} warning(s)"),
+                (false, _) => "re-export differs (see the report)".to_owned(),
+            }
+        ));
+        self.import_report = Some(report);
         Ok(())
     }
 
@@ -1741,8 +1795,9 @@ impl OliTrackerApp {
             FileKind::Project if mode == Mode::Open => self.open_song(path),
             FileKind::Project => self.write_song(path),
             FileKind::Wav if mode == Mode::Open => self.import_wav(path).map(|_| ()),
-            // A `.bin` is never opened or saved from the UI: exporting writes it
-            // (`export_target_to_file`); only its folder is chosen (above).
+            FileKind::Bin if mode == Mode::Open => self.import_bin(path),
+            // Exporting writes the `.bin` (`export_target_to_file`); from the UI
+            // only its folder is chosen (above).
             _ => Err(format!("{}: no action for this file kind", path.display())),
         }
     }
@@ -2478,6 +2533,7 @@ impl OliTrackerApp {
         // Overlay windows.
         windows::export_popup::show(self, ctx);
         windows::menu::about(self, ctx);
+        windows::menu::import_report(self, ctx);
         self.browser_ui(ctx);
         self.confirm_ui(ctx);
 
@@ -3454,6 +3510,78 @@ mod tests {
             "only the directory changes, the file name is unchanged"
         );
         assert!(app.status.as_deref().unwrap().contains("Export folder"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- TH3 `.bin` import -------------------------------------------------
+
+    /// A one-note 0x03 song exported the way File → Export does it.
+    fn exported_v03() -> Vec<u8> {
+        let mut song = Song::new(Target::Th3V03);
+        song.name = "exported".into();
+        song.pattern_length = 16;
+        song.patterns = vec![
+            vec![Pattern::new(16)],
+            vec![Pattern::new(16)],
+            vec![Pattern::new(16)],
+        ];
+        song.patterns[0][0].rows[0].note = Some(48);
+        song.patterns[0][0].rows[0].instrument = Some(0);
+        song.patterns[0][0].rows[0].volume = Some(15);
+        th3::export(&song).expect("the fixture song exports")
+    }
+
+    #[test]
+    fn import_bin_dialog_opens_the_browser_for_a_th3_file() {
+        let mut app = blank();
+        app.import_bin_dialog();
+        let browser = app.browser.as_ref().expect("browser opens");
+        assert_eq!(browser.kind, FileKind::Bin);
+        assert_eq!(browser.mode, crate::fs_browse::Mode::Open);
+    }
+
+    #[test]
+    fn browser_choice_imports_a_th3_bin_and_shows_the_report() {
+        let dir = temp_dir("import_bin");
+        let path = dir.join("my tune.bin");
+        let bin = exported_v03();
+        std::fs::write(&path, &bin).expect("write the exported bytes");
+
+        let mut app = blank();
+        app.song.name = "live".into();
+        app.apply_browser_choice(FileKind::Bin, crate::fs_browse::Mode::Open, &path)
+            .expect("importing an exported file works");
+
+        assert_eq!(app.song.name, "my tune", "the song is named after the file");
+        assert_eq!(app.path, None, "an imported project has no .olt path yet");
+        assert_eq!(app.undo.depth(), 0, "the import is the new baseline");
+        assert!(app.status.as_deref().unwrap().contains("Imported"), "{:?}", app.status);
+
+        let report = app.import_report.as_ref().expect("the report window opens");
+        assert_eq!(report.summary.variant, 0x03);
+        assert!(report.round_trip.is_identical(), "{}", report.round_trip.describe());
+        assert_eq!(
+            th3::export(&app.song).expect("the imported song re-exports"),
+            bin,
+            "song -> .bin reproduces the imported file"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_bin_rejects_a_non_th3_file_without_touching_the_project() {
+        let dir = temp_dir("import_bin_bad");
+        let path = dir.join("nope.bin");
+        std::fs::write(&path, b"not a th3 file at all").expect("write the bogus file");
+
+        let mut app = blank();
+        app.song.name = "keep me".into();
+        let err = app.import_bin(&path).expect_err("a bogus file is rejected");
+        assert!(err.contains("Imported nothing"), "the reason is surfaced: {err}");
+        assert_eq!(app.song.name, "keep me", "the project is untouched");
+        assert!(app.import_report.is_none(), "no report for a rejected file");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
