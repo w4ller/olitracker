@@ -265,8 +265,8 @@ Richer editing across the windows, no new dependencies (commits `4f57155`,
   `Song::{remove_instrument, remove_wavetable, remove_sample}` (pure pre-checks
   `users_of_wavetable` / `users_of_sample` / `cell_count_using_instrument`).
 - Instrument editor: name, source type + index, default volume `0..=$F`, waveform
-  preview of the resolved source + cursor note (audible audition still a
-  placeholder).
+  preview of the resolved source + cursor note (plus an oversize warning for a
+  sample source, step 8f), and an audible "Play note" (step 8e).
 - Export popup: one row per TH3 target (size + `ExportReport` warnings), tempo
   selector on a clone, used wavetable/sample counts, Export writes
   `<project>_vXX.bin` next to the project via the shared `atomic_write_bytes`.
@@ -274,8 +274,8 @@ Richer editing across the windows, no new dependencies (commits `4f57155`,
   `effects_lost_if_reduced_to`.
 - Focus addendum: clicking the Pattern/Orders grid surrenders egui focus; Enter/Esc
   in BPM/pattern-length drops focus (gate `should_blur_on_key`).
-- Wavetable and sample editors remain placeholders. No `.bin`/snapshot change;
-  player/TH3/timing/root 2 untouched.
+- Wavetable editor fully implemented (step 8d), sample editor fully implemented
+  (step 8f). No `.bin`/snapshot change; player/TH3/timing/root 2 untouched.
 
 ## UI step 8d (done)
 
@@ -335,6 +335,46 @@ stopped. `app.playing` (not `stream.is_some()`) now means "playing".
   notes 36/40/43 = one 360 ms burst peaking at 130/165/200 Hz (C/E/G, in tune
   with the freq table), exact zeros at rest. 141 tests green, warning-free.
 
+## Sample editor + WAV import (UI step 8f, done)
+
+Milestone 5 is complete: a real source-resolution sample editor, std-only WAV
+import, and the same quantized path for preview and export.
+
+- **WAV import** (`core/src/wav.rs`, no dependency): `parse_wav` →
+  `WavPcm { rate_hz, channels, bits, samples }` (PCM 8/16/24-bit, mono or stereo
+  averaged down, chunk skip + RIFF pad, clamped sizes) with `WavError`; UI entry
+  points are File → **Import WAV…** (reuses the path text-field dialog,
+  `PathDialogKind::ImportWav`) and the `wav` button in the Samples list. Import
+  is one undo snapshot and selects the new sample (source rate is kept, the DAC
+  bytes are resampled to the target's `pcm_tick_rate()`).
+- **Editing works on the retained source** (`SourcePcm`, full-resolution i16):
+  the pure ops live in `core/src/sample_edit.rs` (`target_range`, `trim`, `cut`,
+  `reverse`, `normalize`, `gain`, `remove_dc`, `fade_in/out`, `silence`,
+  `div_round`, `clamp_range`). `app::apply_sample_op` is the only entry point:
+  one undo snapshot, `refresh_cache` afterwards, selection cleared only by the
+  resizing ops.
+- **Exactness contract:** a legacy sample (`source == None`, `data`
+  authoritative) is converted with `Sample::ensure_source` →
+  `dequantize_levels` (`round(n*65535/max) - 32768`), the verified inverse of
+  `quantize_sample` at the same rate, so opening/editing a legacy sample changes
+  **zero** exported bytes (test `editing_a_legacy_sample_keeps_its_exported_bytes`).
+  The DAC bytes always come from `resolved_sample_data`, i.e. the exporter's own
+  bytes are what the plots and the audition use.
+- **Oversize reporting:** `refresh_cache` deliberately does *not* truncate to
+  `MAX_SAMPLE_LEN`; `sample_size_warning` reports the length and the UI shows it
+  in the sample editor, the instrument editor and the export popup (the exporter
+  truncates at export time, which is a frozen behaviour).
+- **Editor UI** (`ui/src/windows/sample_editor.rs`): name row, read-only
+  source/DAC/loop metadata, transport row (Play note C-4 ≈0.5 s on the shared
+  preview voices at the volume of the first instrument using the sample, loop
+  checkbox + clamped start), view row (steps/lines, zoom ±, fit, scroll), source
+  plot with drag selection (click clears; no selection ⇒ whole sample) beside the
+  quantized preview, and the operation buttons. Zoomed out = min/max envelope,
+  zoomed in = Steps/Lines trace. Pure helpers `visible_span` / `index_at` /
+  `envelope` are unit-tested (4 tests), the app-side behaviour has 7 more.
+- 179 tests green (1 ignored hardware test), warning-free; no `.bin`, snapshot,
+  `Cargo.toml`/`Cargo.lock` change; player/TH3/timing/root 2 untouched.
+
 ## Not verified yet (needs the user)
 
 - **Interactive audition was not smoke-tested here** (no desktop session). The
@@ -347,6 +387,15 @@ stopped. `app.playing` (not `stream.is_some()`) now means "playing".
   preview; the instrument editor's "Play note" sounds and stops by itself; losing
   window focus stops a held drone; Play still loops the demo arpeggio
   (`preview_song()` in `ui/src/main.rs`) and Stop silences it.
+- **Sample editor not smoke-tested here** (no desktop session; the logic is
+  unit-tested, the drawing is not). To check in `cargo run -p olitracker-ui`:
+  File → Import WAV… with an 8-, 16- and 24-bit WAV plus a stereo one (status
+  reports rate/bits/length); drag on the source plot to select and confirm the
+  shading follows the pointer; run every operation and undo each; `trim`/`cut`
+  drop the selection; the loop checkbox stores a start and switches to one-shot;
+  Play note sounds the resolved bytes and stops by itself; zoom ±/fit/scroll keep
+  the plot sensible; the quantized preview matches the export (export after an
+  edit and inspect the `.bin`).
 
 ## Toolchain constraints (important)
 
@@ -370,12 +419,16 @@ The machine has rustc/cargo **1.75.0** (no rustup); both crates declare
 
 ## Next steps (in order)
 
-1. User smoke test: `cargo run -p olitracker-ui` (Play/Stop audio).
+1. User smoke test: `cargo run -p olitracker-ui` (Play/Stop audio, sample editor
+   with an imported WAV).
 2. Verify the committed `demo_v03.bin` (345 bytes, magic `TH3\x03`, 1 order,
    1 tempo event) in the olitracker3v inspector (green banner expected), then
    on DCmoto with main.asm.
-3. Milestone 3: pattern editor widget (keyboard-driven, Furnace-style).
-4. Optional: re-evaluate eframe 0.29 once a newer toolchain is available.
+3. Backlog: **audition while playing** (free-channel polyphony) — the sample
+   editor it was waiting for is done; the two open choices are "takeover =
+   release vs duck" and "volume-0 channel counts as free or busy".
+4. Milestone 3: pattern editor widget (keyboard-driven, Furnace-style).
+5. Optional: re-evaluate eframe 0.29 once a newer toolchain is available.
 
 ## Open decisions
 
@@ -392,8 +445,8 @@ The machine has rustc/cargo **1.75.0** (no rustup); both crates declare
   `progress.md` backlog with a design sketch — a read-only
   `Engine::channel_sounding(ch)` query, per-voice channel assignment in
   `PreviewBank`, the mask handed to the mixer from the audio callback, and the
-  cursor channel tried first. To be decided and implemented **after the sample
-  editor** (milestone 5). Pending choice: when the song takes a channel over, drop
+  cursor channel tried first. Next item (the sample editor it waited for is
+  done, step 8f). Pending choice: when the song takes a channel over, drop
   the preview voice (proposal) or mute it and resume when the channel frees.
 - Song file format: decided (`docs/DECISIONS.md` #16) — hand-rolled, std-only,
   versioned text `.olt` in `core` (no serde). The earlier MessagePack/rmp-serde

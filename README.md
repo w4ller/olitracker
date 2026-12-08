@@ -36,6 +36,6 @@ and on DCmoto / real hardware with the matching player.
 1. [x] Workspace skeleton, docs, rules, memory bank, core model + engine + 0x03 exporter
 2. [x] Real-time preview in the UI (cpal) driven by `olitracker_core::engine::Engine`
 3. [ ] Pattern editor (note / instrument / volume / effect)
-4. [ ] Wavetable editor (hex view + drawable waveform canvas)
-5. [ ] Sample editor (load any audio file, trim, resample, quantize to 0..=21)
+4. [x] Wavetable editor (hex view + drawable waveform canvas)
+5. [x] Sample editor (WAV import, trim / reverse / gain / fades, quantize to 0..=21)
 6. [ ] Exporter variants 0x04 and 0x05 + end-to-end hardware tests

@@ -318,19 +318,57 @@
         snapshot, `Cargo.toml`/`Cargo.lock` change; player/TH3/timing/root 2
         untouched.
 
+- [x] UI step 8f — real sample editor + std-only WAV import (milestone 5).
+      - **Item 1, WAV reader** (`core/src/wav.rs`, commit `0522928`): `to_wav_mono16`
+        / `write_wav_mono16` split, `WavPcm { rate_hz, channels, bits, samples }`,
+        `WavError` (9 variants + `Display`) and `parse_wav` — PCM 8/16/24-bit, mono
+        or stereo (averaged down to mono), unknown chunks skipped including the RIFF
+        pad byte, clamped sizes, no external crate. 9 tests.
+      - **Item 2, edit ops + source model** (commit `33060fb`): `core/src/sample_edit.rs`
+        (pure `Selection`, `target_range`, `trim`, `cut`, `reverse`, `normalize`,
+        `gain`, `remove_dc`, `fade_in/out`, `silence`, `div_round` half-away-from-zero,
+        `clamp_range`) + `Sample::ensure_source` / `Sample::refresh_cache` /
+        `dequantize_levels` (revised to `round(n*65535/max)-32768`, the exact inverse
+        of `quantize_sample`) and `sample_size_warning` vs `MAX_SAMPLE_LEN`. 13 tests.
+      - **Item 1 (UI), import** (commit `43f59f8`): `PathDialogKind::ImportWav`,
+        `import_wav_dialog`, `import_wav` (one undo snapshot, selects the new sample,
+        status with rate/length + size warning), File → Import WAV… and a `wav`
+        button in the Samples list. 3 tests with synthetic temp WAVs.
+      - **Item 2 (UI), editor** (commit `42ad85d`): `windows/sample_editor.rs` is a
+        real editor now — name row, read-only source/DAC/loop metadata + oversize
+        warning, transport row (Play note C-4, loop checkbox + clamped start), view
+        row (steps/lines, zoom ±, fit, scroll), a source plot with drag selection
+        beside the quantized preview (`resolved_sample_data`, same bytes as the
+        exporter/preview), and the nine operations; min/max envelope when zoomed
+        out, Steps/Lines trace when zoomed in. App side: `SampleOp` (+`label`,
+        `resizes`), view state, `sample_target_rate`, `apply_sample_op`,
+        `set_sample_loop_start`, `preview_sample_play_note` (shared preview voices,
+        ~0.5 s gate, volume of the first instrument using the sample). 11 new tests,
+        including "editing a legacy sample keeps the exported bytes".
+      - **Item 3** (commit `63262a2`): the oversize warning also shows in the
+        instrument editor (under the sample waveform, with rate) and in the export
+        popup (one line per oversized sample actually used by a cell of a target
+        with a PCM channel).
+      - 179 tests green (1 hardware test ignored), warning-free; no `.bin`, snapshot,
+        `Cargo.toml`/`Cargo.lock` change; player/TH3/timing/root 2 untouched.
+        `docs/UI_SPEC.md` updated (sample editor, WAV import, export popup,
+        instrument editor, code layout).
+
 ## In progress
 
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
 - [ ] User smoke test of the UI audio preview (`cargo run -p olitracker-ui`).
+- [ ] User smoke test of the sample editor (import 8/16/24-bit + stereo WAV, drag
+      selection, each operation + undo, loop toggle, Play note).
 
 ## Backlog
 
 - [ ] Milestone 3: pattern editor (note/ins/vol/fx).
 - [ ] Milestone 4: wavetable editor (hex + drawable waveform).
-- [ ] Milestone 5: sample editor (load/trim/resample/quantize 0..=21).
+- [x] Milestone 5: sample editor (load/trim/resample/quantize 0..=21) — step 8f.
 - [ ] Milestone 6: hardware/DCmoto playback tests for 0x04/0x05 (exporters + byte-level tests done).
-- [ ] **Audition while playing — free-channel polyphony** (design below; decide and
-      implement **after the sample editor**, milestone 5). Today
+- [ ] **Audition while playing — free-channel polyphony** (design below; next item,
+      the sample editor it waited for is done). Today
       `start_playback_at` calls `silence_preview()`, so the keyboard is dead while
       the song runs. Goal: keyboard voices use only the channels the song is
       **not** currently sounding — song has priority, the pattern-cursor channel

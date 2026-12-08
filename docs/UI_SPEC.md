@@ -116,7 +116,8 @@ now, decision 14). The model is `olitracker_core::song`; export is
 - **Data read/written:** `song.instruments`, `song.wavetables`, `song.samples`
   (names only here).
 - **Actions:** select (clicking drives the editors), add, duplicate, delete,
-  rename. IDs are indices, shown in hex. Deleting an item that is still referenced
+  rename, and (Samples row) **import a WAV** with the `wav` button. IDs are
+  indices, shown in hex. Deleting an item that is still referenced
   opens a confirmation listing its users (instruments referencing a
   wavetable/sample; cell count for an instrument); on confirm the references are
   reindexed so the song stays consistent (`Song::{remove_wavetable,
@@ -138,10 +139,12 @@ now, decision 14). The model is `olitracker_core::song`; export is
   `0..=$F` (a **default applied when a note is entered**; it never multiplies or
   gates the cell volume — decision 1, Q3); preview = a small waveform of the
   resolved source (`quantize_wavetable` / `resolved_sample_data`, same as export)
-  plus the note under the pattern cursor. Clicking this editor (or the
-  instrument list) marks the instrument as the **audition source**, whose
-  resolved instrument/volume is shown in the status bar. Audible single-note
-  audition is **not implemented yet** (needs a second audio stream).
+  — a sample shows a warning line when its resolved length exceeds
+  `MAX_SAMPLE_LEN` — plus the note under the pattern cursor and a **Play note
+  (C-4)** button gated to ~0.5 s. Clicking this editor (or the instrument list)
+  marks the instrument as the **audition source**, whose resolved
+  instrument/volume is shown in the status bar; the keyboard auditions it
+  polyphonically on the shared stream (step 8e).
 - **Not copied from Furnace:** macros, envelopes, arpeggio tables, FM/other
   chip parameters.
 
@@ -173,18 +176,43 @@ now, decision 14). The model is `olitracker_core::song`; export is
 
 ## Sample editor
 
-- **Purpose:** edit one sample.
+- **Purpose:** edit one sample at source resolution.
 - **Data read/written:** `Sample { name, data, source, loop_start }`.
   `source: Option<SourcePcm>` keeps the full-resolution mono data from WAV
   import; when `Some` it is authoritative and `data` is a derived cache
   produced by `quantize_sample(source, profile, target_rate)` (resample to the
   PCM tick rate, normalize signed i16 → `0..=max`); `None` only for legacy/demo
-  data where `data` is authoritative (decision 9).
-- **Actions:** WAV import (mono, resampled to the target rate); trim; loop start
-  (optional, forward only); preview the quantized result; show original vs
-  quantized waveform.
+  data where `data` is authoritative (decision 9). Editing an operation that
+  needs a source on a legacy sample converts it once with
+  `Sample::ensure_source` (`dequantize_levels`, the exact inverse of
+  `quantize_sample` at the target rate) — opening/editing a legacy sample
+  changes **zero** exported bytes. `Sample::refresh_cache` re-derives `data` and
+  keeps `loop_start` inside the new length; the cache is deliberately **not**
+  truncated to `MAX_SAMPLE_LEN`, so `sample_size_warning` can report an
+  oversized sample (the exporter truncates it at export time).
+- **Imported WAVs:** std-only RIFF/WAVE reader (`core/src/wav.rs`,
+  `parse_wav` → `WavPcm { rate_hz, channels, bits, samples }`): PCM 8/16/24-bit,
+  mono or stereo (averaged down to mono), extra chunks skipped with the RIFF pad
+  byte, sizes clamped. The bit depth is canonicalised to i16 in `source`; the
+  file's own depth/channel count is only shown in the status line.
+- **Actions:** File → **Import WAV…** (path text field, no new dependency) or the
+  `wav` button in the Samples list — one undo snapshot, the new sample becomes
+  the selection, status reports rate/length (and the oversize warning);
+  rename; **drag on the source plot** to select (click clears it — no selection
+  means the whole sample); **trim / cut / reverse / normalize / gain (1–800 %) /
+  remove DC / fade in / fade out / silence**, each one undo snapshot and a no-op
+  when nothing changes; **loop** checkbox + clamped start index (one-shot when
+  off); **Play note (C-4)** auditions the resolved bytes on the shared preview
+  voices, gated to ~0.5 s, at the volume of the first instrument pointing at the
+  sample; **steps/lines** plot mode, zoom ±/fit and a scroll index — zoomed out
+  the waveform is a min/max envelope, zoomed in a Steps/Lines trace; a
+  **quantized preview** beside the source drawn with `resolved_sample_data` (the
+  same resolver as the exporter and the preview), so what is shown is what is
+  heard and exported.
 - **Not copied from Furnace:** bit-depth/resample dialogs that mutate the source
-  in place — we keep the source and quantize as a derived view.
+  in place — we keep the source and quantize as a derived view; no low-pass
+  filter, no resampling to an arbitrary rate, no sample-accurate loop points
+  beyond the forward loop start.
 
 ## Speed / BPM + pattern length panel
 
@@ -205,7 +233,9 @@ now, decision 14). The model is `olitracker_core::song`; export is
   summary (used wavetables/samples, size) and the warnings from the exporter
   (e.g. "0x05: volumes ignored in N cells", decision 4). Effect warnings come from
   `th3::ExportReport` (`ignored_extra_columns`, `ignored_unsupported`) and are
-  advisory counts, never errors.
+  advisory counts, never errors; samples whose resolved length exceeds
+  `MAX_SAMPLE_LEN` get one warning line per target row (same message as the
+  sample and instrument editors).
 - **Actions:** one row per TH3 target (0x03/0x04/0x05) showing exported size and
   the warnings; a tempo-mode selector (Legacy/Exact, applied to a **clone** so
   exporting never edits the project); a summary of used wavetable/sample
@@ -251,8 +281,14 @@ default volume; **play from cursor** / **play from order start** (`Engine::with_
 (draw / resize with resample / presets / Dec-Hex / quantized preview), added
 list **reordering** (`↑`/`↓` with reference remap) and an **audition-source**
 readout in the status bar (the last-clicked panel decides whether the pattern
-cursor or the selected list item is the audition source). The **sample** editor
-is still a placeholder. Pattern editing helpers live on the model (`Song::{row, row_mut,
+cursor or the selected list item is the audition source). Step 8e made the
+audition **audible** (polyphonic preview voices on one persistent stream, gated
+by the target budget/tuning). Step 8f makes the **sample** editor real: std-only
+WAV import (`core/src/wav.rs` + pure ops in `core/src/sample_edit.rs`), a
+zoomable source plot with drag selection, trim/cut/reverse/normalize/gain/remove
+DC/fades/silence on the retained source with one undo snapshot each, loop
+toggle/start, an audition button and the quantized preview beside it. Pattern
+editing helpers live on the model (`Song::{row, row_mut,
 set_pattern_length, insert_row, delete_row, add_pattern, order_pattern}`,
 `Row::is_empty`); the sounding row comes from a read-only `Engine::position()`
 shared through an `AtomicUsize` by the audio callback. There is no file-dialog
