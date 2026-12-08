@@ -329,6 +329,48 @@
 - [ ] Milestone 4: wavetable editor (hex + drawable waveform).
 - [ ] Milestone 5: sample editor (load/trim/resample/quantize 0..=21).
 - [ ] Milestone 6: hardware/DCmoto playback tests for 0x04/0x05 (exporters + byte-level tests done).
+- [ ] **Audition while playing — free-channel polyphony** (design below; decide and
+      implement **after the sample editor**, milestone 5). Today
+      `start_playback_at` calls `silence_preview()`, so the keyboard is dead while
+      the song runs. Goal: keyboard voices use only the channels the song is
+      **not** currently sounding — song has priority, the pattern-cursor channel
+      is tried first. Hard constraint: a *read-only* engine accessor; the player,
+      the timing constants, `samples_per_row` and the exports stay untouched.
+      Sketch:
+      1. `core::engine`: `Engine::channel_sounding(ch) -> bool` (+
+         `sounding_channels() -> [bool; 3]`), a pure `&self` query over state
+         `next_row`/`tick` already maintain: a channel sounds when its increment
+         is non-zero (`freq` for wavetable channels, `pcm_inc` for the 0x04 PCM
+         channel), its volume is non-zero (`VOLUME_TABLE[0][*]` is all zeros, so
+         a volume-0 channel adds nothing to the DAC) and `!finished`. No effect on
+         row scheduling, tick clocks or `Timing`.
+      2. `core::preview`: give each `Voice` a `channel: usize`; add
+         `trigger_on(channel, …)` / `trigger_gated_on(…)`, `release_channel(ch)`,
+         `slot_channel(slot)` and `set_busy([bool; 3])` (a voice whose channel
+         became busy stops contributing). At most one voice per channel, so the
+         preview can only ever claim the free channels' budget: song ≤ 63 by
+         construction, preview only on free channels => the sum is already ≤ 63
+         and `mix_tick`'s `min(63)` stays a pure safety net.
+      3. `ui::audio::AudioShared::next_dac`: hand the engine's mask to the preview
+         before mixing (once per buffer — the lock makes it stable for the whole
+         buffer), so the song takes a channel back without the UI thread.
+      4. `ui::app`: `preview_note_on` picks a free channel — `cursor_channel()`
+         first, then the remaining ones — and returns `None` with a status hint
+         ("all channels busy") when none is free; `start_playback_at` stops
+         calling `silence_preview()` and reconciles instead (voices on channels
+         the song now sounds are dropped). `held_keys` keeps the channel so a
+         key-up releases exactly that voice.
+      5. Tests: core (`channel_sounding` for empty / OFF / volume-0 / finished;
+         per-channel allocate, reject, release; one voice per channel), ui (song
+         + preview never exceeds 63; a voice on a channel the song takes goes
+         silent; cursor-channel-first allocation; key-up after a takeover does not
+         cut the song).
+      Open decision inside the item: a preview voice on a channel the song takes
+      over is either **released** (the key must be re-pressed) or **muted and
+      resumed** when that channel frees up again (OFF / empty rows). Proposal:
+      release — predictable and cheap; "resume" needs per-voice ducking state.
+      Side note: 0x05 has no instrument/volume columns, so per-channel takeover
+      there is purely frequency based.
 - [ ] CoCo target preset (needs CoCo player addresses first; new variant 0x06+).
 - [ ] Toolchain: move to rustc >= 1.85 (removes the pinned dependencies and
       allows eframe 0.29+ with `DragValue::range`).

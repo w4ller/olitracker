@@ -388,6 +388,13 @@ The machine has rustc/cargo **1.75.0** (no rustup); both crates declare
   state sits behind an `Arc<Mutex<AudioShared>>`, so swapping the engine or
   voices takes effect immediately; a full command channel (send edits into the
   running engine without restarting the row) is still postponed to milestone 3.
+- Audition while the song plays (free-channel polyphony): recorded in
+  `progress.md` backlog with a design sketch — a read-only
+  `Engine::channel_sounding(ch)` query, per-voice channel assignment in
+  `PreviewBank`, the mask handed to the mixer from the audio callback, and the
+  cursor channel tried first. To be decided and implemented **after the sample
+  editor** (milestone 5). Pending choice: when the song takes a channel over, drop
+  the preview voice (proposal) or mute it and resume when the channel frees.
 - Song file format: decided (`docs/DECISIONS.md` #16) — hand-rolled, std-only,
   versioned text `.olt` in `core` (no serde). The earlier MessagePack/rmp-serde
   idea is dropped.
