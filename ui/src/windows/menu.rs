@@ -29,6 +29,15 @@ pub fn menu_bar(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
                 ui.close_menu();
             }
             ui.separator();
+            if ui
+                .button("Import WAV…")
+                .on_hover_text("Import a PCM WAV file as a new sample (source resolution)")
+                .clicked()
+            {
+                app.import_wav_dialog();
+                ui.close_menu();
+            }
+            ui.separator();
             if ui.button("Export…").clicked() {
                 app.windows.export_popup = true;
                 ui.close_menu();

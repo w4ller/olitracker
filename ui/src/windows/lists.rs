@@ -150,6 +150,13 @@ fn wavetables_section(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
 fn samples_section(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
     ui.collapsing("Samples", |ui| {
         toolbar(app, ui, ListKind::Sample);
+        if ui
+            .small_button("wav")
+            .on_hover_text("Import a PCM WAV file as a new sample (or File → Import WAV…)")
+            .clicked()
+        {
+            app.import_wav_dialog();
+        }
         if app.song.samples.is_empty() {
             ui.weak("(none)");
         }

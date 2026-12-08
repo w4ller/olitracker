@@ -23,10 +23,12 @@ use olitracker_core::engine::{freq_table, Engine, Timing};
 use olitracker_core::preview::{PreviewBank, VoiceKind};
 use olitracker_core::save;
 use olitracker_core::song::{
-    quantize_wavetable, resolved_sample_data, Instrument, InstrumentSource, Pattern, Row,
-    Sample as SongSample, Song, Target, TempoMode, Wavetable, NOTE_PAUSE, WAVE_LEN, WAVE_MAX,
+    quantize_wavetable, resolved_sample_data, sample_size_warning, Instrument, InstrumentSource,
+    Pattern, Row, Sample as SongSample, Song, Target, TempoMode, Wavetable, MAX_SAMPLE_LEN,
+    NOTE_PAUSE, WAVE_LEN, WAVE_MAX,
 };
 use olitracker_core::th3;
+use olitracker_core::wav;
 
 use crate::audio::{build_stream, AudioShared};
 use crate::windows;
@@ -254,10 +256,13 @@ impl WindowVisibility {
 }
 
 /// Which action a simple path-entry dialog performs. There is no file-dialog
-/// dependency (a new crate needs approval), so Open/Save As use a text field.
+/// dependency (a new crate needs approval), so Open/Save As/Import use a text
+/// field.
 pub enum PathDialogKind {
     Open,
     SaveAs,
+    /// Import a WAV file as a new sample (step 8f).
+    ImportWav,
 }
 
 /// State for the modal path-entry dialog used by Open / Save As.
@@ -470,6 +475,78 @@ impl OliTrackerApp {
             Some(path) => self.write_song(&path),
             None => self.save_as_dialog(),
         }
+    }
+
+    // --- WAV import (sample editor, step 8f) -------------------------------
+
+    /// Prompt for a `.wav` path (File → Import WAV…, or the Samples list button).
+    /// Prefilled with the project directory so an import usually needs one click.
+    pub fn import_wav_dialog(&mut self) {
+        let dir = self
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        self.dialog = Some(PathDialog {
+            kind: PathDialogKind::ImportWav,
+            path: if dir.is_empty() {
+                String::new()
+            } else {
+                format!("{dir}/")
+            },
+            error: None,
+        });
+    }
+
+    /// Import `path` as a new sample and select it (one undo snapshot).
+    ///
+    /// The file is parsed by the std-only [`olitracker_core::wav`] reader, so a
+    /// compressed/float or >2-channel WAV is rejected with the parser's message
+    /// and nothing is added. The sample keeps the **source** (full-resolution mono
+    /// i16 at the file's own rate); the DAC bytes stay derived
+    /// ([`Sample::refresh_cache`]), so import never alters what is exported.
+    pub fn import_wav(&mut self, path: &Path) -> Result<usize, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let parsed = wav::parse_wav(&bytes).map_err(|e| e.to_string())?;
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("sample {:02X}", self.song.samples.len()));
+
+        let mut sample = SongSample {
+            name,
+            data: Vec::new(),
+            source: Some(parsed.to_source()),
+            loop_start: None,
+        };
+        let profile = self.song.target.profile();
+        let rate = Timing::for_target(self.song.target).pcm_tick_rate();
+        sample.refresh_cache(&profile, rate);
+
+        let idx = self.song.samples.len();
+        let warning = sample_size_warning(&sample, &profile, rate);
+        let frames = parsed.samples.len();
+        let summary = format!(
+            "Imported sample {idx:02X} {}: {} Hz, {} bit, {} ch, {frames} frames -> {} B at {rate} Hz",
+            sample.name,
+            parsed.rate_hz,
+            parsed.bits,
+            parsed.channels,
+            sample.data.len()
+        );
+        self.push_undo();
+        self.song.samples.push(sample);
+        self.selection.sample = idx;
+        self.status = Some(format!(
+            "{summary}{}",
+            warning
+                .map(|len| format!(" — warning: {len} B exceeds the {MAX_SAMPLE_LEN} B player limit"))
+                .unwrap_or_default()
+        ));
+        Ok(idx)
     }
 
     /// Atomically write the current song to `path` (temp file + rename).
@@ -1504,16 +1581,17 @@ impl OliTrackerApp {
                 return;
             };
             let mut open = true;
-            let title = match dialog.kind {
-                PathDialogKind::Open => "Open project (.olt)",
-                PathDialogKind::SaveAs => "Save project as (.olt)",
+            let (title, label) = match dialog.kind {
+                PathDialogKind::Open => ("Open project (.olt)", "Path to .olt file:"),
+                PathDialogKind::SaveAs => ("Save project as (.olt)", "Path to .olt file:"),
+                PathDialogKind::ImportWav => ("Import WAV sample (.wav)", "Path to .wav file:"),
             };
             egui::Window::new(title)
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label("Path to .olt file:");
+                    ui.label(label);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut dialog.path).desired_width(420.0),
                     );
@@ -1550,6 +1628,23 @@ impl OliTrackerApp {
         };
         let path = PathBuf::from(dialog.path.trim());
         match dialog.kind {
+            PathDialogKind::ImportWav => {
+                if path.as_os_str().is_empty() {
+                    self.dialog = Some(PathDialog {
+                        kind: PathDialogKind::ImportWav,
+                        path: dialog.path,
+                        error: Some("path is empty".to_owned()),
+                    });
+                    return;
+                }
+                if let Err(err) = self.import_wav(&path) {
+                    self.dialog = Some(PathDialog {
+                        kind: PathDialogKind::ImportWav,
+                        path: dialog.path,
+                        error: Some(format!("Import failed: {err}")),
+                    });
+                }
+            }
             PathDialogKind::Open => {
                 if let Err(err) = self.open_song(&path) {
                     self.dialog = Some(PathDialog {
@@ -2756,6 +2851,81 @@ mod tests {
         app.selection.instrument = 0;
         assert_eq!(app.current_audition(), Some((0, 12)));
         assert!(app.voice_data_for(0).is_some());
+    }
+
+    // --- WAV import (step 8f, item 1) --------------------------------------
+
+    /// A unique temp path for one test (no fixtures, no new dependency).
+    fn temp_wav(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("olitracker_test_{}_{name}.wav", std::process::id()))
+    }
+
+    #[test]
+    fn import_wav_adds_a_source_sample_and_one_undo_step() {
+        let path = temp_wav("import_ok");
+        // 0.1 s at 22.05 kHz -> 500 bytes at the 5 kHz PCM tick rate.
+        let frames = 2_205usize;
+        let floats: Vec<f32> = (0..frames)
+            .map(|i| ((i % 100) as f32 / 100.0) - 0.5)
+            .collect();
+        let bytes = wav::to_wav_mono16(&floats, 22_050);
+        std::fs::write(&path, &bytes).expect("write the synthetic WAV");
+
+        let mut app = blank();
+        assert!(app.undo.depth() == 0, "nothing to undo yet");
+        let idx = app.import_wav(&path).expect("import succeeds");
+        assert_eq!(idx, 0);
+        assert_eq!(app.selection.sample, 0, "the imported sample is selected");
+        assert_eq!(app.undo.depth(), 1, "one undo snapshot per import");
+
+        let rate = Timing::for_target(app.song.target).pcm_tick_rate();
+        let profile = app.song.target.profile();
+        let sample = &app.song.samples[0];
+        assert_eq!(sample.source.as_ref().unwrap().rate_hz, 22_050, "rate kept");
+        assert_eq!(sample.source.as_ref().unwrap().samples.len(), frames);
+        assert_eq!(sample.name, path.file_stem().unwrap().to_string_lossy());
+        assert_eq!(
+            resolved_sample_data(sample, &profile, rate).len(),
+            frames * rate as usize / 22_050,
+            "the DAC cache is derived at the target PCM rate"
+        );
+        assert_eq!(
+            sample.data,
+            resolved_sample_data(sample, &profile, rate).into_owned(),
+            "the cache holds exactly the resolved bytes"
+        );
+        assert!(
+            app.status.as_deref().unwrap().contains("Imported sample 00"),
+            "status reports the import: {:?}",
+            app.status
+        );
+
+        // Undo removes the sample again.
+        app.undo_edit();
+        assert!(app.song.samples.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn import_wav_rejects_a_non_wav_file_without_touching_the_song() {
+        let path = temp_wav("import_bad");
+        std::fs::write(&path, b"not a wav file at all").expect("write the bogus file");
+        let mut app = blank();
+        let err = app.import_wav(&path).expect_err("a bogus file is rejected");
+        assert!(err.contains("RIFF"), "the parser message is surfaced: {err}");
+        assert!(app.song.samples.is_empty(), "nothing was added");
+        assert_eq!(app.undo.depth(), 0, "no undo step for a failed import");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn import_wav_dialog_opens_with_the_wav_kind() {
+        let mut app = blank();
+        app.path = Some(std::path::PathBuf::from("/tmp/song.olt"));
+        app.import_wav_dialog();
+        let dialog = app.dialog.as_ref().expect("dialog opens");
+        assert!(matches!(dialog.kind, PathDialogKind::ImportWav));
+        assert_eq!(dialog.path, "/tmp/", "prefilled with the project directory");
     }
 }
 
