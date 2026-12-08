@@ -407,6 +407,85 @@ pub struct Sample {
     pub loop_start: Option<u16>,
 }
 
+impl Sample {
+    /// Give a legacy sample a full-resolution source so it can be edited in the
+    /// source domain (sample editor, step 8f).
+    ///
+    /// `data` holds DAC levels `0..=level_max` (the target's
+    /// [`TargetProfile::per_channel_max`]); [`dequantize_levels`] maps them to i16
+    /// values that quantize back to the identical bytes at `rate_hz` (set it to
+    /// the target's PCM tick rate, so the resolved length is unchanged). A sample
+    /// that already has a source is left alone. Returns whether it converted.
+    pub fn ensure_source(&mut self, rate_hz: u32, level_max: u8) -> bool {
+        if self.source.is_some() {
+            return false;
+        }
+        self.source = Some(SourcePcm {
+            rate_hz,
+            samples: dequantize_levels(&self.data, level_max),
+        });
+        true
+    }
+
+    /// Refresh the derived `data` cache from the source and keep `loop_start`
+    /// inside the resolved length.
+    ///
+    /// No-op for legacy samples (`source` is `None`, `data` is authoritative). The
+    /// cache is **not** truncated to [`MAX_SAMPLE_LEN`]: an oversized sample stays
+    /// visible so [`sample_size_warning`] can report it (the exporter truncates
+    /// at export time).
+    pub fn refresh_cache(&mut self, profile: &TargetProfile, target_rate: u32) {
+        if let Some(src) = &self.source {
+            self.data = quantize_sample(src, profile, target_rate);
+        }
+        if let Some(start) = self.loop_start {
+            if self.data.len() < 2 || start as usize >= self.data.len() {
+                self.loop_start = None;
+            }
+        }
+    }
+}
+
+/// Inverse of [`quantize_sample`]'s normalization, used to turn legacy DAC bytes
+/// into an editable source (see [`Sample::ensure_source`]).
+///
+/// Level `n` in `0..=level_max` maps to `p = round(n * 65535 / level_max) -
+/// 32768`, the middle of the i16 values that quantize back to `n`
+/// (`quantize_sample` accepts `q = p + 32768` in `[65535*(2n-1)/(2max),
+/// 65535*(2n+1)/(2max))` and `round(65535*n/max)` always falls inside). The round
+/// trip is therefore exact: converting a legacy sample to a source does not
+/// change a single exported byte. `n = 0` maps to `-32768` and `n = level_max`
+/// to `32767`, so full scale is preserved. A zero `level_max` yields silence.
+pub fn dequantize_levels(data: &[u8], level_max: u8) -> Vec<i16> {
+    if level_max == 0 {
+        return vec![0; data.len()];
+    }
+    const MID: i64 = 32768;
+    const SPAN: i64 = 65535;
+    let max = level_max as i64;
+    data.iter()
+        .map(|&n| {
+            let n = (n as i64).min(max);
+            let q = (SPAN * n + max / 2) / max; // round half up
+            (q.min(SPAN) - MID).clamp(i16::MIN as i64, i16::MAX as i64) as i16
+        })
+        .collect()
+}
+
+/// Report an oversized sample for a target: the resolved byte count when it
+/// exceeds the player's [`MAX_SAMPLE_LEN`], else `None`.
+///
+/// The sample editor and the export popup both show this, so the warning matches
+/// what the exporter would actually truncate.
+pub fn sample_size_warning(
+    sample: &Sample,
+    profile: &TargetProfile,
+    target_rate: u32,
+) -> Option<usize> {
+    let len = resolved_sample_data(sample, profile, target_rate).len();
+    (len > MAX_SAMPLE_LEN).then_some(len)
+}
+
 /// Resample a full-resolution mono source to `target_rate` and normalize it to
 /// the target's per-channel DAC range (`0..=profile.per_channel_max`).
 ///
@@ -1585,5 +1664,93 @@ mod tests {
         assert_eq!(song.instruments[0].name, "i1");
         assert!(!song.swap_instruments(0, 0));
         assert!(!song.swap_instruments(0, 9));
+    }
+
+    // --- Legacy -> source conversion / cache refresh (step 8f) --------------
+
+    fn sample(data: &[u8], source: Option<SourcePcm>, loop_start: Option<u16>) -> Sample {
+        Sample {
+            name: "s".into(),
+            data: data.to_vec(),
+            source,
+            loop_start,
+        }
+    }
+
+    #[test]
+    fn dequantize_round_trips_every_dac_level() {
+        // Converting legacy bytes to a source must not change the exported bytes:
+        // every level 0..=21 quantizes back to itself at the same rate.
+        let profile = Target::Th3V04.profile();
+        let max = profile.per_channel_max;
+        let levels: Vec<u8> = (0..=max).collect();
+        let source = SourcePcm {
+            rate_hz: 5000,
+            samples: dequantize_levels(&levels, max),
+        };
+        assert_eq!(quantize_sample(&source, &profile, 5000), levels);
+        // Full scale maps to the signed extremes, so the source is not squashed.
+        assert_eq!(source.samples[0], i16::MIN);
+        assert_eq!(*source.samples.last().unwrap(), i16::MAX);
+    }
+
+    #[test]
+    fn ensure_source_converts_legacy_data_without_changing_the_bytes() {
+        let profile = Target::Th3V04.profile();
+        let mut s = sample(&[0, 5, 11, 21, 3], None, None);
+        assert!(s.ensure_source(5000, profile.per_channel_max), "converted");
+        assert_eq!(s.source.as_ref().unwrap().rate_hz, 5000);
+        assert_eq!(
+            resolved_sample_data(&s, &profile, 5000).as_ref(),
+            &[0, 5, 11, 21, 3],
+            "the resolved bytes are unchanged by the conversion"
+        );
+        // A sample that already has a source is left alone.
+        assert!(!s.ensure_source(1234, profile.per_channel_max));
+        assert_eq!(s.source.as_ref().unwrap().rate_hz, 5000);
+    }
+
+    #[test]
+    fn refresh_cache_derives_data_and_clamps_the_loop() {
+        let profile = Target::Th3V04.profile();
+        let mut s = sample(
+            &[],
+            Some(SourcePcm {
+                rate_hz: 5000,
+                samples: vec![i16::MIN, 0, i16::MAX, 0],
+            }),
+            Some(9),
+        );
+        s.refresh_cache(&profile, 5000);
+        assert_eq!(s.data, vec![0, 11, 21, 11], "the cache follows the source");
+        assert_eq!(s.loop_start, None, "a loop past the end is dropped");
+        s.loop_start = Some(2);
+        s.refresh_cache(&profile, 5000);
+        assert_eq!(s.loop_start, Some(2), "a loop inside the sample is kept");
+        s.source.as_mut().unwrap().samples.truncate(2);
+        s.refresh_cache(&profile, 5000);
+        assert_eq!(s.data.len(), 2);
+        assert_eq!(s.loop_start, None, "a loop past the end is dropped");
+        // A legacy sample keeps its authoritative data untouched.
+        let mut legacy = sample(&[4, 5, 6], None, Some(1));
+        legacy.refresh_cache(&profile, 5000);
+        assert_eq!(legacy.data, vec![4, 5, 6]);
+        assert_eq!(legacy.loop_start, Some(1));
+    }
+
+    #[test]
+    fn sample_size_warning_reports_only_oversized_samples() {
+        let profile = Target::Th3V04.profile();
+        let small = sample(&[0; 8], None, None);
+        assert_eq!(sample_size_warning(&small, &profile, 5000), None);
+        let big = sample(&[0; MAX_SAMPLE_LEN + 1], None, None);
+        assert_eq!(
+            sample_size_warning(&big, &profile, 5000),
+            Some(MAX_SAMPLE_LEN + 1),
+            "one byte past the player budget is reported"
+        );
+        // Exactly at the budget is fine.
+        let at_limit = sample(&[0; MAX_SAMPLE_LEN], None, None);
+        assert_eq!(sample_size_warning(&at_limit, &profile, 5000), None);
     }
 }

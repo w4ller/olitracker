@@ -6,6 +6,7 @@
 //! - [`engine`]: 6-bit DAC synthesis engine (mirrors the 6809 players)
 //! - [`metronome`]: ideal row clock (musical tempo) on the CPU-cycle timebase
 //! - [`preview`]: polyphonic keyboard-audition voices on the same DAC budget
+//! - [`sample_edit`]: source-resolution sample edits (trim/cut/reverse/fades…)
 //! - [`th3`]: TH3 binary exporter (byte-compatible with the olitracker3v exporters)
 //! - [`save`]: `.olt` project save/load (versioned, std-only text format)
 //! - [`wav`]: std-only WAV writer (tests/previews) and RIFF PCM reader (import)
@@ -14,6 +15,7 @@ pub mod engine;
 pub mod freq;
 pub mod metronome;
 pub mod preview;
+pub mod sample_edit;
 pub mod save;
 pub mod song;
 pub mod th3;
