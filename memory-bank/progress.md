@@ -353,6 +353,27 @@
         `Cargo.toml`/`Cargo.lock` change; player/TH3/timing/root 2 untouched.
         `docs/UI_SPEC.md` updated (sample editor, WAV import, export popup,
         instrument editor, code layout).
+      - **Bug fix after 7e5ce60 — the volume column wrote nothing.** Root cause was
+        **not** key routing (already fixed there) but `app::enter_hex`: the volume
+        arm accumulated like a byte field, `((cur << 4) | digit).min(15)`. Since
+        `Row::volume` is a **single nibble** (`0..=15`) and typing a note stamps the
+        instrument's default volume (15), every later keystroke became `>= 16` and
+        the clamp turned it back into `15` — the cell stayed at 15, so the column
+        looked dead (pressing `5` and `0` both left `Some(15)`). Reproduced with a
+        real frame sequence, fixed by making a volume keystroke **set** the nibble
+        (`row.volume = Some(digit)`); instrument and effect fields keep the
+        nibble-shift. Also: `eframe::Frame` is not constructible outside eframe, so
+        the `update` body moved to `OliTrackerApp::frame(&mut self, ctx)` (update
+        just forwards) — that is what the new tests drive, in the real order
+        (`handle_audition_keys` -> global keys -> panels/editors -> pattern window ->
+        `handle_input`). 4 new tests (empty cell, note-then-volume, note without
+        instrument, instrument byte still shifts) + `volume_entry_sets_one_nibble`
+        replacing `volume_entry_clamps_to_15`. Answers to the four questions: (a) no
+        earlier code consumed the digit, (b) **this** was the cause, (c) the logical
+        column matches the drawn one (both use `fields_per_channel`/`field_kind`),
+        (d) `wants_keyboard_input()` was false. 198 tests green (1 ignored
+        hardware test), warning-free; no `.bin`, snapshot, player/TH3/timing or
+        Cargo change. `docs/UI_SPEC.md` states the single-nibble volume rule.
       - **Small fix after 8f — hex entry vs note keys / audition.** The cursor
         column now decides the key map **before** the note-key table: new pure
         `windows::pattern::key_target(column, key, edit_mode) -> Note | Hex | None`
@@ -379,6 +400,10 @@
 - [ ] User smoke test of the pattern key routing: on a hex column `C D E B 2 3 5 6 7`
       write the digit and stay silent; on the note column they still play; EDIT OFF
       stays silent on hex columns; the instrument/sample editors keep auditioning.
+- [ ] User smoke test of **volume entry** after the `7e5ce60` fix: type a note
+      (which stamps volume 15), move to `vl`, and press `0-9 A-F` — the value must
+      change on every keystroke (a volume key *sets* the nibble; `0` is a real
+      volume).
 
 ## Backlog
 

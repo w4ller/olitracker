@@ -403,6 +403,33 @@ start a preview voice (and looked like they ate the digit).
 - Note: in an input-level test the hex write already worked before this change —
   the observable bug was the audition; the tests now pin both halves.
 
+## Volume column wrote nothing: `enter_hex` clamp (fixed after `7e5ce60`)
+
+The desktop repro was "EDIT ON, cursor on `vl`, press `0-9 A-F` → nothing". Key
+routing was **not** the cause any more; the write itself was:
+
+- `app::enter_hex` treated the volume like a byte field:
+  `row.volume = Some(((cur << 4) | digit).min(15))`. `Row::volume` is a **single
+  nibble** (`0..=15`, documented in `core/src/song.rs`), and `enter_note` stamps
+  the selected instrument's default volume (15), so `(15 << 4 | d) >= 240` clamped
+  to 15 on every keystroke: the cell never changed. Reproduced in real frames
+  (`press 5` and `press 0` left `Some(15)`).
+- **Fix:** a volume keystroke **sets** the nibble (`row.volume = Some(digit)`);
+  `0` is a real volume. Instrument and effect columns keep the byte nibble-shift.
+- **Test harness:** `eframe::Frame` cannot be built outside eframe, so the
+  `update` body moved into `OliTrackerApp::frame(&mut self, ctx)` (`update` only
+  forwards). Tests now drive a **real frame order** (`handle_audition_keys` →
+  global keys → panels/editors → pattern window → `handle_input`) instead of
+  `handle_input` alone; that gap is why the old input-level tests passed.
+- Diagnosed alternatives, ruled out with evidence: (a) nothing earlier consumes
+  the digit, (c) the logical column equals the drawn one (grid and cursor share
+  `fields_per_channel`/`field_kind`), (d) `wants_keyboard_input()` is false (the
+  audition path would also have been dead).
+- 4 new real-frame tests + `volume_entry_sets_one_nibble` (renamed from
+  `volume_entry_clamps_to_15`). 198 tests green (1 ignored hardware test),
+  warning-free; no player/TH3/timing/`.bin`/snapshot/`Cargo.*` change.
+  `docs/UI_SPEC.md` states the one-nibble volume rule.
+
 ## Not verified yet (needs the user)
 
 - **Interactive audition was not smoke-tested here** (no desktop session). The

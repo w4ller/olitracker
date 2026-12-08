@@ -34,10 +34,14 @@ now, decision 14). The model is `olitracker_core::song`; export is
     (`Z S X V G H N J M , Q W R T Y U I`) do nothing there. Hex entry is not gated
     by the note-key table.
   - **Octave:** numpad `/` down, numpad `*` up (`[` / `]` are secondary).
-  - **Data:** hex `0-9 A-F` edits instrument/volume/effect (nibble-shift); Tab
-    writes `OFF` into the cursor's note column from any column (see **Tab / focus**
-    below); Delete clears. Space toggles **edit mode** (OFF = note/hex keys do not
-    write; the cursor still moves). The toolbar shows `EDIT ON`/`OFF`.
+  - **Data:** hex `0-9 A-F` edits instrument/volume/effect. **Instrument** and
+    **effect** fields are bytes, so a keystroke shifts the value left by four bits
+    (`1` then `2` = `0x12`); the **volume** field is a **single nibble**
+    (`Row::volume` is `0..=15`), so a keystroke **sets** it (`C` = 12, `0` = a real
+    volume 0 — there is no high digit to shift in). Tab writes `OFF` into the
+    cursor's note column from any column (see **Tab / focus** below); Delete
+    clears. Space toggles **edit mode** (OFF = note/hex keys do not write; the
+    cursor still moves). The toolbar shows `EDIT ON`/`OFF`.
   - **Keyboard audition:** the note keys sound through the preview voices, but only
     where they would also write a note: outside the pattern grid (lists,
     instrument/wavetable/sample editors — the audition source is then the selected
@@ -106,11 +110,13 @@ now, decision 14). The model is `olitracker_core::song`; export is
   volume, and `effect_columns` effects (type + parameter), each field `Option`
   (`None` = empty/inherited, decision 3).
 - **Actions:** cursor navigation; note/instrument/volume/effect entry (a typed
-  note stamps the selected instrument + default volume, see conventions);
-  `OFF` / empty; row/block select, copy, paste, delete; **insert row** / **delete
-  row** via the `+row`/`-row` toolbar buttons (shift the rows, keep the global
-  length — `Song::insert_row`/`Song::delete_row`); effect-column count via the
-  `fx cols` control; column greying driven by the target profile; play-from-cursor.
+  note stamps the selected instrument + default volume, see conventions; the
+  volume byte is one nibble, so a hex key sets it while instrument/effect bytes
+  shift); `OFF` / empty; row/block select, copy, paste, delete; **insert row** /
+  **delete row** via the `+row`/`-row` toolbar buttons (shift the rows, keep the
+  global length — `Song::insert_row`/`Song::delete_row`); effect-column count via
+  the `fx cols` control; column greying driven by the target profile;
+  play-from-cursor.
 - **Playback follow:** while playing, the window follows the playing order by
   default (toolbar `follow` toggle) and each channel header shows that channel's
   pattern index (`CHn XX`). The sounding row is highlighted; turning follow off

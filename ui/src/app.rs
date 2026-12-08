@@ -1015,7 +1015,12 @@ impl OliTrackerApp {
     }
 
     /// Enter one hex nibble into the cursor field (instrument, volume or effect).
-    /// Values shift left by four bits per keystroke, like a tracker byte field.
+    /// Instrument/effect fields are bytes: values shift left by four bits per
+    /// keystroke, like a tracker byte field. The **volume** field is a single
+    /// nibble (`Row::volume`, documented `0..=15`), so a keystroke *sets* it —
+    /// there is no high digit to shift in. (The old `(cur << 4 | digit).min(15)`
+    /// turned every keystroke into `15` on any non-empty cell, and typing a note
+    /// stamps the instrument's default volume, so the column looked dead.)
     pub fn enter_hex(&mut self, digit: u8) {
         let digit = digit & 0x0F;
         match self.field_kind(self.cursor_local()) {
@@ -1024,8 +1029,7 @@ impl OliTrackerApp {
                 row.instrument = Some((cur << 4) | digit);
             }),
             FieldKind::Volume => self.edit_current_cell(|row| {
-                let cur = row.volume.unwrap_or(0);
-                row.volume = Some(((cur << 4) | digit).min(15));
+                row.volume = Some(digit);
             }),
             FieldKind::EffectKind(col) => self.edit_current_cell(|row| {
                 let mut effect = row.effect_at(col).unwrap_or_default();
@@ -2302,8 +2306,15 @@ fn absorb_tab_focus(ctx: &egui::Context) {
         });
 }
 
-impl eframe::App for OliTrackerApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+/// One full frame, in the order eframe drives it.
+///
+/// Split out of [`eframe::App::update`] so tests can run a **real** frame (key
+/// handling, then every panel in layout order) without an `eframe::Frame`, which
+/// `eframe` does not let other crates construct. `update` only forwards here.
+impl OliTrackerApp {
+    /// Handle one frame: global keys first, then the menu, the panels, the editors
+    /// and finally the pattern window (which is where `handle_input` runs).
+    pub(crate) fn frame(&mut self, ctx: &egui::Context) {
         // Keep redrawing while the song is playing: egui otherwise repaints only
         // on input, which makes the playhead highlight jump. The audio stream
         // itself is persistent (keyboard audition needs it while stopped), so
@@ -2496,6 +2507,11 @@ impl eframe::App for OliTrackerApp {
     }
 }
 
+impl eframe::App for OliTrackerApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame(ctx);
+    }
+}
 
 /// Audible placeholder song (C major arpeggio on ch0, bass drone on ch1) so the
 /// Play button produces sound before the pattern editor exists. The instrument
@@ -2650,12 +2666,17 @@ mod tests {
     }
 
     #[test]
-    fn volume_entry_clamps_to_15() {
+    fn volume_entry_sets_one_nibble() {
+        // `Row::volume` is `0..=15`, i.e. **one** nibble, so a hex key sets it
+        // instead of shifting like the byte fields: the second keystroke replaces
+        // the first. (The old rule shifted and clamped, which collapsed to 15 on
+        // any non-empty cell.)
         let mut app = blank();
         app.cursor = PatternCursor { row: 0, field: 2 }; // volume, channel 0
-        app.enter_hex(0x1); // 0x01
-        app.enter_hex(0xF); // 0x1F -> 0x0F
+        app.enter_hex(0x1);
         let pat = app.pattern_of(0).unwrap();
+        assert_eq!(app.song.row(0, pat, 0).unwrap().volume, Some(1));
+        app.enter_hex(0xF);
         assert_eq!(app.song.row(0, pat, 0).unwrap().volume, Some(0x0F));
     }
 
@@ -3172,7 +3193,126 @@ mod tests {
         assert!(app.key_auditions(Key::C));
     }
 
-    // --- WAV import (step 8f, item 1) --------------------------------------
+    // --- Real-frame harness: the same order as `eframe::App::update` ------
+    //
+    // `eframe::Frame` is not constructible outside eframe, so `update` forwards to
+    // `OliTrackerApp::frame`; these tests drive that, i.e. audition keys, then the
+    // menu/panels/editors, then the pattern window (where `handle_input` runs), so
+    // they reproduce the desktop path instead of calling `handle_input` alone.
+
+    /// Run one **full frame** with `events`, drawing every panel.
+    fn run_frame(app: &mut OliTrackerApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    }
+
+    fn key_event(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    /// One frame that presses `key` once.
+    fn press_frame(app: &mut OliTrackerApp, ctx: &egui::Context, key: egui::Key) {
+        run_frame(app, ctx, vec![key_event(key)]);
+    }
+
+    /// Channel 0, `row`, in the order shown.
+    fn cell_at(app: &OliTrackerApp, row: usize) -> olitracker_core::song::Row {
+        let pat = app.pattern_of(0).unwrap();
+        app.song.row(0, pat, row).unwrap().clone()
+    }
+
+    // (a) No earlier code consumes the digit: `handle_audition_keys` only reads the
+    // events and the panel widgets never take an unfocused digit, so the key still
+    // reaches `handle_input`. (d) `wants_keyboard_input()` is false: the grid click
+    // surrenders any DragValue focus and no widget holds focus here. (c) The
+    // cursor's logical column matches the drawn column (`fields_per_channel` and
+    // `field_kind` are the same functions the grid uses: note/in/vl then a
+    // kind/param pair per effect column). The cause was (b), the volume write
+    // itself - see `enter_hex`.
+
+    #[test]
+    fn volume_column_takes_a_hex_digit_on_an_empty_cell() {
+        let ctx = egui::Context::default();
+        let mut app = blank();
+        app.cursor = PatternCursor { row: 1, field: 2 };
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.field_kind(app.cursor_local()), FieldKind::Volume);
+        press_frame(&mut app, &ctx, egui::Key::C);
+        let row = cell_at(&app, 1);
+        assert_eq!(row.volume, Some(12), "empty cell: C = 0xC");
+        assert_eq!(row.note, None, "a hex column never writes a note");
+        assert_eq!(row.instrument, None);
+    }
+
+    #[test]
+    fn volume_column_takes_a_hex_digit_after_a_typed_note() {
+        // The desktop repro: typing a note stamps the instrument's default volume
+        // (15), and the old `(cur << 4 | digit).min(15)` then turned every later
+        // keystroke back into 15, so the column looked dead.
+        let ctx = egui::Context::default();
+        let mut app = blank();
+        app.cursor = PatternCursor { row: 1, field: 0 };
+        run_frame(&mut app, &ctx, vec![]);
+        press_frame(&mut app, &ctx, egui::Key::C);
+        let typed = cell_at(&app, 1);
+        assert_eq!(typed.note, Some(app.octave * 12 + 4));
+        assert_eq!(typed.volume, Some(15), "the note stamps the instrument volume");
+
+        // Walk to the volume column with the real arrow path.
+        press_frame(&mut app, &ctx, egui::Key::ArrowRight);
+        press_frame(&mut app, &ctx, egui::Key::ArrowRight);
+        assert_eq!(app.field_kind(app.cursor_local()), FieldKind::Volume);
+
+        press_frame(&mut app, &ctx, egui::Key::Num5);
+        assert_eq!(cell_at(&app, 1).volume, Some(5), "5 on a volume of 15");
+        press_frame(&mut app, &ctx, egui::Key::Num0);
+        assert_eq!(cell_at(&app, 1).volume, Some(0), "0 is a real volume");
+        press_frame(&mut app, &ctx, egui::Key::F);
+        assert_eq!(cell_at(&app, 1).volume, Some(15));
+        assert_eq!(cell_at(&app, 1).note, typed.note, "the note is untouched");
+    }
+
+    #[test]
+    fn volume_column_takes_a_hex_digit_with_a_note_and_no_instrument() {
+        let ctx = egui::Context::default();
+        let mut app = blank();
+        let pat = app.pattern_of(0).unwrap();
+        app.song.row_mut(0, pat, 2).unwrap().note = Some(40);
+        app.cursor = PatternCursor { row: 2, field: 2 };
+        run_frame(&mut app, &ctx, vec![]);
+        press_frame(&mut app, &ctx, egui::Key::Num7);
+        let row = cell_at(&app, 2);
+        assert_eq!(row.volume, Some(7));
+        assert_eq!(row.instrument, None, "no instrument is invented");
+    }
+
+    #[test]
+    fn instrument_column_still_shifts_a_byte_by_one_nibble() {
+        // The volume field is a single nibble; the instrument byte keeps the
+        // tracker shift, so a regression on one must not "fix" the other.
+        let ctx = egui::Context::default();
+        let mut app = blank();
+        app.cursor = PatternCursor { row: 1, field: 1 };
+        run_frame(&mut app, &ctx, vec![]);
+        press_frame(&mut app, &ctx, egui::Key::Num1);
+        press_frame(&mut app, &ctx, egui::Key::Num2);
+        assert_eq!(cell_at(&app, 1).instrument, Some(0x12));
+    }
+
 
     /// A unique temp path for one test (no fixtures, no new dependency).
     fn temp_wav(name: &str) -> std::path::PathBuf {

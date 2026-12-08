@@ -5,9 +5,11 @@
 //! does not support are greyed but never hidden or cleared. The keyboard is
 //! primary: arrows move (Left/Right across fields, Shift+Left/Right across
 //! channels), piano-style keys enter notes **on the note column only**, hex digits
-//! enter instrument/volume/effect bytes (shared keys `C`, `D`, `E`, `B`, `2`, `3`,
-//! `5`, `6`, `7` are digits there and never play — see [`key_target`]), Delete
-//! clears, Tab writes OFF. Edits go through the `Song` and push an undo snapshot.
+//! enter instrument/volume/effect fields (shared keys `C`, `D`, `E`, `B`, `2`, `3`,
+//! `5`, `6`, `7` are digits there and never play — see [`key_target`]; instrument and
+//! effect fields are bytes that shift per keystroke, the volume field is one nibble
+//! that a keystroke sets), Delete clears, Tab writes OFF. Edits go through the
+//! `Song` and push an undo snapshot.
 //!
 //! [`TargetProfile`]: olitracker_core::song::TargetProfile
 
