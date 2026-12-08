@@ -430,9 +430,10 @@
         "click in the editor ⇒ `List`" region check the instrument/sample editors
         already had (tabs do not change the rule).
       - New modules `windows/columns.rs` + `windows/tabs.rs`; `windows/lists.rs`
-        and `windows/orders.rs` rewritten around them. 90 UI tests (+13) and 70
-        core tests green (1 ignored hardware test), build warning-free;
-        `tools/calibrate.py` unchanged.
+        and `windows/orders.rs` rewritten around them. 15 new tests (7 tabs, 6
+        `ensure_visible`, 2 headless column smoke tests); 213 workspace tests
+        green (1 ignored hardware test), build warning-free; `tools/calibrate.py`
+        unchanged.
 
 
 

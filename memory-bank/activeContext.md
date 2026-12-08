@@ -414,8 +414,11 @@ rustc 1.75, `Cargo.toml`/`Cargo.lock`, `.bin`, snapshots and root 2 untouched.
   `instrument_editor`, `wavetable_editor`, `sample_editor`; gained `left`,
   `editors`. The old standalone windows are gone but nothing is lost: they are
   the Orders split / lists tabs / editor tabs.
-- 90 UI tests + 70 core tests green (1 ignored hardware test), warning-free;
-  `cargo fmt` is *not* enforced in this repo (it was already dirty before 8g).
+- 15 new tests (7 `tabs::TabState`, 6 `orders::ensure_visible`, 2 headless
+  `columns` smoke tests: one egui pass drawing both columns in every tab, plus the
+  "min 8 rows" height check); 213 workspace tests green (1 ignored hardware
+  test), build warning-free. `cargo fmt` is *not* enforced in this repo (it was
+  already dirty before 8g).
 
 
 
