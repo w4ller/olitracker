@@ -1,11 +1,10 @@
 //! Instrument editor (UI_SPEC "Instrument editor"). Edit the selected instrument:
 //! name, source (wavetable or sample, with its index) and the fixed default
-//! volume (0..=$F). A small waveform preview of the resolved source is drawn, and
-//! the note under the pattern cursor is shown. The default volume is editor-only
+//! volume (0..=$F). A small waveform preview of the resolved source is drawn, the
+//! note under the pattern cursor is shown, and "Play note" auditions the
+//! instrument through the shared audio stream (the same preview voice a note key
+//! starts, gated so it stops by itself). The default volume is editor-only
 //! (applied on note entry, decision 1) — it never gates preview or export.
-//!
-//! Audible single-note audition is not implemented yet (it would need a second
-//! audio stream); the waveform + cursor-note labels are the visual preview.
 
 use eframe::egui;
 use olitracker_core::engine::Timing;
@@ -150,6 +149,23 @@ pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
             ui.weak("cursor: (empty)");
         }
     }
+    // Audible audition through the shared audio stream: the same preview voice a
+    // note key starts, gated to ~0.5 s so it stops by itself (a click has no
+    // key-up event). Uses the cursor note when the cell holds one, else C-4.
+    let play_note = match cursor_note {
+        Some(n) if n < NOTE_PAUSE => n,
+        _ => 48,
+    };
+    ui.horizontal(|ui| {
+        if ui
+            .button(format!("Play note ({})", note_name(play_note)))
+            .on_hover_text("Audition the selected instrument at the cursor note.")
+            .clicked()
+        {
+            app.preview_play_note(play_note);
+        }
+    });
+
     let profile = app.song.target.profile();
     match app.song.instruments[i].source {
         InstrumentSource::Wavetable(idx) => {
