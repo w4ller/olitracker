@@ -23,11 +23,28 @@ now, decision 14). The model is `olitracker_core::song`; export is
   - **Notes:** lower row `Z S X D C V G B H N J M` is the base octave; upper row
     `Q 2 W 3 E R 5 T 6 Y 7 U I` is one octave higher (`Q` = `C` of base+1). Base
     octave defaults to 3 (`Z` = `C-3`, `Q` = `C-4`).
+  - **Column rule (hex digits vs note keys):** the **cursor column decides the key
+    map before the note-key table is consulted** (`windows::pattern::key_target`,
+    pure and unit-tested). On the **note** column a piano key enters a note
+    (audition always, write only with EDIT ON) and the hex-only keys
+    `0 1 4 8 9 A F` do nothing. On **every other column** (instrument, volume,
+    effect kind, effect parameter) the keys are **hex digits first**: the nine keys
+    that are both (`C D E B 2 3 5 6 7`) enter their **digit** and never play a note;
+    with EDIT OFF nothing is written and nothing auditions; note-only keys
+    (`Z S X V G H N J M , Q W R T Y U I`) do nothing there. Hex entry is not gated
+    by the note-key table.
   - **Octave:** numpad `/` down, numpad `*` up (`[` / `]` are secondary).
   - **Data:** hex `0-9 A-F` edits instrument/volume/effect (nibble-shift); Tab
-    writes `OFF` (see **Tab / focus** below); Delete clears. Space toggles
-    **edit mode** (OFF = note/hex keys do not write; the cursor still moves). The
-    toolbar shows `EDIT ON`/`OFF`.
+    writes `OFF` into the cursor's note column from any column (see **Tab / focus**
+    below); Delete clears. Space toggles **edit mode** (OFF = note/hex keys do not
+    write; the cursor still moves). The toolbar shows `EDIT ON`/`OFF`.
+  - **Keyboard audition:** the note keys sound through the preview voices, but only
+    where they would also write a note: outside the pattern grid (lists,
+    instrument/wavetable/sample editors — the audition source is then the selected
+    list item) and inside it **only on the note column**. On a hex column the same
+    keys are silent. Octave keys, Tab, Backspace/Delete, arrows and the clipboard
+    shortcuts are column independent; a key-up always releases the voice its
+    key-down started, even if the cursor moved to another column meanwhile.
   - **Tab / focus:** while edit mode is ON and the pattern has the keyboard (no
     text field focused, no dialog open), Tab writes `OFF` and does **not** move
     egui keyboard focus; Shift+Tab is unassigned and is likewise swallowed. With
@@ -144,7 +161,10 @@ now, decision 14). The model is `olitracker_core::song`; export is
   (C-4)** button gated to ~0.5 s. Clicking this editor (or the instrument list)
   marks the instrument as the **audition source**, whose resolved
   instrument/volume is shown in the status bar; the keyboard auditions it
-  polyphonically on the shared stream (step 8e).
+  polyphonically on the shared stream (step 8e). While this panel is the audition
+  source the key row keeps auditioning even if the pattern cursor sits on a hex
+  column (column routing only applies to the pattern grid — see **Column rule**
+  above).
 - **Not copied from Furnace:** macros, envelopes, arpeggio tables, FM/other
   chip parameters.
 

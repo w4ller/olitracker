@@ -375,6 +375,34 @@ import, and the same quantized path for preview and export.
 - 179 tests green (1 ignored hardware test), warning-free; no `.bin`, snapshot,
   `Cargo.toml`/`Cargo.lock` change; player/TH3/timing/root 2 untouched.
 
+## Pattern key routing: hex vs note keys (done)
+
+Small fix after step 8f: on a hex column the note keys `C D E B 2 3 5 6 7` used to
+start a preview voice (and looked like they ate the digit).
+
+- **Decision is column-first.** `ui/src/windows/pattern.rs::key_target(column,
+  key, edit_mode) -> KeyTarget::{Note, Hex, None}` is pure and unit-tested: on the
+  note column a piano key is `Note` in **both** edit modes (audition always, the
+  write is gated by `try_enter_note`), and the hex-only keys `0 1 4 8 9 A F` do
+  nothing there; on instrument/volume/effect columns a hex key is `Hex` only with
+  EDIT ON (`None` with EDIT OFF ⇒ no write, no audition) and note-only keys are
+  `None`. `handle_input` consumes digits through the new
+  `windows::take_hex_if(ctx, |key| key_target(..) == Hex)` (built on the new pure
+  `windows::hex_digit`), so hex entry is no longer gated by the note-key table.
+- **Audition gate.** `OliTrackerApp::key_auditions(key)` (same `key_target`) makes
+  `handle_audition_keys` skip the note-on when the **pattern grid owns the keys**
+  (`focus == Pattern && windows.pattern && audition_source == Pattern`) and the
+  cursor is off the note column. Lists, instrument/wavetable/sample editors
+  (`audition_source == List`), Orders and a hidden pattern window keep auditioning.
+  Key-ups are untouched, so a voice started on the note column is always released.
+- Unchanged: player, TH3, timing, `.bin`/snapshots, `Cargo.toml`/`Cargo.lock`.
+  194 tests green (1 ignored hardware test), warning-free, +15 tests
+  (7 `key_target`/key-map, 6 input-level through a real `egui::Context::run`, 2
+  `key_auditions`). `docs/UI_SPEC.md` key map updated (Column rule + audition
+  bullet).
+- Note: in an input-level test the hex write already worked before this change —
+  the observable bug was the audition; the tests now pin both halves.
+
 ## Not verified yet (needs the user)
 
 - **Interactive audition was not smoke-tested here** (no desktop session). The

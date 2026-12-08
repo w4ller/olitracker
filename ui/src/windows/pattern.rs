@@ -4,17 +4,69 @@
 //! instrument, volume and effect fields; columns the current [`TargetProfile`]
 //! does not support are greyed but never hidden or cleared. The keyboard is
 //! primary: arrows move (Left/Right across fields, Shift+Left/Right across
-//! channels), piano-style keys enter notes, hex digits enter
-//! instrument/volume/effect bytes, Delete clears, Tab writes OFF. Edits go
-//! through the `Song` and push an undo snapshot.
+//! channels), piano-style keys enter notes **on the note column only**, hex digits
+//! enter instrument/volume/effect bytes (shared keys `C`, `D`, `E`, `B`, `2`, `3`,
+//! `5`, `6`, `7` are digits there and never play — see [`key_target`]), Delete
+//! clears, Tab writes OFF. Edits go through the `Song` and push an undo snapshot.
 //!
 //! [`TargetProfile`]: olitracker_core::song::TargetProfile
 
 use eframe::egui;
 use olitracker_core::song::NOTE_PAUSE;
 
-use super::{take_hex, take_key, take_key_mod, take_note, take_text};
+use super::{hex_digit, note_semitone, take_hex_if, take_key, take_key_mod, take_note, take_text};
 use crate::app::{AuditionSource, EditFocus, FieldKind, OliTrackerApp};
+
+/// Where one keystroke goes while the pattern grid owns the keyboard.
+///
+/// Resolved from the **cursor column first**, so a hex column never sends a shared
+/// key (`C`, `D`, `E`, `B`, `2`, `3`, `5`, `6`, `7`) through the note-key table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyTarget {
+    /// Piano note: auditions in both edit modes, and with EDIT ON is written into
+    /// the note column ([`OliTrackerApp::try_enter_note`] gates the write).
+    Note,
+    /// Hex nibble for the cursor field; written only with EDIT ON.
+    Hex,
+    /// Not a pattern key here: no write, and no audition.
+    None,
+}
+
+/// Decide where `key` goes from the cursor column and the edit mode.
+///
+/// * **Note column:** note keys are [`KeyTarget::Note`] in *both* edit modes (they
+///   audition always; the write is gated downstream). Hex-only keys (`A`, `F`,
+///   `0`, `1`, `4`, `8`, `9`) do nothing there.
+/// * **Instrument / volume / effect kind / effect param:** the field is a hex
+///   byte, so a hex key is a [`KeyTarget::Hex`] digit with EDIT ON and is ignored
+///   (`None`: no write, **no audition**) with EDIT OFF. Note-only keys
+///   (`Z`, `S`, `X`, `V`, `G`, `H`, `N`, `J`, `M`, `,`, `Q`, `W`, `R`, `T`, `Y`,
+///   `U`, `I`) are `None`: they never play and never write a note.
+///
+/// Everything else (arrows, Tab, Delete, octave keys, clipboard) is handled before
+/// this decision and keeps working in every column.
+pub fn key_target(column: FieldKind, key: egui::Key, edit_mode: bool) -> KeyTarget {
+    match column {
+        FieldKind::Note => {
+            if note_semitone(key).is_some() {
+                KeyTarget::Note
+            } else {
+                KeyTarget::None
+            }
+        }
+        // Any other column is a hex field: the note-key table is not consulted.
+        FieldKind::Instrument
+        | FieldKind::Volume
+        | FieldKind::EffectKind(_)
+        | FieldKind::EffectParam(_) => {
+            if edit_mode && hex_digit(key).is_some() {
+                KeyTarget::Hex
+            } else {
+                KeyTarget::None
+            }
+        }
+    }
+}
 
 /// Background of the cursor's field.
 const CURSOR_BG: egui::Color32 = egui::Color32::from_rgb(52, 82, 132);
@@ -161,9 +213,9 @@ fn pattern_toolbar(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
     });
     ui.label(
         egui::RichText::new(
-            "arrows move · tab = OFF · letters = notes · hex = ins/vol/fx · \
-             del clears · enter play/stop · space edit on/off · ctrl+c/x/v/a · \
-             ctrl+z/y undo/redo",
+            "arrows move · tab = OFF · letters = notes (note col) · \
+             hex = ins/vol/fx (never notes) · del clears · enter play/stop · \
+             space edit on/off · ctrl+c/x/v/a · ctrl+z/y undo/redo",
         )
         .small()
         .weak(),
@@ -246,16 +298,24 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
         return;
     }
 
-    // Data entry: notes on the note field, hex on the byte/effect fields. The
-    // `try_*` helpers honor edit mode (OFF => key is consumed but nothing written).
-    match app.field_kind(app.cursor_local()) {
+    // Data entry: the **cursor column** picks the key map before anything else, so
+    // a hex column never consults the note-key table and a note column never eats a
+    // hex digit. `key_target` owns that decision (pure, unit-tested): it returns
+    // `Note` only on the note column (audition always, write gated by edit mode) and
+    // `Hex` only on instrument/volume/effect columns with EDIT ON, so with EDIT OFF
+    // a hex column consumes nothing and auditions nothing. `try_*` still gate the
+    // write itself.
+    let column = app.field_kind(app.cursor_local());
+    match column {
         FieldKind::Note => {
             if let Some(semitone) = take_note(ctx) {
                 app.try_enter_note(semitone);
             }
         }
         _ => {
-            if let Some(digit) = take_hex(ctx) {
+            if let Some(digit) =
+                take_hex_if(ctx, |key| key_target(column, key, app.edit_mode) == KeyTarget::Hex)
+            {
                 app.try_enter_hex(digit);
             }
         }
@@ -429,4 +489,299 @@ fn pattern_grid(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
                 }
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use olitracker_core::song::{Song, Target};
+
+    /// A blank song with the pattern grid owning the keyboard.
+    fn grid_app(local: usize, edit_mode: bool) -> OliTrackerApp {
+        let mut app = OliTrackerApp::default();
+        app.song = Song::new(Target::Th3V03);
+        app.pattern_len_edit = app.song.pattern_length as u32;
+        app.current_order = 0;
+        app.cursor = crate::app::PatternCursor { row: 0, field: local };
+        app.edit_mode = edit_mode;
+        app.focus = EditFocus::Pattern;
+        app
+    }
+
+    /// Press `key` once, then run the pattern keyboard handler on that frame.
+    fn press(app: &mut OliTrackerApp, key: egui::Key) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| handle_input(app, ctx));
+    }
+
+    fn cell(app: &OliTrackerApp) -> olitracker_core::song::Row {
+        let pat = app.pattern_of(0).unwrap();
+        app.song.row(0, pat, 0).unwrap().clone()
+    }
+
+    #[test]
+    fn note_column_note_key_writes_the_note() {
+        let mut app = grid_app(0, true);
+        press(&mut app, egui::Key::C);
+        assert_eq!(cell(&app).note, Some(app.octave * 12 + 4));
+    }
+
+    #[test]
+    fn hex_columns_write_ambiguous_letter_keys_as_digits() {
+        // C is both a note key (semitone 4) and hex 0xC: on a hex column it must
+        // write the digit, never the note.
+        for local in [1usize, 2, 3, 4] {
+            let mut app = grid_app(local, true);
+            press(&mut app, egui::Key::C);
+            let row = cell(&app);
+            assert_eq!(row.note, None, "field {local}: no note written");
+            match app.field_kind(local) {
+                FieldKind::Instrument => assert_eq!(row.instrument, Some(0x0C)),
+                FieldKind::Volume => assert_eq!(row.volume, Some(0x0C)),
+                FieldKind::EffectKind(_) => assert_eq!(row.effect_at(0).map(|e| e.kind), Some(0x0C)),
+                FieldKind::EffectParam(_) => assert_eq!(row.effect_at(0).map(|e| e.param), Some(0x0C)),
+                FieldKind::Note => panic!("field {local} is not a hex column"),
+            }
+        }
+    }
+
+    #[test]
+    fn hex_columns_write_ambiguous_digit_keys_as_digits() {
+        // 2/3/5/6/7 are note keys of the upper row and hex digits.
+        for (key, digit) in [
+            (egui::Key::Num2, 2u8),
+            (egui::Key::Num3, 3),
+            (egui::Key::Num5, 5),
+            (egui::Key::Num6, 6),
+            (egui::Key::Num7, 7),
+        ] {
+            let mut app = grid_app(1, true);
+            press(&mut app, key);
+            let row = cell(&app);
+            assert_eq!(row.note, None);
+            assert_eq!(row.instrument, Some(digit), "{key:?} on the instrument column");
+        }
+    }
+
+    #[test]
+    fn hex_columns_ignore_note_only_keys() {
+        for local in [1usize, 2, 3, 4] {
+            let mut app = grid_app(local, true);
+            for key in [egui::Key::Z, egui::Key::S, egui::Key::Q, egui::Key::U] {
+                press(&mut app, key);
+            }
+            let row = cell(&app);
+            assert_eq!(row.note, None, "field {local}: note-only keys never write notes");
+            assert_eq!(row.instrument, None, "field {local}: they are not hex digits");
+        }
+    }
+
+    #[test]
+    fn note_column_ignores_hex_only_keys() {
+        let mut app = grid_app(0, true);
+        for key in [egui::Key::A, egui::Key::F, egui::Key::Num0, egui::Key::Num9] {
+            press(&mut app, key);
+        }
+        assert_eq!(cell(&app).note, None);
+    }
+
+    #[test]
+    fn edit_off_writes_nothing_but_still_consumes() {
+        let mut app = grid_app(1, false);
+        press(&mut app, egui::Key::C);
+        assert_eq!(cell(&app).instrument, None, "EDIT OFF: no hex write");
+    }
+
+    /// Keys that are both hex digits and piano keys (`C`, `D`, `E`, `B`, `2`, `3`,
+    /// `5`, `6`, `7`).
+    const AMBIGUOUS: [egui::Key; 9] = [
+        egui::Key::C,
+        egui::Key::D,
+        egui::Key::E,
+        egui::Key::B,
+        egui::Key::Num2,
+        egui::Key::Num3,
+        egui::Key::Num5,
+        egui::Key::Num6,
+        egui::Key::Num7,
+    ];
+
+    /// Keys that only the piano row owns.
+    const NOTE_ONLY: [egui::Key; 17] = [
+        egui::Key::Z,
+        egui::Key::S,
+        egui::Key::X,
+        egui::Key::V,
+        egui::Key::G,
+        egui::Key::H,
+        egui::Key::N,
+        egui::Key::J,
+        egui::Key::M,
+        egui::Key::Comma,
+        egui::Key::Q,
+        egui::Key::W,
+        egui::Key::R,
+        egui::Key::T,
+        egui::Key::Y,
+        egui::Key::U,
+        egui::Key::I,
+    ];
+
+    /// Keys that are only hex digits.
+    const HEX_ONLY: [egui::Key; 7] = [
+        egui::Key::A,
+        egui::Key::F,
+        egui::Key::Num0,
+        egui::Key::Num1,
+        egui::Key::Num4,
+        egui::Key::Num8,
+        egui::Key::Num9,
+    ];
+
+    /// The four hex columns of a channel (`fields_per_channel` = 5 with one effect).
+    const HEX_COLUMNS: [FieldKind; 4] = [
+        FieldKind::Instrument,
+        FieldKind::Volume,
+        FieldKind::EffectKind(0),
+        FieldKind::EffectParam(0),
+    ];
+
+    /// Navigation/transport/clipboard keys: never data entry, in any column.
+    const NON_DATA: [egui::Key; 12] = [
+        egui::Key::ArrowUp,
+        egui::Key::ArrowDown,
+        egui::Key::ArrowLeft,
+        egui::Key::ArrowRight,
+        egui::Key::Tab,
+        egui::Key::Delete,
+        egui::Key::Backspace,
+        egui::Key::Slash,
+        egui::Key::Space,
+        egui::Key::Enter,
+        egui::Key::OpenBracket,
+        egui::Key::Escape,
+    ];
+
+    #[test]
+    fn key_target_note_column_is_note_for_piano_keys_in_both_edit_modes() {
+        // The note column is the only place where a key plays (and writes) a note;
+        // EDIT OFF keeps the audition and only drops the write.
+        for edit_mode in [true, false] {
+            for key in AMBIGUOUS.into_iter().chain(NOTE_ONLY) {
+                assert_eq!(
+                    key_target(FieldKind::Note, key, edit_mode),
+                    KeyTarget::Note,
+                    "note column, {key:?}, edit_mode {edit_mode}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn key_target_note_column_ignores_hex_only_keys() {
+        for edit_mode in [true, false] {
+            for key in HEX_ONLY {
+                assert_eq!(
+                    key_target(FieldKind::Note, key, edit_mode),
+                    KeyTarget::None,
+                    "note column, {key:?}, edit_mode {edit_mode}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn key_target_hex_columns_take_ambiguous_keys_as_hex_with_edit_on() {
+        // C D E B 2 3 5 6 7 are digits here, never notes, and never audition.
+        for column in HEX_COLUMNS {
+            for key in AMBIGUOUS.into_iter().chain(HEX_ONLY) {
+                assert_eq!(
+                    key_target(column, key, true),
+                    KeyTarget::Hex,
+                    "{column:?}, {key:?}, EDIT ON"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn key_target_hex_columns_ignore_everything_with_edit_off() {
+        // EDIT OFF: no write, and (per the audition gate) no note either.
+        for column in HEX_COLUMNS {
+            for key in AMBIGUOUS
+                .into_iter()
+                .chain(NOTE_ONLY)
+                .chain(HEX_ONLY)
+                .chain(NON_DATA)
+            {
+                assert_eq!(
+                    key_target(column, key, false),
+                    KeyTarget::None,
+                    "{column:?}, {key:?}, EDIT OFF"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn key_target_hex_columns_never_see_the_note_key_table() {
+        // Note-only keys stay silent on hex columns, with EDIT ON as well.
+        for column in HEX_COLUMNS {
+            for key in NOTE_ONLY {
+                assert_eq!(
+                    key_target(column, key, true),
+                    KeyTarget::None,
+                    "{column:?}, {key:?}, EDIT ON"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn key_target_ignores_navigation_and_transport_keys_in_every_column() {
+        // Arrows, Tab, Delete/Backspace, octave `/`, Space, Enter and Esc are
+        // handled before the column decision and must never be data entry.
+        for column in [FieldKind::Note].into_iter().chain(HEX_COLUMNS) {
+            for edit_mode in [true, false] {
+                for key in NON_DATA {
+                    assert_eq!(
+                        key_target(column, key, edit_mode),
+                        KeyTarget::None,
+                        "{column:?}, {key:?}, edit_mode {edit_mode}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hex_and_note_maps_agree_with_the_tracker_rows() {
+        // Guard rail for the two key maps `key_target` relies on.
+        for key in AMBIGUOUS {
+            assert!(hex_digit(key).is_some(), "{key:?} is a digit");
+            assert!(note_semitone(key).is_some(), "{key:?} is a piano key");
+        }
+        for key in HEX_ONLY {
+            assert!(hex_digit(key).is_some());
+            assert!(note_semitone(key).is_none(), "{key:?} is not a piano key");
+        }
+        for key in NOTE_ONLY {
+            assert!(hex_digit(key).is_none(), "{key:?} is not a digit");
+            assert!(note_semitone(key).is_some());
+        }
+    }
 }

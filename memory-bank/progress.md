@@ -353,6 +353,22 @@
         `Cargo.toml`/`Cargo.lock` change; player/TH3/timing/root 2 untouched.
         `docs/UI_SPEC.md` updated (sample editor, WAV import, export popup,
         instrument editor, code layout).
+      - **Small fix after 8f — hex entry vs note keys / audition.** The cursor
+        column now decides the key map **before** the note-key table: new pure
+        `windows::pattern::key_target(column, key, edit_mode) -> Note | Hex | None`
+        (`Note` only on the note column, in both edit modes; `Hex` only on
+        instrument/volume/effect columns with EDIT ON, `None` with EDIT OFF ⇒ no
+        write and no audition). `handle_input` consumes digits through the new
+        `windows::take_hex_if` + `windows::hex_digit`, so the nine shared keys
+        `C D E B 2 3 5 6 7` are digits there and never notes. The keyboard audition
+        is gated by `OliTrackerApp::key_auditions` (same `key_target`): silent when
+        the pattern grid owns the keys and the cursor is off the note column; the
+        lists and the instrument/wavetable/sample editors (`audition_source ==
+        List`), Orders and a hidden pattern window keep auditioning, and a key-up
+        always releases its own voice. +15 tests (7 `key_target`/key-map, 6
+        input-level through `egui::Context::run`, 2 `key_auditions`). 194 tests
+        green (1 ignored hardware test), warning-free; player/TH3/timing, `.bin`,
+        snapshots and the Cargo files untouched.
 
 ## In progress
 
@@ -360,6 +376,9 @@
 - [ ] User smoke test of the UI audio preview (`cargo run -p olitracker-ui`).
 - [ ] User smoke test of the sample editor (import 8/16/24-bit + stereo WAV, drag
       selection, each operation + undo, loop toggle, Play note).
+- [ ] User smoke test of the pattern key routing: on a hex column `C D E B 2 3 5 6 7`
+      write the digit and stay silent; on the note column they still play; EDIT OFF
+      stays silent on hex columns; the instrument/sample editors keep auditioning.
 
 ## Backlog
 

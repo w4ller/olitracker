@@ -25,34 +25,53 @@ pub(crate) fn take_key_mod(ctx: &egui::Context, mods: egui::Modifiers, key: egui
     ctx.input_mut(|i| i.consume_key(mods, key))
 }
 
-/// Consume the first of the hex keys `0-9`/`A-F` pressed this frame and return its
-/// value (0..=15).
-pub(crate) fn take_hex(ctx: &egui::Context) -> Option<u8> {
+/// Value (`0..=15`) of a hex key, or `None` if `key` is not a hex digit. Pure
+/// lookup: several of these keys are **also** piano note keys (`C`, `D`, `E`,
+/// `B`, `2`, `3`, `5`, `6`, `7`), so callers must resolve the pattern column
+/// before applying either map (see [`crate::windows::pattern::key_target`]).
+pub(crate) fn hex_digit(key: egui::Key) -> Option<u8> {
     use egui::Key::*;
-    const MAP: &[(egui::Key, u8)] = &[
-        (Num0, 0),
-        (Num1, 1),
-        (Num2, 2),
-        (Num3, 3),
-        (Num4, 4),
-        (Num5, 5),
-        (Num6, 6),
-        (Num7, 7),
-        (Num8, 8),
-        (Num9, 9),
-        (A, 10),
-        (B, 11),
-        (C, 12),
-        (D, 13),
-        (E, 14),
-        (F, 15),
+    Some(match key {
+        Num0 => 0,
+        Num1 => 1,
+        Num2 => 2,
+        Num3 => 3,
+        Num4 => 4,
+        Num5 => 5,
+        Num6 => 6,
+        Num7 => 7,
+        Num8 => 8,
+        Num9 => 9,
+        A => 10,
+        B => 11,
+        C => 12,
+        D => 13,
+        E => 14,
+        F => 15,
+        _ => return None,
+    })
+}
+
+/// Consume the first hex key `0-9`/`A-F` pressed this frame **accepted by `want`**
+/// and return its value (0..=15). The predicate is where the pattern editor routes
+/// by cursor column, so a hex column never goes through the note-key table.
+pub(crate) fn take_hex_if(ctx: &egui::Context, want: impl Fn(egui::Key) -> bool) -> Option<u8> {
+    use egui::Key::*;
+    const KEYS: &[egui::Key] = &[
+        Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9, A, B, C, D, E, F,
     ];
-    for &(key, digit) in MAP {
-        if take_key(ctx, key) {
-            return Some(digit);
+    for &key in KEYS {
+        if want(key) && take_key(ctx, key) {
+            return hex_digit(key);
         }
     }
     None
+}
+
+/// Consume the first of the hex keys `0-9`/`A-F` pressed this frame and return its
+/// value (0..=15).
+pub(crate) fn take_hex(ctx: &egui::Context) -> Option<u8> {
+    take_hex_if(ctx, |_| true)
 }
 
 /// Semitone offset (`0..=24`) contributed by a piano key, or `None` if `key` is

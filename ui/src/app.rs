@@ -246,7 +246,7 @@ pub struct PatternCursor {
 }
 
 /// The kind of value a pattern field holds, resolved from its local index.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FieldKind {
     Note,
     Instrument,
@@ -2102,12 +2102,38 @@ impl OliTrackerApp {
         self.held_keys.clear();
     }
 
+    /// Whether a note key may start a preview voice right now.
+    ///
+    /// Note keys only audition where they would also write a note: **outside the
+    /// pattern grid** (lists, instrument/wavetable/sample editors — those keep
+    /// auditioning exactly as before) and **inside it only on the note column**. On
+    /// a hex column `C`, `D`, `E`, `B`, `2`, `3`, `5`, `6`, `7` are hex digits: they
+    /// must enter the digit and stay silent (and with EDIT OFF they do nothing at
+    /// all). The decision itself lives in the pure
+    /// [`crate::windows::pattern::key_target`].
+    fn key_auditions(&self, key: egui::Key) -> bool {
+        let pattern_owns_keys = self.focus == EditFocus::Pattern
+            && self.windows.pattern
+            && self.audition_source == AuditionSource::Pattern;
+        if !pattern_owns_keys {
+            return true;
+        }
+        crate::windows::pattern::key_target(
+            self.field_kind(self.cursor_local()),
+            key,
+            self.edit_mode,
+        ) == crate::windows::pattern::KeyTarget::Note
+    }
+
     /// Start/release preview voices for note-key down/up events.
     ///
     /// Works with EDIT OFF (keys play but never write) and EDIT ON (keys play
     /// *and* the pattern editor writes them), in any window, but never while a
     /// text field or dialog holds the keyboard. Key repeats are ignored, and the
-    /// events are **not** consumed, so pattern note entry still sees them.
+    /// events are **not** consumed, so pattern note entry still sees them. Keys the
+    /// pattern grid would route to hex entry never audition
+    /// ([`Self::key_auditions`]); a key-up always releases its voice, whatever the
+    /// cursor column did in between.
     fn handle_audition_keys(&mut self, ctx: &egui::Context) {
         if ctx.wants_keyboard_input() || self.dialog.is_some() {
             return;
@@ -2149,6 +2175,9 @@ impl OliTrackerApp {
         });
 
         for key in pressed {
+            if !self.key_auditions(key) {
+                continue; // hex column: the key is a digit, not a note
+            }
             if self.held_keys.iter().any(|(held, _, _)| *held == key) {
                 continue; // already sounding
             }
@@ -3059,6 +3088,88 @@ mod tests {
         app.selection.instrument = 0;
         assert_eq!(app.current_audition(), Some((0, 12)));
         assert!(app.voice_data_for(0).is_some());
+    }
+
+    // --- Key audition vs hex columns --------------------------------------
+
+    /// An app whose pattern grid owns the keyboard, with the cursor on `field`.
+    fn grid_app(field: usize, edit_mode: bool) -> OliTrackerApp {
+        let mut app = blank();
+        app.focus = EditFocus::Pattern;
+        app.windows.pattern = true;
+        app.audition_source = AuditionSource::Pattern;
+        app.edit_mode = edit_mode;
+        app.cursor = PatternCursor { row: 0, field };
+        app
+    }
+
+    #[test]
+    fn note_keys_audition_only_on_the_note_column() {
+        use egui::Key;
+        // Note column: both edit modes audition (only the write needs EDIT ON).
+        for edit_mode in [true, false] {
+            let app = grid_app(0, edit_mode);
+            for key in [Key::C, Key::D, Key::E, Key::B, Key::Z, Key::Q] {
+                assert!(app.key_auditions(key), "{key:?} on the note column");
+            }
+            for key in [Key::Num2, Key::Num3, Key::Num5, Key::Num6, Key::Num7] {
+                assert!(
+                    app.key_auditions(key),
+                    "{key:?} is a piano key of the upper row"
+                );
+            }
+            // Hex-only keys are not piano keys at all.
+            for key in [Key::A, Key::F, Key::Num0, Key::Num9] {
+                assert!(!app.key_auditions(key), "{key:?} is not a piano key");
+            }
+        }
+        // Hex columns: nothing auditions. The shared keys are digits (or nothing
+        // with EDIT OFF), and note-only keys never play here either.
+        for field in [1usize, 2, 3, 4] {
+            for edit_mode in [true, false] {
+                let app = grid_app(field, edit_mode);
+                for key in [
+                    Key::C,
+                    Key::D,
+                    Key::E,
+                    Key::B,
+                    Key::Num2,
+                    Key::Num3,
+                    Key::Num5,
+                    Key::Num6,
+                    Key::Num7,
+                    Key::Z,
+                    Key::Q,
+                    Key::U,
+                ] {
+                    assert!(
+                        !app.key_auditions(key),
+                        "{key:?} on field {field} (edit_mode {edit_mode}) must stay silent"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn note_keys_keep_auditioning_outside_the_pattern_grid() {
+        use egui::Key;
+        let hex_field = 1; // instrument column
+        // A list/editor is the audition source (instrument, wavetable and sample
+        // editors and the lists): keys keep playing whatever the grid cursor says.
+        let mut app = grid_app(hex_field, true);
+        app.audition_source = AuditionSource::List;
+        assert!(app.key_auditions(Key::C));
+
+        // Orders has the keyboard: the pattern cursor column is irrelevant.
+        let mut app = grid_app(hex_field, true);
+        app.focus = EditFocus::Orders;
+        assert!(app.key_auditions(Key::C));
+
+        // The pattern window is closed: no column to route by.
+        let mut app = grid_app(hex_field, true);
+        app.windows.pattern = false;
+        assert!(app.key_auditions(Key::C));
     }
 
     // --- WAV import (step 8f, item 1) --------------------------------------
