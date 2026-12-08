@@ -91,3 +91,51 @@ fn lists_chrome(ui: &egui::Ui) -> f32 {
     let spacing = ui.spacing();
     spacing.interact_size.y * 3.0 + spacing.item_spacing.y * 4.0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Headless smoke test: run one egui pass drawing both columns in every tab.
+    /// It cannot check the pixels, but it exercises the nested panels, the height
+    /// clamps and the scroll areas for panics without needing a display (step 8g
+    /// has no layout tests beyond this on purpose).
+    #[test]
+    fn both_columns_render_headlessly_in_every_tab() {
+        let mut app = OliTrackerApp::default();
+        app.song = olitracker_core::song::Song::new(olitracker_core::song::Target::Th3V03);
+        let ctx = egui::Context::default();
+        for tab in EditorTab::ALL {
+            app.tabs.list = tab;
+            app.tabs.editor = tab;
+            let output = ctx.run(Default::default(), |ctx| {
+                egui::SidePanel::left("left_panel")
+                    .resizable(true)
+                    .show(ctx, |ui| left(&mut app, ui));
+                egui::SidePanel::right("right_panel")
+                    .resizable(true)
+                    .show(ctx, |ui| right(&mut app, ui));
+            });
+            assert!(
+                !output.shapes.is_empty(),
+                "the {tab:?} tab must draw something"
+            );
+        }
+    }
+
+    /// The chrome estimates are additive: a "min 8 rows" panel is always at least
+    /// as tall as eight rows, whatever the font size.
+    #[test]
+    fn minimum_heights_cover_the_requested_rows() {
+        let ctx = egui::Context::default();
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let row_h = super::super::text_row_height(ui);
+                assert!(row_h > 0.0);
+                assert!(ORDERS_MIN_ROWS as f32 * row_h + orders_chrome(ui) > 8.0 * row_h);
+                assert!(LISTS_MIN_ROWS as f32 * row_h + lists_chrome(ui) > 8.0 * row_h);
+            });
+        });
+        assert!(!output.shapes.is_empty());
+    }
+}
