@@ -421,13 +421,14 @@ untouched.
 - `write_song` now returns `Result<(), String>` so a failed Save keeps the dialog
   open with the message inline (File → Save just ignores it: the status bar
   already reports it). `PathDialog`/`PathDialogKind` are gone.
-- 18 new tests: 7 `fs_browse` (hidden/extension, kinds/modes/titles, sort,
+- 19 new tests (one old path-dialog test replaced): 8 `fs_browse`
+  (hidden/extension, kinds/modes/titles, sort,
   `list_dir` filter+hidden, missing dir, parent/join, `save_name`, `initial_dir`),
   6 `file_browser` (walk/enter/up, toggles, jump, `confirm_path` per mode,
   listing error, headless one-pass render per mode), 5 app-level (WAV dialog
   opens in WAV mode, remembered dir + Save prefill, open succeeds, failure
   reports instead of closing, export folder redirects only the directory).
-  231 workspace tests green (1 ignored), build warning-free.
+  213 -> 231 workspace tests green (1 ignored), build warning-free.
 
 ## Left-column rework + tabbed right panel (UI step 8g, done)
 

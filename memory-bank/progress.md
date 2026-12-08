@@ -463,11 +463,12 @@
         `list_dir` (filter + sort + `show_all`), `is_hidden`/`has_extension`,
         `sort_entries`, `parent`/`join`, `initial_dir`, `save_name`; the state
         machine (`set_dir`/`enter`/`up`/`jump`/`confirm_path`) lives in
-        `windows/file_browser.rs` and is unit-tested without egui. 18 new tests
-        (7 `fs_browse`; 6 `file_browser`, one of them a headless one-pass render
-        per mode; 5 app-level: remembered dir, open, failure, export folder);
-        231 workspace tests green (1 ignored hardware test), build warning-free;
-        `tools/calibrate.py` unchanged.
+        `windows/file_browser.rs` and is unit-tested without egui. 19 new tests
+        (8 `fs_browse`; 6 `file_browser`, one of them a headless one-pass render
+        per mode; 5 app-level: remembered dir, open, failure, export folder) with
+        the old path-dialog test replaced: 213 -> 231 workspace tests green (1
+        ignored hardware test), build warning-free; `tools/calibrate.py`
+        unchanged.
 
 
 
