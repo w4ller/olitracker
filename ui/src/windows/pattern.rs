@@ -356,6 +356,96 @@ fn field_display(app: &OliTrackerApp, row: usize, ch: usize, local: usize) -> (S
     }
 }
 
+/// Size of the channel-header mute toggle, in points. Small enough to sit next to
+/// the `CHn` label without moving the grid by more than the icon's width.
+const SPEAKER_SIZE: egui::Vec2 = egui::vec2(15.0, 13.0);
+
+/// Paint the channel-header **speaker toggle** and return whether it was clicked.
+///
+/// The icon is drawn with the [`egui::Painter`] on purpose: the default egui font
+/// has no speaker glyph, so an emoji would render as a box. `ch` is 0-based and
+/// only used for the tooltip; the audio state itself lives in
+/// [`OliTrackerApp::mute`] (the caller toggles it with
+/// [`OliTrackerApp::toggle_mute`]).
+fn speaker_toggle(ui: &mut egui::Ui, ch: usize, muted: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(SPEAKER_SIZE, egui::Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+    // Hover feedback, so the icon reads as a button.
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 2.0, egui::Color32::from_gray(72));
+    }
+    paint_speaker(ui.painter(), rect, muted);
+    response
+        .on_hover_text(format!("Mute/unmute channel {}", ch + 1))
+        .clicked()
+}
+
+/// Draw the speaker: a cone plus two sound waves when audible, a dimmed cone with
+/// a cross where the waves would be when muted.
+///
+/// The shapes come from [`speaker_shapes`] so the icon is unit-testable without a
+/// `Ui` (it is painted, never a font glyph).
+fn paint_speaker(painter: &egui::Painter, rect: egui::Rect, muted: bool) {
+    for shape in speaker_shapes(rect, muted) {
+        painter.add(shape);
+    }
+}
+
+/// The speaker glyph for `rect` as painter shapes: `[cone, wave 1, wave 2]` when
+/// audible, `[cone, cross stroke, cross stroke]` when muted.
+fn speaker_shapes(rect: egui::Rect, muted: bool) -> Vec<egui::Shape> {
+    let color = if muted { DIM } else { egui::Color32::from_gray(210) };
+    let stroke = egui::Stroke::new(1.0, color);
+    let left = rect.left() + 1.0;
+    let mid = rect.center().y;
+    let half_h = rect.height() * 0.30;
+    let w = rect.width() * 0.20;
+    let tip = left + w * 2.0;
+
+    // Body: a small back box widening into the cone (a convex hexagon).
+    let mut shapes = vec![egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(left, mid - half_h * 0.5),
+            egui::pos2(left + w, mid - half_h * 0.5),
+            egui::pos2(tip, mid - half_h),
+            egui::pos2(tip, mid + half_h),
+            egui::pos2(left + w, mid + half_h * 0.5),
+            egui::pos2(left, mid + half_h * 0.5),
+        ],
+        color,
+        egui::Stroke::NONE,
+    )];
+
+    if muted {
+        // Cross where the waves would be: unmistakably "silent".
+        let centre = egui::pos2(tip + rect.width() * 0.17, mid);
+        let r = rect.height() * 0.20;
+        shapes.push(egui::Shape::line_segment(
+            [centre + egui::vec2(-r, -r), centre + egui::vec2(r, r)],
+            stroke,
+        ));
+        shapes.push(egui::Shape::line_segment(
+            [centre + egui::vec2(-r, r), centre + egui::vec2(r, -r)],
+            stroke,
+        ));
+    } else {
+        // Two waves, as short arcs around the cone tip.
+        for radius in [rect.width() * 0.26, rect.width() * 0.47] {
+            let points: Vec<egui::Pos2> = (0..=8)
+                .map(|i| {
+                    let angle = -0.7 + 1.4 * i as f32 / 8.0;
+                    egui::pos2(tip - 0.5 + radius * angle.cos(), mid + radius * angle.sin())
+                })
+                .collect();
+            shapes.push(egui::Shape::line(points, stroke));
+        }
+    }
+    shapes
+}
+
 /// Whether the current target profile does not support this field's column.
 fn unsupported(app: &OliTrackerApp, local: usize) -> bool {
     let profile = app.song.target.profile();
@@ -399,7 +489,8 @@ fn pattern_grid(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
             egui::Grid::new("pattern_grid").show(ui, |ui| {
-                // Channel header row: CHn + the pattern index shown/played here.
+                // Channel header row: a mute toggle + CHn and the pattern index
+                // shown/played here.
                 ui.label("");
                 for ch in 0..channels {
                     for local in 0..fpc {
@@ -408,7 +499,23 @@ fn pattern_grid(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
                                 Some(idx) => format!("CH{} {:02X}", ch + 1, idx),
                                 None => format!("CH{} --", ch + 1),
                             };
-                            ui.label(egui::RichText::new(header).small().strong());
+                            // Speaker toggle first, then the label: the grid keeps
+                            // one column width for every row, so the icon only
+                            // shifts the whole grid by its own width.
+                            let muted = app.is_muted(ch);
+                            if speaker_toggle(ui, ch, muted) {
+                                app.toggle_mute(ch);
+                            }
+                            let mut text = egui::RichText::new(header).small().strong();
+                            if muted {
+                                text = text.color(DIM);
+                            }
+                            let hover = if muted {
+                                format!("CH{} is muted — audio only", ch + 1)
+                            } else {
+                                format!("CH{} is audible", ch + 1)
+                            };
+                            ui.label(text).on_hover_text(hover);
                         } else {
                             ui.label("");
                         }
@@ -785,5 +892,57 @@ mod tests {
             assert!(hex_digit(key).is_none(), "{key:?} is not a digit");
             assert!(note_semitone(key).is_some());
         }
+    }
+
+    /// Points in a stroked shape (`0` for a filled non-path shape).
+    fn path_points(shape: &egui::Shape) -> usize {
+        match shape {
+            egui::Shape::Path(path) => path.points.len(),
+            egui::Shape::LineSegment { .. } => 2,
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn the_speaker_icon_stays_inside_its_cell() {
+        // The icon is painted (the default egui font has no speaker glyph), so its
+        // geometry is checked here instead of in a screenshot: every shape must
+        // stay inside the allocated cell, or it would overlap the CHn label.
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, SPEAKER_SIZE);
+        for muted in [false, true] {
+            let shapes = speaker_shapes(rect, muted);
+            assert_eq!(shapes.len(), 3, "cone + two waves/cross strokes (muted: {muted})");
+            for shape in &shapes {
+                let bounds = shape.visual_bounding_rect();
+                assert!(
+                    rect.contains_rect(bounds),
+                    "muted {muted}: {bounds:?} leaves {rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_speaker_icon_shows_waves_when_audible_and_a_cross_when_muted() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, SPEAKER_SIZE);
+        let audible = speaker_shapes(rect, false);
+        let muted = speaker_shapes(rect, true);
+        // Audible: two 9-point arcs (waves). Muted: two 2-point strokes (a cross).
+        assert_eq!(
+            audible[1..].iter().map(path_points).collect::<Vec<_>>(),
+            vec![9, 9],
+            "the audible icon draws two waves"
+        );
+        assert_eq!(
+            muted[1..].iter().map(path_points).collect::<Vec<_>>(),
+            vec![2, 2],
+            "the muted icon draws a cross"
+        );
+        // Both share the same body, so only the "sound" mark changes.
+        assert_eq!(
+            path_points(&audible[0]),
+            path_points(&muted[0]),
+            "the cone is the same in both states"
+        );
     }
 }

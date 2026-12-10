@@ -367,10 +367,22 @@ pub struct OliTrackerApp {
     pub host_rate: u32,
     /// Whether the song transport is playing (the stream itself is persistent).
     pub playing: bool,
-    /// Note keys currently holding a preview voice: `(key, note, slot)`.
-    pub held_keys: Vec<(egui::Key, u8, usize)>,
+    /// Note keys currently holding a preview voice:
+    /// `(key, note, slot, channel)` — `channel` is the grid channel the audition
+    /// was resolved from (`None` when the source is not channel-scoped, i.e. the
+    /// lists/editors), so a mute can cut exactly that channel's held note.
+    pub held_keys: Vec<(egui::Key, u8, usize, Option<usize>)>,
     /// Last audio error, surfaced in the transport bar.
     pub audio_error: Option<String>,
+    /// Per-channel audio mute (`true` = silent), toggled by the speaker buttons in
+    /// the pattern grid header.
+    ///
+    /// **Session/UI state only:** never saved in the `.olt`, never part of
+    /// [`Song`], never in the undo stack, and reset to "all audible" when a
+    /// project is created/opened/imported. It only removes a channel from the
+    /// preview mix ([`Engine::set_muted`]), so playback timing, the order flow
+    /// (tempo events, breaks, loops) and the exported bytes are unaffected.
+    pub mute: [bool; 3],
     /// Which windows are currently shown.
     pub windows: WindowVisibility,
     /// The open file browser, if any (Open / Save As / Import WAV / export folder).
@@ -485,6 +497,7 @@ impl Default for OliTrackerApp {
             playing: false,
             held_keys: Vec::new(),
             audio_error: None,
+            mute: [false; 3],
             windows: WindowVisibility::default(),
             browser: None,
             browser_dirs: BrowserDirs::default(),
@@ -797,6 +810,12 @@ impl OliTrackerApp {
         self.pattern_len_edit = self.song.pattern_length as u32;
         self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);
         self.confirm = None;
+        // A replaced song starts with every channel audible: the mute is session
+        // state, so it never travels with a project (New/Open/Import reset it).
+        // A running engine is reset too, otherwise the old snapshot would keep the
+        // old mutes until the next Play.
+        self.mute = [false; 3];
+        self.push_mutes();
         // A replaced song must not leave an audition voice droning on.
         self.silence_preview();
         // The sample editor's selection/view belong to the old sample list.
@@ -1838,13 +1857,14 @@ impl OliTrackerApp {
         let Some(shared) = self.ensure_audio() else {
             return;
         };
-        let engine = Engine::with_start(
+        let mut engine = Engine::with_start(
             Arc::new(self.song.clone()),
             self.host_rate,
             true,
             start_order,
             start_row,
         );
+        self.apply_mutes(&mut engine);
         if let Ok(mut guard) = shared.lock() {
             guard.voices.release_all();
             guard.engine = Some(engine);
@@ -1853,6 +1873,85 @@ impl OliTrackerApp {
         self.playing = true;
         self.audio_error = None;
         self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);
+    }
+
+    /// Copy the session mute state into a freshly built engine, so Play/Play here
+    /// keep the channels the user muted (the engine is rebuilt on every start).
+    fn apply_mutes(&self, engine: &mut Engine) {
+        for ch in 0..self.mute.len() {
+            engine.set_muted(ch, self.mute[ch]);
+        }
+    }
+
+    /// Push the session mute mask into the **live** engine (a no-op while nothing
+    /// is playing), so a toggle and a project reset take effect without a restart.
+    fn push_mutes(&self) {
+        if let Some(shared) = &self.audio {
+            if let Ok(mut guard) = shared.lock() {
+                if let Some(engine) = guard.engine.as_mut() {
+                    self.apply_mutes(engine);
+                }
+            }
+        }
+    }
+
+    /// Whether channel `ch` (0-based) is muted. Out-of-range channels are audible.
+    pub fn is_muted(&self, ch: usize) -> bool {
+        self.mute.get(ch).copied().unwrap_or(false)
+    }
+
+    /// Toggle channel `ch`'s audio mute (the pattern-header speaker button).
+    ///
+    /// Audio only, and immediate: while the transport plays, the live [`Engine`]
+    /// inside the audio callback is reached through the shared mixer state, so no
+    /// restart happens and the row clock keeps running; a note the channel is
+    /// auditioning is cut at once. Nothing is written to the song, the undo stack
+    /// or the `.olt`, so the exported `.bin` and its self-check stay identical.
+    pub fn toggle_mute(&mut self, ch: usize) {
+        if ch >= self.channel_count() {
+            return; // only existing channels have a toggle
+        }
+        self.mute[ch] = !self.mute[ch];
+        self.push_mutes();
+        // A note this channel is auditioning goes quiet with it.
+        self.release_preview_voices_of(ch);
+        self.status = Some(format!(
+            "CH{} {}",
+            ch + 1,
+            if self.mute[ch] { "muted" } else { "audible" }
+        ));
+    }
+
+    /// Channel a previewed note belongs to, or `None` when the audition source is
+    /// not channel-scoped (the lists and the three editors audition the selected
+    /// instrument, which is not tied to a grid channel).
+    pub fn audition_channel(&self) -> Option<usize> {
+        match self.audition_source {
+            AuditionSource::Pattern => Some(self.cursor_channel()),
+            AuditionSource::List => None,
+        }
+    }
+
+    /// Cut the preview voices held by channel `ch`'s key presses (their key-up
+    /// events then find nothing to release, which is harmless).
+    fn release_preview_voices_of(&mut self, ch: usize) {
+        let slots: Vec<usize> = self
+            .held_keys
+            .iter()
+            .filter(|(_, _, _, channel)| *channel == Some(ch))
+            .map(|(_, _, slot, _)| *slot)
+            .collect();
+        if slots.is_empty() {
+            return;
+        }
+        if let Some(shared) = &self.audio {
+            if let Ok(mut guard) = shared.lock() {
+                for slot in slots {
+                    guard.voices.release_slot(slot);
+                }
+            }
+        }
+        self.held_keys.retain(|(_, _, _, channel)| *channel != Some(ch));
     }
 
     /// Build the shared mixer stream once and return its state.
@@ -1977,6 +2076,13 @@ impl OliTrackerApp {
     /// volume (the same resolver the status-bar readout uses). Returns the voice
     /// slot so the matching key-up can release exactly this voice.
     pub fn preview_note_on(&mut self, note: u8) -> Option<usize> {
+        // A muted channel auditions nothing, exactly like it plays nothing. Only a
+        // channel-scoped audition is affected: the lists/editors preview the
+        // selected instrument, which is not tied to a grid channel.
+        if let Some(ch) = self.audition_channel().filter(|&ch| self.is_muted(ch)) {
+            self.status = Some(format!("CH{} is muted — nothing to audition", ch + 1));
+            return None;
+        }
         let (ins, vol) = self.current_audition()?;
         let (data, kind) = self.voice_data_for(ins)?;
         self.trigger_preview(data, kind, note, vol, 0)
@@ -2246,7 +2352,7 @@ impl OliTrackerApp {
             if !self.key_auditions(key) {
                 continue; // hex column: the key is a digit, not a note
             }
-            if self.held_keys.iter().any(|(held, _, _)| *held == key) {
+            if self.held_keys.iter().any(|(held, _, _, _)| *held == key) {
                 continue; // already sounding
             }
             let Some(semitone) = crate::windows::note_semitone(key) else {
@@ -2256,12 +2362,12 @@ impl OliTrackerApp {
                 continue;
             };
             if let Some(slot) = self.preview_note_on(note) {
-                self.held_keys.push((key, note, slot));
+                self.held_keys.push((key, note, slot, self.audition_channel()));
             }
         }
         for key in released {
-            if let Some(pos) = self.held_keys.iter().position(|(held, _, _)| *held == key) {
-                let (_, note, slot) = self.held_keys.remove(pos);
+            if let Some(pos) = self.held_keys.iter().position(|(held, _, _, _)| *held == key) {
+                let (_, note, slot, _) = self.held_keys.remove(pos);
                 self.preview_note_off(slot, note);
             }
         }
@@ -3593,6 +3699,254 @@ mod tests {
         assert!(app.import_report.is_none(), "no report for a rejected file");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Channel mute (pattern-header speaker toggles) ---------------------
+
+    /// One note per channel, so all three channels sound and the export has
+    /// content everywhere.
+    fn three_channel_song() -> Song {
+        let mut song = Song::new(Target::Th3V03);
+        for ch in 0..song.target.channel_count() {
+            let row = &mut song.patterns[ch][0].rows[0];
+            row.note = Some(36 + ch as u8);
+            row.instrument = Some(0);
+            row.volume = Some(15);
+        }
+        song
+    }
+
+    /// A built mixer state **without opening a device**: `ensure_audio` returns an
+    /// existing `audio`, so the UI can be driven against the engine the callback
+    /// would render (the audio tests do the same).
+    fn fake_audio(song: &Song) -> Arc<Mutex<AudioShared>> {
+        Arc::new(Mutex::new(AudioShared {
+            engine: Some(Engine::new(Arc::new(song.clone()), 48_000, true)),
+            voices: PreviewBank::with_freq_table(freq_table(song.target)),
+            host_rate: 48_000,
+            tick_cycles: 160.0,
+        }))
+    }
+
+    #[test]
+    fn mute_is_session_state_and_never_enters_the_song_or_the_undo_stack() {
+        let mut app = blank();
+        let song_before = save::save_to_string(&app.song);
+        let undo_before = app.undo.depth();
+
+        app.toggle_mute(0);
+        assert!(app.status.as_deref().unwrap().contains("CH1 muted"));
+        app.toggle_mute(2);
+        assert_eq!(app.mute, [true, false, true], "each toggle flips one channel");
+        assert_eq!(app.undo.depth(), undo_before, "mute is not an undo step");
+        assert_eq!(
+            save::save_to_string(&app.song),
+            song_before,
+            "mute is not song data: the .olt text is unchanged"
+        );
+
+        app.toggle_mute(2);
+        assert!(!app.is_muted(2));
+        assert!(app.status.as_deref().unwrap().contains("CH3 audible"));
+
+        // Only existing channels have a toggle.
+        app.toggle_mute(app.channel_count());
+        assert_eq!(app.mute, [true, false, false], "an out-of-range channel is ignored");
+        assert!(!app.is_muted(9), "and reads as audible");
+    }
+
+    #[test]
+    fn every_target_channel_gets_a_mute_toggle() {
+        let mut app = blank();
+        for target in [Target::Th3V03, Target::Th3V04, Target::Th3V05] {
+            app.song.target = target;
+            app.mute = [false; 3];
+            assert_eq!(
+                app.mute.len(),
+                app.channel_count(),
+                "{target:?}: one toggle per existing channel"
+            );
+            for ch in 0..app.channel_count() {
+                app.toggle_mute(ch);
+            }
+            assert_eq!(app.mute, [true; 3], "{target:?}: every channel toggles");
+            app.toggle_mute(app.channel_count());
+            assert_eq!(app.mute, [true; 3], "{target:?}: nothing past the last channel");
+        }
+    }
+
+    #[test]
+    fn mute_resets_when_a_project_is_opened_or_imported() {
+        let dir = temp_dir("mute_reset");
+
+        let project = dir.join("song.olt");
+        atomic_save(&Song::new(Target::Th3V03), &project).expect("write the project");
+        let mut app = blank();
+        app.mute = [true; 3];
+        app.apply_browser_choice(FileKind::Project, crate::fs_browse::Mode::Open, &project)
+            .expect("the project opens");
+        assert_eq!(app.mute, [false; 3], "an opened project starts audible");
+
+        let bin = dir.join("tune.bin");
+        std::fs::write(&bin, exported_v03()).expect("write the bin");
+        app.mute = [true, false, true];
+        app.import_bin(&bin).expect("the bin imports");
+        assert_eq!(app.mute, [false; 3], "an imported song starts audible");
+
+        app.mute = [false, true, false];
+        app.new_song();
+        assert_eq!(app.mute, [false; 3], "a new project starts audible");
+
+        // A replaced song also clears the mutes of an engine that is still playing.
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio(&app.song));
+        app.start_playback();
+        for ch in 0..app.channel_count() {
+            app.toggle_mute(ch);
+        }
+        assert_eq!(
+            app.audio.as_ref().unwrap().lock().unwrap().engine.as_ref().unwrap().mutes(),
+            [true; 3]
+        );
+        app.new_song();
+        {
+            let shared = app.audio.as_ref().unwrap().lock().unwrap();
+            let engine = shared.engine.as_ref().expect("the old snapshot keeps playing");
+            assert_eq!(engine.mutes(), [false; 3], "the reset reaches the live engine");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muting_channels_never_changes_the_export_or_its_self_check() {
+        let dir = temp_dir("mute_export");
+        let mut app = blank();
+        app.song = three_channel_song();
+        app.export_dir = Some(dir.clone());
+        let path = app.export_path(Target::Th3V03);
+
+        app.export_target_to_file(Target::Th3V03)
+            .expect("export with every channel audible");
+        let audible = std::fs::read(&path).expect("read the export");
+
+        // Mute everything, then export again through the same UI path.
+        app.mute = [true; 3];
+        app.export_target_to_file(Target::Th3V03)
+            .expect("export with every channel muted");
+        let muted = std::fs::read(&path).expect("read the export");
+
+        assert_eq!(muted, audible, "the mute state never reaches the exporter");
+        // Identical bytes => identical import self-check.
+        let report = |bin: &[u8]| import_th3::import(bin).expect("the export imports").report;
+        let audible_report = report(&audible);
+        let muted_report = report(&muted);
+        assert!(
+            audible_report.round_trip.is_identical(),
+            "{}",
+            audible_report.round_trip.describe()
+        );
+        assert_eq!(
+            audible_report.round_trip.describe(),
+            muted_report.round_trip.describe(),
+            "the round-trip self-check is mute-independent"
+        );
+        assert_eq!(audible_report.warnings.len(), muted_report.warnings.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_muted_channel_auditions_nothing() {
+        let mut app = blank();
+        // Pattern source: the audition belongs to the cursor's channel (CH1).
+        app.audition_source = AuditionSource::Pattern;
+        app.cursor = PatternCursor { row: 0, field: 0 };
+        app.toggle_mute(0);
+        // No audio device is needed: the mute gate runs before the stream opens.
+        assert_eq!(app.preview_note_on(48), None, "a muted channel plays nothing");
+        assert!(app.status.as_deref().unwrap().contains("CH1 is muted"));
+
+        // Engaging a mute cuts the notes that channel was auditioning; an
+        // editor/list voice (no channel) is left alone.
+        app.toggle_mute(0);
+        app.held_keys.push((egui::Key::C, 48, 0, Some(0)));
+        app.held_keys.push((egui::Key::D, 49, 1, Some(0)));
+        app.held_keys.push((egui::Key::E, 50, 2, None));
+        app.toggle_mute(0);
+        assert_eq!(app.held_keys.len(), 1, "the muted channel's held notes are dropped");
+        assert_eq!(
+            app.held_keys[0].3, None,
+            "a voice that is not channel-scoped keeps sounding"
+        );
+
+        // The lists/editors audition the *selected instrument*, so no channel and
+        // therefore no mute applies (documented, not silently decided).
+        app.audition_source = AuditionSource::List;
+        assert_eq!(app.audition_channel(), None);
+        assert_eq!(app.cursor_channel(), 0, "the cursor channel is still CH1");
+    }
+
+    #[test]
+    fn muting_while_playing_reaches_the_live_engine_without_a_restart() {
+        let mut app = blank();
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio(&app.song));
+        app.start_playback();
+        assert!(app.playing, "playback started on the shared state");
+
+        app.toggle_mute(1);
+        {
+            let shared = app.audio.as_ref().unwrap().lock().unwrap();
+            let engine = shared.engine.as_ref().expect("the engine keeps running");
+            assert!(engine.is_muted(1), "the live engine is muted immediately");
+            assert!(!engine.is_muted(0) && !engine.is_muted(2), "other channels unaffected");
+            assert_eq!(engine.mutes(), [false, true, false]);
+        }
+
+        app.toggle_mute(1);
+        {
+            let shared = app.audio.as_ref().unwrap().lock().unwrap();
+            let engine = shared.engine.as_ref().expect("still the same engine");
+            assert!(!engine.is_muted(1), "and unmuted again, still playing");
+        }
+        assert!(app.playing, "no restart happened");
+    }
+
+    #[test]
+    fn playback_starts_with_the_current_mute_state() {
+        let mut app = blank();
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio(&app.song));
+        app.mute = [true, false, true];
+
+        app.start_playback();
+        {
+            let shared = app.audio.as_ref().unwrap().lock().unwrap();
+            let engine = shared.engine.as_ref().expect("playback started");
+            assert_eq!(
+                engine.mutes(),
+                [true, false, true],
+                "a newly built engine inherits the session mute"
+            );
+        }
+
+        app.stop_playback();
+        assert!(!app.playing);
+        assert_eq!(app.mute, [true, false, true], "stopping keeps the mute state");
+    }
+
+    #[test]
+    fn the_channel_header_draws_audible_and_muted_speakers() {
+        // The icon is painted (the default font has no speaker glyph), so a real
+        // frame must render both shapes without panicking.
+        let ctx = egui::Context::default();
+        let mut app = blank();
+        run_frame(&mut app, &ctx, vec![]);
+        app.mute = [true, false, true];
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.mute, [true, false, true], "drawing never changes the state");
     }
 
     // --- Sample editing (step 8f, item 2) ----------------------------------
