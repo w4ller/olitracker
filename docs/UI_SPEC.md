@@ -192,6 +192,23 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   keeps the shown order fixed so a different order can be edited during playback.
   The playing-row/order highlight and the pattern header index both read the
   read-only `Engine::position()` playhead shared through an `AtomicUsize`.
+- **Grid geometry (one source of truth, `ui::windows::pattern_geometry`):** the
+  grid is a single fixed-size allocation painted with the `Painter` (never an
+  auto-sized `Grid`), so the text length of a cell can never move a column.
+  Every column has a constant width in points — `ROW_NUM_W` 28, `NOTE_W` 34,
+  `INST_W` 24, `VOL_W` 24, `FX_KIND_W` 20, `FX_PARAM_W` 24 — and every channel
+  block is followed by a fixed `CHANNEL_GAP_W` 12. A block is note + instrument
+  + volume + one kind/param pair per effect column, so it has the same width for
+  every channel and channel *n* starts at `ROW_NUM_W + n * (block_w + gap)`.
+  `GridGeometry` derives every x from those constants plus a row height;
+  `GridLayout` turns it into the two header rows, the data cells, the
+  beat/playing-row bands, the selection and cursor fills, and the inverse
+  hit-test (`cell_at`) used by clicks. Header cells and data cells are the
+  **same** rectangle, an empty cell (`...`, `..`) is exactly as wide as a filled
+  one, and the speaker toggle lives in a fixed `ICON_SLOT_W` 18 slot inside the
+  header block, so it never widens the note column. Unit tests assert
+  header/cell column equality, the fixed pitch, the hit-test round trip and the
+  painted x positions in a real frame.
 - **Channel mute (audio only):** each `CHn` header carries a small **speaker
   toggle**, drawn with the `Painter` (a cone plus two waves when audible, a dimmed
   cone with a cross plus a dimmed `CHn` label when muted) because the default egui

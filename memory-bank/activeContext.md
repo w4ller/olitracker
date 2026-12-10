@@ -672,12 +672,14 @@ changed).
   channel (`Option<usize>`; `None` = lists/editors, which preview the *selected
   instrument* and are not channel-scoped — left audible on purpose, documented in
   UI_SPEC).
-- **Grid header (`ui::windows::pattern`):** `speaker_toggle(ui, ch, muted)` paints
-  the icon (`speaker_shapes`: convex cone + two 9-point wave arcs, or a cone + a
-  cross when muted) because the default egui font has no speaker glyph;
+- **Grid header (`ui::windows::pattern`):** `speaker_toggle(ui, rect, ch, muted)`
+  paints the icon (`speaker_shapes`: convex cone + two 9-point wave arcs, or a
+  cone + a cross when muted) because the default egui font has no speaker glyph;
   tooltip `Mute/unmute channel N`; the `CHn` label is dimmed while muted. The
-  icon is allocated (15x13) before the label in the same grid cell, so the grid
-  keeps one column width per row.
+  rect always comes from `GridLayout::speaker_icon`, i.e. a fixed `ICON_SLOT_W`
+  (18 px) slot inside the header block, so the icon can never widen the note
+  column (the earlier "allocated before the label in the same grid cell" layout
+  was replaced by the fixed geometry below).
 - **Tests (+15, 254 -> 269 green, 1 ignored):** `core/tests/channel_mute.rs` (5:
   mute removes exactly one channel / muting only lowers the mix / mid-render
   mute+unmute equals an unmuted run / playhead+finish-frame identical with 0xF0
@@ -694,6 +696,60 @@ changed).
   instantly, playhead/rows keep moving), unmute (resumes in phase), confirm the
   export of a muted song is byte-identical, and that CH1's tempo effect keeps
   running with CH1 muted.
+
+## Pattern grid geometry (one source of truth, done)
+
+Reported by the user as a layout bug: the pattern grid misaligned — the `CHn`
+headers drifted across channels, `fx`/`..` columns moved, and columns shifted
+when a cell went from empty (`...`) to a note. Root cause: the grid was an
+auto-sized `egui::Grid` where every label sized its column from its own text
+(`short_field_name` returned two spaces for the effect *parameter* header, the
+note column was padded to four characters, and the padded speaker icon was
+allocated *inside* a cell), so a cell's text length decided the column width.
+Header columns and data columns were therefore computed from different content.
+
+- **New module `ui/src/windows/pattern_geometry.rs`** (UI only — core, `th3`,
+  timing, players, `.bin` bytes and the calibration anchors untouched):
+  - width constants `ROW_NUM_W` 28, `NOTE_W` 34, `INST_W` 24, `VOL_W` 24,
+    `FX_KIND_W` 20, `FX_PARAM_W` 24, `CHANNEL_GAP_W` 12, `CELL_PAD_L` 3,
+    `HEADER_H` 16, `SPEAKER_W`/`SPEAKER_H` 15x13, `ICON_SLOT_W` 18 (the icon
+    slot is the icon plus its padding).
+  - `GridGeometry { effect_columns, channels, row_h }` with a *constant* row
+    height (`row_h.max(14.0)`), `fields_per_channel() = 3 + 2 * effect_columns`,
+    `field_offset/field_width/field_x` (local field index -> x), `channel_x`
+    (`ROW_NUM_W + ch * (block_w + gap)`, identical for every channel) and
+    `grid_width`/`grid_height`.
+  - `GridLayout { geom, origin }` (screen space): `row_number`, `speaker_icon`,
+    `channel_label`, `field_header`, `cell`, `row_band`, `channel_block`,
+    `data_area`, `bounds`, plus the inverse `cell_at(pos, rows)` returning a
+    `CellHit` (`row`, `ch`, `local`) used by clicks; `CellHit::field_index(fpc)`
+    maps the local index to the flat cursor field. `field_kind_at(local)` is now
+    the single definition of the column order and `app::field_kind` just
+    delegates to it.
+- **`ui/src/windows/pattern.rs`** paints the grid instead of laying it out with
+  widgets: `pattern_grid` allocates one fixed rect (`GridLayout::bounds`) inside
+  the existing `ScrollArea`, then `paint_headers` (icon slot + `CHn NN` + field
+  names), `paint_rows` (beat/playing-row bands, selection, cursor, row numbers,
+  cell text) and `handle_grid_pointer` (speaker toggles via `ui.interact` on the
+  slot rect, `CHn` hover text, one click region over the cells resolved through
+  `cell_at`). `field_display` no longer pads its strings: the width now lives in
+  the geometry, so `...` and a note occupy the same box.
+- **Tests (+7, 269 -> 276 green, 1 ignored):** 6 in `pattern_geometry` (field
+  order, header/cell column equality, one fixed block width and pitch, icon slot
+  never widens a column, `cell_at` inverts the painted layout, cell -> cursor
+  field index) and 1 real-frame test in `pattern.rs`
+  (`the_headers_sit_exactly_over_the_data_cells`) that renders the window
+  headlessly for 1..=3 effect columns and compares *painted* x positions: every
+  field header sits exactly over its data cells, every `CHn` label starts at its
+  own block's icon slot, every `...`/`..` cell keeps its column, and muting
+  channels moves nothing. Verified to fail on a 1.5 px header drift.
+- `cargo build --workspace --all-targets` warning-free, `cargo test --workspace`
+  green, `tools/calibrate.py` exit 0 (775/622/938 @120 unchanged).
+- **Not smoke-tested by hand** (no desktop session): check in
+  `cargo run -p olitracker-ui` that the grid, the header rows, the block
+  selection, the playing-row band and the cursor line up at 1/2/3 fx columns,
+  with the window both narrower and wider than the grid, and that clicking the
+  left/right edge of a cell still selects it.
 
 ## Toolchain constraints (important)
 

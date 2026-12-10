@@ -629,9 +629,37 @@
       - 15 new tests (269 green, 1 ignored), build warning-free,
         `tools/calibrate.py` unchanged; `docs/UI_SPEC.md` + memory bank updated.
 
+- [x] Pattern grid geometry: one source of truth (UI only; no player, TH3
+      layout, timing, exporter or `.bin` change).
+      - Symptom fixed: the auto-sized `egui::Grid` sized each column from its own
+        text (padded note column, two-space effect-parameter header, icon
+        allocated inside a cell), so the `CHn` headers drifted between channels
+        and `fx`/`..` columns moved when a cell changed content.
+      - New `ui/src/windows/pattern_geometry.rs`: column constants
+        (`ROW_NUM_W`/`NOTE_W`/`INST_W`/`VOL_W`/`FX_KIND_W`/`FX_PARAM_W`,
+        `CHANNEL_GAP_W`, `ICON_SLOT_W`, `HEADER_H`), `GridGeometry`
+        (constant x per field, identical block width and pitch per channel) and
+        `GridLayout` (headers, cells, row bands, channel blocks, `bounds` and the
+        inverse `cell_at`). `field_kind_at` is the single column-order definition
+        (`app::field_kind` delegates to it).
+      - `ui::windows::pattern` now paints the grid in one fixed-size allocation
+        (`paint_headers`, `paint_rows`, `handle_grid_pointer`) instead of
+        laying out widgets; `field_display` no longer pads its strings, the
+        speaker toggle uses the fixed icon slot, and clicks hit-test through
+        `cell_at`.
+      - 7 new tests (276 green, 1 ignored): 6 geometry unit tests + a headless
+        real-frame test asserting the painted header/data x positions agree for
+        1/2/3 effect columns and that muting moves nothing (verified to fail on a
+        1.5 px drift). Build warning-free, `tools/calibrate.py` unchanged
+        (775/622/938 @120). `docs/UI_SPEC.md` + memory bank updated.
+
 ## In progress
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
 - [ ] User smoke test of the UI audio preview (`cargo run -p olitracker-ui`).
+- [ ] User smoke test of the **pattern grid alignment** after the geometry
+      rework: headers over their columns, block selection / playing-row band /
+      cursor on the cells, at 1 and 3 effect columns, window narrower and wider
+      than the grid, clicking a cell edge still selects it.
 - [ ] User smoke test of the sample editor (import 8/16/24-bit + stereo WAV, drag
       selection, each operation + undo, loop toggle, Play note).
 - [ ] User smoke test of the pattern key routing: on a hex column `C D E B 2 3 5 6 7`
