@@ -3,8 +3,11 @@
 Byte-level reference for the `.bin` files consumed by the olitracker3v 6809
 players. The layouts below are transcribed from the Furnace exporters
 (`thomsonBin3ch.cpp`, `thomsonBin2ch1pcm.cpp`, `thomsonBin3chSimple.cpp`,
-`thomsonCommon.cpp`). **olitracker output must be byte-identical** given the
-same song data.
+`thomsonCommon.cpp`). **olitracker output must be byte-identical** to the
+matching exporter version given the same song data. The v0x03 volume-only flag
+below is exporter-versioned: olitracker must apply the same rule to stay
+byte-identical. Reference fixtures live in `olitracker3v_asm/tests/fixtures/`
+and are checked by both `tests/run_tests.py` and `core/tests/volume_only.rs`.
 
 ## Common conventions
 
@@ -28,6 +31,10 @@ same song data.
   normal single-row case.
 - A row with an explicit note/OFF, or a row carrying a break, always opens a
   new record.
+- In variant 0x03 a *volume-only* row sets bit 7 of its `volIdx` byte (see
+  below). The flag is one of the compared bytes, so a flagged record never
+  merges with an unflagged one, while identical consecutive flagged rows do
+  merge.
 - The pattern directory stores the **physical record count** per pattern,
   not logical rows.
 - Before compression, each pattern is truncated to the max `playLength`
@@ -86,6 +93,40 @@ Sections, in order:
      (state-based encoding: a record repeats the running note/instrument/
      volume, exactly like the player keeps them).
    - `insIdx` indexes the used-instruments list (wavetable instruments only).
+   - **Bit 7 of `volIdx` = volume-only flag.** `volIdx` is a 4-bit value
+     (0..15), so bits 4..7 are free. The exporter sets bit 7 on a row that sets
+     a volume but carries no explicit note and no explicit instrument (a fade
+     row), and keeps it set on the carry rows that follow until the next
+     explicit note/instrument, so the whole hold merges into one volume-only
+     record instead of splitting into a retriggering full record. The player
+     then re-points only the volume-table base
+     (`volBase = volPtr + volIdx*22`) and keeps the running wavetable,
+     frequency and **phase**, so a fade does not retrigger the note. A record
+     with bit 7 clear is a full retrigger (the pre-existing behaviour). Songs
+     with no fade rows never set bit 7, so they emit byte-identical records —
+     the layout is unchanged and **no variant-ID bump was needed**. Older
+     `.bin` files (every `volIdx` < 16, bit 7 clear) decode exactly as before.
+     - Force a retrigger on the same note by writing an explicit note (even the
+       same one) on the row: that clears the flag and produces a full record.
+     - Cost: the player pays one `BMI` per channel on the full-record path
+       (+3 cycles/channel only when a row is decoded, never on repeat rows),
+       and the fade path is ~66 cycles/channel cheaper than a full retrigger
+       because it skips the wavetable/frequency reload and the phase reset.
+     - **The carry is required, not cosmetic (approved extension).** A carry
+       row stores the running note/instrument/volume, i.e. the same payload a
+       full record would have; only the flag tells them apart. If the flag
+       stopped at the fade row, the first carry row would look like an ordinary
+       record start and the player would re-attack mid-fade. Carrying it keeps
+       the fade and its hold in one run. Validated on DCmoto hardware.
+     - **No variant-ID bump.** `volIdx` is 4 bits, so bit 7 was unused; a song
+       with no fade rows produces byte-identical output and every existing
+       `.bin` decodes unchanged, so the format byte stays `0x03`. A file that
+       *uses* the flag needs a player with the decode path: `main.asm` (0x03,
+       all channels), `main_pcm_loop.asm` (0x04, channels 0/1 - channel 2 is PCM
+       and keeps its own `0xFF` "continue" note byte) and
+       `main_pcm_loop_fx06.asm` (0x06, channels 0/1, where a flagged row behaves
+       exactly like the existing `0xFE` keep). No exporter emits the flag for
+       0x04/0x06 yet.
 5. Wavetable block: `usedInstruments * 256` bytes, raw wave data (missing
    data padded with `0x80`; missing instrument = 0xFF/0x00 square fallback).
 6. Frequency table: `usedNotes * 2` bytes BE16 (`0x0569` reference, note 96 = 0).
