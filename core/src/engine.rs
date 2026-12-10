@@ -244,6 +244,17 @@ pub struct Engine {
     /// so the editor-facing position is tracked separately.
     cur_order: usize,
     cur_row: usize,
+    /// Per-channel output mute (`true` = the channel is left out of the mix).
+    ///
+    /// This is **playback state, never song data**: it is not part of [`Song`],
+    /// not saved in a `.olt`, not undoable and invisible to the exporters (they
+    /// take a `Song` and never see an [`Engine`]), so a muted export is
+    /// byte-identical. It only removes the channel's contribution in
+    /// [`Engine::tick`]: the channel's phase/PCM position, instrument, volume and
+    /// the row/order clock keep running untouched, so muting never changes
+    /// timing, tempo effects (0xF0 on channel 0), breaks or loops — and unmuting
+    /// mid-playback resumes exactly where an unmuted run would be.
+    muted: [bool; 3],
 }
 
 impl Engine {
@@ -314,6 +325,7 @@ impl Engine {
             loop_playback,
             cur_order: order,
             cur_row: row,
+            muted: [false; 3],
         }
     }
 
@@ -325,6 +337,34 @@ impl Engine {
     /// playhead highlight. Before the first tick this is `(0, 0)`.
     pub fn position(&self) -> (usize, usize) {
         (self.cur_order, self.cur_row)
+    }
+
+    /// Mute (`true`) or unmute (`false`) one channel's **output**. `ch` is
+    /// 0-based; an out-of-range index is ignored (a target only has
+    /// [`crate::song::Target::channel_count`] channels).
+    ///
+    /// This is a mix switch, not a playback action: it can be called at any time,
+    /// including mid-render — the very next DAC tick honours it. The channel
+    /// state (phase, PCM position, instrument, volume) and the row/order clock
+    /// are untouched, so rows advance, tempo events (0xF0 on channel 0), breaks
+    /// and loops behave exactly as in an unmuted run and unmuting resumes in
+    /// phase with it. Nothing here reaches the exporters: they take a [`Song`],
+    /// so a muted export is byte-identical (see `tests/channel_mute.rs`).
+    pub fn set_muted(&mut self, ch: usize, muted: bool) {
+        if let Some(slot) = self.muted.get_mut(ch) {
+            *slot = muted;
+        }
+    }
+
+    /// Whether channel `ch` is muted (`false` for an out-of-range index).
+    pub fn is_muted(&self, ch: usize) -> bool {
+        self.muted.get(ch).copied().unwrap_or(false)
+    }
+
+    /// The whole mute mask, e.g. to carry the session state into a newly built
+    /// engine (the UI does this on every Play).
+    pub fn mutes(&self) -> [bool; 3] {
+        self.muted
     }
 
     /// Renders `frames` host-rate samples.
@@ -391,6 +431,12 @@ impl Engine {
                 &mut self.channels[ch],
                 is_pcm,
             );
+            // A muted channel is removed from the *mix only*: its amplitude was
+            // still computed above, so the phase/PCM position keeps advancing and
+            // the row clock, order flow and every effect are untouched.
+            if self.muted[ch] {
+                continue;
+            }
             let vol = self.channels[ch].volume.min(15) as usize;
             mix += VOLUME_TABLE[vol][amp as usize] as u16;
         }
