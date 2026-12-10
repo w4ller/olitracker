@@ -16,6 +16,7 @@
 use eframe::egui;
 use olitracker_core::song::NOTE_PAUSE;
 
+use super::pattern_geometry::{GridGeometry, GridLayout, CELL_PAD_L};
 use super::{hex_digit, note_semitone, take_hex_if, take_key, take_key_mod, take_note, take_text};
 use crate::app::{AuditionSource, EditFocus, FieldKind, OliTrackerApp};
 
@@ -324,58 +325,65 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
     }
 }
 
-/// Render one field as `(text, is_empty, is_off)`. Text is padded so adjacent
-/// fields form contiguous monospace columns (note=4 chars, byte fields=3, effect
-/// kind=2 with the param directly after it).
+/// Render one field as `(text, is_empty, is_off)`.
+///
+/// The text is **not** padded: the column width comes from
+/// [`GridGeometry`](super::pattern_geometry::GridGeometry), so an empty cell (`...`,
+/// `..`) occupies exactly the same box as a filled one. Every field paints at most
+/// three monospace glyphs (a note name, `OFF` or a two-digit hex byte), which is what
+/// the fixed widths are sized for.
 fn field_display(app: &OliTrackerApp, row: usize, ch: usize, local: usize) -> (String, bool, bool) {
     let cell = app
         .pattern_of(ch)
         .and_then(|pat| app.song.row(ch, pat, row));
     match app.field_kind(local) {
         FieldKind::Note => match cell.and_then(|c| c.note) {
-            Some(n) if n >= NOTE_PAUSE => ("OFF ".to_owned(), false, true),
-            Some(n) => (format!("{} ", note_name(n)), false, false),
-            None => ("... ".to_owned(), true, false),
+            Some(n) if n >= NOTE_PAUSE => ("OFF".to_owned(), false, true),
+            Some(n) => (note_name(n), false, false),
+            None => ("...".to_owned(), true, false),
         },
         FieldKind::Instrument => match cell.and_then(|c| c.instrument) {
-            Some(v) => (format!("{v:02X} "), false, false),
-            None => (".. ".to_owned(), true, false),
+            Some(v) => (format!("{v:02X}"), false, false),
+            None => ("..".to_owned(), true, false),
         },
         FieldKind::Volume => match cell.and_then(|c| c.volume) {
-            Some(v) => (format!("{v:02X} "), false, false),
-            None => (".. ".to_owned(), true, false),
+            Some(v) => (format!("{v:02X}"), false, false),
+            None => ("..".to_owned(), true, false),
         },
         FieldKind::EffectKind(col) => match cell.and_then(|c| c.effect_at(col)) {
             Some(e) => (format!("{:02X}", e.kind), false, false),
             None => ("..".to_owned(), true, false),
         },
         FieldKind::EffectParam(col) => match cell.and_then(|c| c.effect_at(col)) {
-            Some(e) => (format!("{:02X} ", e.param), false, false),
-            None => (".. ".to_owned(), true, false),
+            Some(e) => (format!("{:02X}", e.param), false, false),
+            None => ("..".to_owned(), true, false),
         },
     }
 }
 
-/// Size of the channel-header mute toggle, in points. Small enough to sit next to
-/// the `CHn` label without moving the grid by more than the icon's width.
-const SPEAKER_SIZE: egui::Vec2 = egui::vec2(15.0, 13.0);
-
-/// Paint the channel-header **speaker toggle** and return whether it was clicked.
+/// Paint the channel-header **speaker toggle** at `rect` and return whether it was
+/// clicked.
 ///
 /// The icon is drawn with the [`egui::Painter`] on purpose: the default egui font
-/// has no speaker glyph, so an emoji would render as a box. `ch` is 0-based and
-/// only used for the tooltip; the audio state itself lives in
-/// [`OliTrackerApp::mute`] (the caller toggles it with
+/// has no speaker glyph, so an emoji would render as a box. `rect` always comes from
+/// [`GridLayout::speaker_icon`](super::pattern_geometry::GridLayout::speaker_icon) — a
+/// fixed slot inside the channel header block — so the icon can never widen a data
+/// column. `ch` is 0-based and only used for the tooltip; the audio state itself
+/// lives in [`OliTrackerApp::mute`] (the caller toggles it with
 /// [`OliTrackerApp::toggle_mute`]).
-fn speaker_toggle(ui: &mut egui::Ui, ch: usize, muted: bool) -> bool {
-    let (rect, response) = ui.allocate_exact_size(SPEAKER_SIZE, egui::Sense::click());
+fn speaker_toggle(ui: &mut egui::Ui, rect: egui::Rect, ch: usize, muted: bool) -> bool {
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(("pattern_mute", ch)),
+        egui::Sense::click(),
+    );
     if !ui.is_rect_visible(rect) {
         return false;
     }
     // Hover feedback, so the icon reads as a button.
     if response.hovered() {
         ui.painter()
-            .rect_filled(rect, 2.0, egui::Color32::from_gray(72));
+            .rect_filled(rect.expand(1.0), 2.0, egui::Color32::from_gray(72));
     }
     paint_speaker(ui.painter(), rect, muted);
     response
@@ -457,152 +465,239 @@ fn unsupported(app: &OliTrackerApp, local: usize) -> bool {
     }
 }
 
-/// Short header label for a local field index.
+/// Short header label for a local field index (`""` for the effect-parameter
+/// column, which stays unlabeled under the `fx` kind label of the same effect).
+///
+/// The label never sizes a column (see [`GridGeometry`]), so it does not need
+/// padding: a widened or blank label cannot move a column.
 fn short_field_name(app: &OliTrackerApp, local: usize) -> &'static str {
     match app.field_kind(local) {
         FieldKind::Note => "note",
         FieldKind::Instrument => "in",
         FieldKind::Volume => "vl",
         FieldKind::EffectKind(_) => "fx",
-        FieldKind::EffectParam(_) => "  ",
+        FieldKind::EffectParam(_) => "",
     }
 }
 
-/// Draw the scrollable pattern grid and handle mouse clicks (setting the cursor).
-fn pattern_grid(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
-    let channels = app.channel_count();
-    let fpc = app.fields_per_channel();
-    let len = app.song.pattern_length;
+/// Draw the two header rows from the grid geometry: for every channel the fixed
+/// speaker-icon slot + `CHn NN` label, then the field-name row.
+///
+/// The field-name cells come from [`GridLayout::field_header`], the same function
+/// that places the data cells ([`GridLayout::cell`]), so a header label always sits
+/// exactly over its column whatever the label and the cell contain.
+fn paint_headers(app: &OliTrackerApp, ui: &egui::Ui, layout: &GridLayout) {
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let strong = ui.style().visuals.strong_text_color();
+    let weak = ui.style().visuals.weak_text_color();
+    let painter = ui.painter();
+    let geom = layout.geom;
+    for ch in 0..geom.channels {
+        let text = match app.pattern_of(ch) {
+            Some(idx) => format!("CH{} {:02X}", ch + 1, idx),
+            None => format!("CH{} --", ch + 1),
+        };
+        // The label starts right after the icon slot: the slot is a fixed part of
+        // the block, so the icon can never shift or widen the columns.
+        let label = layout.channel_label(ch);
+        painter.text(
+            egui::pos2(label.left(), label.center().y),
+            egui::Align2::LEFT_CENTER,
+            text,
+            small.clone(),
+            if app.is_muted(ch) { DIM } else { strong },
+        );
+        for local in 0..geom.fields_per_channel() {
+            let name = short_field_name(app, local);
+            if name.is_empty() {
+                continue; // the effect-parameter column shares its `fx` label
+            }
+            let cell = layout.field_header(ch, local);
+            painter.text(
+                egui::pos2(cell.left() + CELL_PAD_L, cell.center().y),
+                egui::Align2::LEFT_CENTER,
+                name,
+                small.clone(),
+                weak,
+            );
+        }
+    }
+}
+
+/// Paint every data row: the beat / playing-row bands, the block selection, the
+/// cursor cell, then the row numbers and the cell text.
+///
+/// All rectangles come from [`GridLayout`], so a highlight sits exactly on the cells
+/// it describes — the same cells [`GridLayout::cell_at`] hit-tests.
+fn paint_rows(app: &OliTrackerApp, ui: &egui::Ui, layout: &GridLayout, rows: usize) {
+    let geom = layout.geom;
+    let painter = ui.painter();
+    let mono = egui::TextStyle::Monospace.resolve(ui.style());
+    let text_color = ui.style().visuals.text_color();
+    let weak = ui.style().visuals.weak_text_color();
     let rpb = app.song.rows_per_beat.max(1) as usize;
     let ((sel_r0, sel_r1), (sel_c0, sel_c1)) = app.selection_bounds();
     let has_block = sel_r0 != sel_r1 || sel_c0 != sel_c1;
-    let cursor_row = app.cursor.row;
-    let cursor_field = app.cursor.field;
     let playing_row = app
         .playing_position()
         .filter(|(order, _)| *order == app.current_order)
         .map(|(_, row)| row);
 
+    // 1. Row bands, full width so the channel gaps band too (no seams).
+    for row in 0..rows {
+        let background = if Some(row) == playing_row {
+            Some(PLAY_BG)
+        } else if row % rpb == 0 {
+            Some(BEAT_BG)
+        } else {
+            None
+        };
+        if let Some(bg) = background {
+            painter.rect_filled(layout.row_band(row), 0.0, bg);
+        }
+    }
+    // 2. Selection: whole channel blocks from the anchor row to the cursor row.
+    let last_row = rows.saturating_sub(1);
+    let sel_top = layout.row_band(sel_r0.min(last_row)).top();
+    let sel_bottom = layout.row_band(sel_r1.min(last_row)).bottom();
+    let last_ch = geom.channels.saturating_sub(1);
+    let sel_background = if has_block { SEL_BG } else { SEL_CELL_BG };
+    for ch in sel_c0..=sel_c1.min(last_ch) {
+        let block = layout.channel_block(ch, rows);
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(block.left(), sel_top),
+            egui::pos2(block.right(), sel_bottom),
+        );
+        painter.rect_filled(rect, 0.0, sel_background);
+    }
+    // 3. Cursor cell last, so it wins over the selection and the row bands.
+    let cursor_cell = layout.cell(app.cursor.row, app.cursor_channel(), app.cursor_local());
+    painter.rect_filled(cursor_cell, 0.0, CURSOR_BG);
+
+    // 4. Text on top of the fills: row numbers, then one cell after the other.
+    for row in 0..rows {
+        let gutter = layout.row_number(row);
+        let color = if Some(row) == playing_row {
+            egui::Color32::LIGHT_GREEN
+        } else if row % rpb == 0 {
+            egui::Color32::LIGHT_BLUE
+        } else {
+            weak
+        };
+        painter.text(
+            egui::pos2(gutter.right() - CELL_PAD_L, gutter.center().y),
+            egui::Align2::RIGHT_CENTER,
+            format!("{row:02X}"),
+            mono.clone(),
+            color,
+        );
+        for ch in 0..geom.channels {
+            for local in 0..geom.fields_per_channel() {
+                let (text, empty, off) = field_display(app, row, ch, local);
+                let color = if unsupported(app, local) {
+                    DIM
+                } else if empty {
+                    EMPTY
+                } else if off {
+                    OFF_COLOR
+                } else {
+                    text_color
+                };
+                let cell = layout.cell(row, ch, local);
+                painter.text(
+                    egui::pos2(cell.left() + CELL_PAD_L, cell.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    text,
+                    mono.clone(),
+                    color,
+                );
+            }
+        }
+    }
+}
+
+/// Mouse handling for the grid: the speaker toggles, the `CHn` hover text and the
+/// click that moves the cursor.
+///
+/// Hit-testing goes through [`GridLayout::cell_at`] — the exact inverse of the
+/// painting layout — so a click always lands on the cell drawn under the pointer
+/// (and a click on a row number, the header or a channel gap does nothing).
+fn handle_grid_pointer(app: &mut OliTrackerApp, ui: &mut egui::Ui, layout: &GridLayout, rows: usize) {
+    let geom = layout.geom;
+    let fpc = geom.fields_per_channel();
+    for ch in 0..geom.channels {
+        if speaker_toggle(ui, layout.speaker_icon(ch), ch, app.is_muted(ch)) {
+            app.toggle_mute(ch);
+        }
+        let hover = if app.is_muted(ch) {
+            format!("CH{} is muted — audio only", ch + 1)
+        } else {
+            format!("CH{} is audible", ch + 1)
+        };
+        ui.interact(
+            layout.channel_label(ch),
+            ui.make_persistent_id(("pattern_ch_label", ch)),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(hover);
+    }
+
+    let response = ui.interact(
+        layout.data_area(rows),
+        ui.make_persistent_id("pattern_cells"),
+        egui::Sense::click(),
+    );
+    if !response.clicked() {
+        return;
+    }
+    let cell = response
+        .interact_pointer_pos()
+        .and_then(|pos| layout.cell_at(pos, rows));
+    let Some(cell) = cell else {
+        return;
+    };
+    // Clicking into the grid clears any text/DragValue focus (BPM, pattern length,
+    // …) so the tracker shortcuts work immediately.
+    super::surrender_focus(ui.ctx());
+    let extend = ui.input(|i| i.modifiers.shift);
+    app.focus = EditFocus::Pattern;
+    app.audition_source = AuditionSource::Pattern;
+    app.set_cursor(cell.row, cell.field_index(fpc), extend);
+}
+
+/// Draw the scrollable pattern grid and handle mouse clicks (setting the cursor).
+///
+/// The grid is **one fixed-size allocation** laid out by [`GridGeometry`]: every
+/// column has a constant width and every channel block the same width and pitch, so
+/// the two header rows and the data rows share their x positions and an empty cell
+/// (`...`, `..`) occupies exactly the same box as a filled one.
+fn pattern_grid(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
+    let rows = app.song.pattern_length.max(1);
+    let geom = GridGeometry::new(
+        app.song.effect_columns,
+        app.channel_count(),
+        ui.text_style_height(&egui::TextStyle::Monospace),
+    );
+    let total = GridLayout::new(geom, egui::Pos2::ZERO).bounds(rows).size();
     egui::ScrollArea::both()
         .id_source("pattern_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
-            egui::Grid::new("pattern_grid").show(ui, |ui| {
-                // Channel header row: a mute toggle + CHn and the pattern index
-                // shown/played here.
-                ui.label("");
-                for ch in 0..channels {
-                    for local in 0..fpc {
-                        if local == 0 {
-                            let header = match app.pattern_of(ch) {
-                                Some(idx) => format!("CH{} {:02X}", ch + 1, idx),
-                                None => format!("CH{} --", ch + 1),
-                            };
-                            // Speaker toggle first, then the label: the grid keeps
-                            // one column width for every row, so the icon only
-                            // shifts the whole grid by its own width.
-                            let muted = app.is_muted(ch);
-                            if speaker_toggle(ui, ch, muted) {
-                                app.toggle_mute(ch);
-                            }
-                            let mut text = egui::RichText::new(header).small().strong();
-                            if muted {
-                                text = text.color(DIM);
-                            }
-                            let hover = if muted {
-                                format!("CH{} is muted — audio only", ch + 1)
-                            } else {
-                                format!("CH{} is audible", ch + 1)
-                            };
-                            ui.label(text).on_hover_text(hover);
-                        } else {
-                            ui.label("");
-                        }
-                    }
-                }
-                ui.end_row();
-                // Field-name header row.
-                ui.label("");
-                for _ch in 0..channels {
-                    for local in 0..fpc {
-                        ui.label(
-                            egui::RichText::new(short_field_name(app, local)).small().weak(),
-                        );
-                    }
-                }
-                ui.end_row();
-
-                for row in 0..len {
-                    // Row number: emphasise beat rows and the playing row.
-                    let mut rowtext = egui::RichText::new(format!("{row:02X}")).monospace();
-                    if row % rpb == 0 {
-                        rowtext = rowtext.color(egui::Color32::LIGHT_BLUE);
-                    } else {
-                        rowtext = rowtext.weak();
-                    }
-                    if Some(row) == playing_row {
-                        rowtext = rowtext.strong().color(egui::Color32::LIGHT_GREEN);
-                    }
-                    ui.label(rowtext);
-
-                    for ch in 0..channels {
-                        for local in 0..fpc {
-                            let field_index = ch * fpc + local;
-                            let (text, empty, off) = field_display(app, row, ch, local);
-                            let mut rt = egui::RichText::new(text).monospace();
-                            if unsupported(app, local) {
-                                rt = rt.color(DIM);
-                            } else if empty {
-                                rt = rt.color(EMPTY);
-                            } else if off {
-                                rt = rt.color(OFF_COLOR);
-                            }
-                            let is_cursor = row == cursor_row && field_index == cursor_field;
-                            let in_sel = row >= sel_r0
-                                && row <= sel_r1
-                                && ch >= sel_c0
-                                && ch <= sel_c1;
-                            let is_play = Some(row) == playing_row;
-                            let is_beat = row % rpb == 0;
-                            let background = if is_cursor {
-                                Some(CURSOR_BG)
-                            } else if in_sel {
-                                Some(if has_block { SEL_BG } else { SEL_CELL_BG })
-                            } else if is_play {
-                                Some(PLAY_BG)
-                            } else if is_beat {
-                                Some(BEAT_BG)
-                            } else {
-                                None
-                            };
-                            if let Some(bg) = background {
-                                rt = rt.background_color(bg);
-                            }
-                            let resp = ui.add(
-                                egui::Label::new(rt).selectable(false).sense(egui::Sense::click()),
-                            );
-                            if resp.clicked() {
-                                // Clicking into the grid clears any text/DragValue
-                                // focus (BPM, pattern length, …) so the tracker
-                                // shortcuts work immediately.
-                                super::surrender_focus(ui.ctx());
-                                let extend = ui.input(|i| i.modifiers.shift);
-                                app.focus = EditFocus::Pattern;
-                                app.audition_source = AuditionSource::Pattern;
-                                app.set_cursor(row, field_index, extend);
-                            }
-                        }
-                    }
-                    ui.end_row();
-                }
-            });
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            let (rect, _) = ui.allocate_exact_size(total, egui::Sense::hover());
+            let layout = GridLayout::new(geom, rect.min);
+            paint_headers(app, ui, &layout);
+            paint_rows(app, ui, &layout, rows);
+            handle_grid_pointer(app, ui, &layout, rows);
         });
 }
+
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows::pattern_geometry::{ICON_SLOT_W, SPEAKER_SIZE};
     use olitracker_core::song::{Song, Target};
 
     /// A blank song with the pattern grid owning the keyboard.
@@ -944,5 +1039,141 @@ mod tests {
             path_points(&muted[0]),
             "the cone is the same in both states"
         );
+    }
+
+    // --- Grid geometry: headers and cells come from one metric --------------
+
+    /// Every text the pattern window paints this frame, as `(pos, text)`.
+    fn painted_text(app: &mut OliTrackerApp) -> Vec<(egui::Pos2, String)> {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 1000.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(app, ui));
+        });
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<(egui::Pos2, String)>) {
+        match shape {
+            egui::Shape::Text(text) => out.push((text.pos, text.galley.text().to_owned())),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Distinct x positions of the painted strings equal to `want`, in order.
+    fn xs_of(texts: &[(egui::Pos2, String)], want: &str) -> Vec<f32> {
+        let mut xs: Vec<f32> = texts
+            .iter()
+            .filter(|(_, text)| text == want)
+            .map(|(pos, _)| pos.x)
+            .collect();
+        assert!(!xs.is_empty(), "`{want}` is painted at least once");
+        xs.sort_by(|a, b| a.partial_cmp(b).expect("finite coordinates"));
+        xs.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+        xs
+    }
+
+    fn sorted(mut xs: Vec<f32>) -> Vec<f32> {
+        xs.sort_by(|a, b| a.partial_cmp(b).expect("finite coordinates"));
+        xs
+    }
+
+    #[test]
+    fn the_headers_sit_exactly_over_the_data_cells() {
+        for cols in 1..=3usize {
+            let mut app = grid_app(0, false);
+            let _ = app.song.set_effect_columns(cols);
+            let texts = painted_text(&mut app);
+            // Only x positions are compared, so the row height is irrelevant: every
+            // width comes from the column constants.
+            let geom = GridGeometry::new(cols, app.channel_count(), 14.0);
+            let fpc = geom.fields_per_channel();
+
+            // Locate the grid from channel 0's note header, then check every header
+            // label and every data cell against that same origin. A drift in any
+            // channel block (the old auto-sized-header bug) fails here.
+            let origin_x = xs_of(&texts, "note")[0] - (geom.field_x(0, 0) + CELL_PAD_L);
+            assert_eq!(
+                xs_of(&texts, "...")[0],
+                origin_x + geom.field_x(0, 0) + CELL_PAD_L,
+                "the note header and the note cells start at the same x"
+            );
+
+            // Channel headers: the `CHn NN` label starts right after the fixed icon
+            // slot of its own block, so it is centred over its own columns.
+            for ch in 0..geom.channels {
+                let xs = xs_of(&texts, &format!("CH{} 00", ch + 1));
+                assert_eq!(xs.len(), 1, "one header per channel");
+                assert_eq!(
+                    xs[0],
+                    origin_x + geom.channel_x(ch) + ICON_SLOT_W,
+                    "CH{} label sits after the icon slot, inside its own block",
+                    ch + 1
+                );
+            }
+
+            // Field headers: one per column, at the data cell's x of that column.
+            let labels: [(&str, Vec<usize>); 4] = [
+                ("note", vec![0]),
+                ("in", vec![1]),
+                ("vl", vec![2]),
+                ("fx", (0..cols).map(|c| 3 + 2 * c).collect()),
+            ];
+            for (label, locals) in labels {
+                let mut expected = Vec::new();
+                for ch in 0..geom.channels {
+                    for local in &locals {
+                        expected.push(origin_x + geom.field_x(ch, *local) + CELL_PAD_L);
+                    }
+                }
+                assert_eq!(
+                    xs_of(&texts, label),
+                    sorted(expected),
+                    "header `{label}` over its columns (fx cols {cols})"
+                );
+            }
+
+            // Data cells: an empty note cell and an empty byte cell are painted at
+            // exactly the header's x for their column, in every channel.
+            let expected_notes: Vec<f32> = (0..geom.channels)
+                .map(|ch| origin_x + geom.field_x(ch, 0) + CELL_PAD_L)
+                .collect();
+            assert_eq!(xs_of(&texts, "..."), expected_notes);
+            let mut expected_dots = Vec::new();
+            for ch in 0..geom.channels {
+                for local in 1..fpc {
+                    expected_dots.push(origin_x + geom.field_x(ch, local) + CELL_PAD_L);
+                }
+            }
+            assert_eq!(
+                xs_of(&texts, ".."),
+                sorted(expected_dots),
+                "every empty byte cell keeps its own fixed column"
+            );
+
+            // The mute state only repaints the icon: nothing in the grid may move.
+            for ch in 0..geom.channels {
+                app.toggle_mute(ch);
+            }
+            let muted = painted_text(&mut app);
+            assert_eq!(xs_of(&muted, "note"), xs_of(&texts, "note"));
+            assert_eq!(xs_of(&muted, "..."), xs_of(&texts, "..."));
+            assert_eq!(xs_of(&muted, ".."), xs_of(&texts, ".."));
+        }
     }
 }

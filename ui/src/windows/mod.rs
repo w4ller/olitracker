@@ -12,6 +12,7 @@ pub mod lists;
 pub mod menu;
 pub mod orders;
 pub mod pattern;
+pub mod pattern_geometry;
 pub mod sample_editor;
 pub mod speed;
 pub mod tabs;

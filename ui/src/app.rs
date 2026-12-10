@@ -837,21 +837,12 @@ impl OliTrackerApp {
     }
 
     /// Resolve a local field index (`0..fields_per_channel`) to its kind.
+    ///
+    /// Delegates to [`crate::windows::pattern_geometry::field_kind_at`]: the pattern
+    /// grid sizes its columns from the same function, so the cursor column and the
+    /// painted column can never disagree.
     pub fn field_kind(&self, local: usize) -> FieldKind {
-        match local {
-            0 => FieldKind::Note,
-            1 => FieldKind::Instrument,
-            2 => FieldKind::Volume,
-            n => {
-                let rest = n - 3;
-                let col = rest / 2;
-                if rest % 2 == 0 {
-                    FieldKind::EffectKind(col)
-                } else {
-                    FieldKind::EffectParam(col)
-                }
-            }
-        }
+        crate::windows::pattern_geometry::field_kind_at(local)
     }
 
     /// Channel the cursor sits on (derived from the linear field index).
