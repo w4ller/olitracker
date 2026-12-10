@@ -40,13 +40,15 @@
 //!   the channel phase on each new record, so a record start *is* a retrigger)
 //!   and the instrument the record carries; rows inside a record are left empty
 //!   so they keep compressing;
-//! - **volume-only rows** (0x03 channels 0..2, 0x04 channels 0/1): a wavetable
-//!   record always stores the running note, so "this row only changed the volume"
-//!   and "this row retriggers the note already playing" are the **same bytes**.
-//!   Both become a note cell (see above) and [`ImportReport::infos`] reports how
-//!   many record starts change only the volume, so that written note is not
-//!   mistaken for an authored one. 0x04 channel 2 stores `0xFF` for "keep the
-//!   note", so a volume-only record there imports without a note;
+//! - **volume-only rows** (0x03, and 0x04 channels 0/1): a record with bit 7 of
+//!   the volume byte set is an explicit "move the volume, keep the note": the
+//!   player re-points the volume table base and leaves wavetable/frequency/phase
+//!   alone, so it imports with the volume and **no** note/instrument, and
+//!   [`ImportReport::infos`] counts it. Legacy files carry no flag, so there
+//!   "only the volume changed" and "the running note is retriggered" are the
+//!   **same bytes**; those records become a note cell (the old players do
+//!   retrigger) and are reported separately. 0x04 channel 2 stores `0xFF` for
+//!   "keep the note", so a volume-only record there imports without a note;
 //! - **volumes**: the level is sticky per channel across patterns and orders,
 //!   starting at 15 (the maximum) and never written on every row: a cell carries
 //!   a volume only where the level *changes*. The exporter rebuilds the unchanged
@@ -403,6 +405,10 @@ struct Record {
     note: u8,
     ins: u8,
     vol: u8,
+    /// Bit 7 of the stored volume byte: this record re-points the volume table
+    /// base only, keeping the running note's wavetable/frequency/phase (a
+    /// "fade" row). The player never retriggers on it.
+    vol_only: bool,
     /// Extra logical rows covered by this record (`0` = one row).
     repeat: usize,
 }
@@ -562,10 +568,13 @@ fn parse(bin: &[u8]) -> Result<Raw, String> {
             let mut records = Vec::with_capacity(phys);
             for i in 0..phys {
                 let base = offset + i * stride;
+                let raw_vol = if stride == STRIDE_4 { bin[base + 2] } else { 0 };
                 records.push(Record {
                     note: bin[base],
                     ins: if stride == STRIDE_4 { bin[base + 1] } else { 0 },
-                    vol: if stride == STRIDE_4 { bin[base + 2] } else { 0 },
+                    // volIdx is 0..15, so bit 7 is free for the volume-only flag.
+                    vol: raw_vol & 0x7F,
+                    vol_only: raw_vol & 0x80 != 0,
                     repeat: bin[base + stride - 1] as usize,
                 });
             }
@@ -876,6 +885,11 @@ fn build(
     // the only place a pattern carries a volume byte). `None` where the record
     // start has no volume or the file has no volume table (0x05).
     let mut row_levels: [Vec<Vec<Option<u8>>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    // Rows that *start* a flagged (volume-only) record. Their level must be kept
+    // as an explicit cell even when it equals the running level, otherwise the
+    // "keep only changes" volume rule would erase the record boundary and the
+    // flag with it (see `rle_edge_v03.bin`).
+    let mut row_forced: [Vec<Vec<bool>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     // Channel 2 (0x04) row bytes, kept to rebuild record boundaries that only
     // the compressor could have produced (see the pass below).
     let mut ch2_bytes: Vec<Vec<(u8, u8, u8)>> = Vec::new();
@@ -885,24 +899,33 @@ fn build(
             let mut pat = Pattern::new(pattern_length);
             let mut starts: Vec<usize> = Vec::new();
             let mut levels: Vec<Option<u8>> = vec![None; pattern_length];
+            let mut forced: Vec<bool> = vec![false; pattern_length];
             let mut triples: Vec<(u8, u8, u8)> = Vec::new();
             let mut row = 0usize;
             for rec in &rp.records {
                 let span = rec.repeat as usize + 1;
                 if row < pattern_length {
                     starts.push(row);
-                    let note = match (variant, ch) {
-                        (0x04, 2) => match rec.note {
-                            NOTE_INHERIT => None,
-                            NOTE_OFF_CH2 => Some(NOTE_PAUSE),
-                            idx => dec.note(idx, warnings),
-                        },
-                        _ => dec.note(rec.note, warnings),
-                    };
-                    let instrument = if variant == 0x05 {
-                        None
+                    // Bit 7: the record only moves the volume, so the note and
+                    // the instrument are inherited from the running state and the
+                    // player must not retrigger. Otherwise decode them as usual.
+                    let (note, instrument) = if rec.vol_only {
+                        (None, None)
                     } else {
-                        dec.instrument(ch, rec.ins, warnings)
+                        let note = match (variant, ch) {
+                            (0x04, 2) => match rec.note {
+                                NOTE_INHERIT => None,
+                                NOTE_OFF_CH2 => Some(NOTE_PAUSE),
+                                idx => dec.note(idx, warnings),
+                            },
+                            _ => dec.note(rec.note, warnings),
+                        };
+                        let instrument = if variant == 0x05 {
+                            None
+                        } else {
+                            dec.instrument(ch, rec.ins, warnings)
+                        };
+                        (note, instrument)
                     };
                     let volume = if variant == 0x05 {
                         None
@@ -914,6 +937,7 @@ fn build(
                         cell.instrument = instrument;
                     }
                     levels[row] = volume;
+                    forced[row] = rec.vol_only;
                 }
                 for _ in 0..span {
                     if triples.len() < pattern_length {
@@ -945,6 +969,7 @@ fn build(
             }
             record_starts[ch].push(starts);
             row_levels[ch].push(levels);
+            row_forced[ch].push(forced);
             patterns[ch].push(pat);
         }
     }
@@ -971,6 +996,24 @@ fn build(
     // The level a record's volume byte decodes to (`None` for an index past the
     // stored table, which `Decode::volume` already warned about).
     let level_of = |rec: &Record| dec.volumes.get(rec.vol as usize).copied();
+    // A record with bit 7 set says it outright: volume-only, no retrigger. It
+    // imports with the volume and no note/instrument, so there is no ambiguity
+    // to report beyond the count itself.
+    let flagged = raw
+        .patterns
+        .iter()
+        .flatten()
+        .flat_map(|rp| rp.records.iter())
+        .filter(|r| r.vol_only)
+        .count();
+    if flagged > 0 {
+        infos.push(format!(
+            "{banner}: {flagged} record start(s) are volume-only (bit 7 set): the player re-points the volume and does not retrigger"
+        ));
+    }
+    // Legacy files carry no flag, so "only the volume changed" and "the running
+    // note is retriggered" are the same bytes; those players *do* retrigger, so
+    // the note is written back and the count is reported.
     let mut volume_only = 0usize;
     if variant != 0x05 {
         for ch in 0..3 {
@@ -982,7 +1025,9 @@ fn build(
                 for rec in &rp.records {
                     if let Some(prev) = previous {
                         let same = level_of(rec);
-                        if rec.note == prev.note
+                        if !rec.vol_only
+                            && !prev.vol_only
+                            && rec.note == prev.note
                             && rec.ins == prev.ins
                             && same.is_some()
                             && same != level_of(prev)
@@ -997,7 +1042,7 @@ fn build(
     }
     if volume_only > 0 {
         infos.push(format!(
-            "{banner}: {volume_only} record start(s) change only the volume; the wavetable players retrigger the note there"
+            "{banner}: {volume_only} record start(s) change only the volume (no bit-7 flag); the wavetable players retrigger the note there"
         ));
     }
 
@@ -1030,10 +1075,11 @@ fn build(
             let pid = order[ch] as usize;
             let first = !materialized[ch][pid];
             let levels = &row_levels[ch][pid];
+            let forced = &row_forced[ch][pid];
             let pattern = &mut patterns[ch][pid];
             for (row, level) in levels.iter().enumerate() {
                 let Some(level) = *level else { continue };
-                if first && level != state[ch] {
+                if (first && level != state[ch]) || forced[row] {
                     if let Some(cell) = pattern.rows.get_mut(row) {
                         cell.volume = Some(level);
                     }

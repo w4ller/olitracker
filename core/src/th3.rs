@@ -6,6 +6,12 @@
 //! - variant 0x05: thomsonBin3chSimple.cpp -> thomson3chsimple.bin (TODO)
 //!
 //! See docs/TH3_FORMAT.md for the byte-level layouts.
+//!
+//! Records are 4 bytes (`noteIdx, insIdx, volIdx, repeat`). Bit 7 of `volIdx`
+//! is the **volume-only** flag: the player re-points the volume table base and
+//! keeps the running note's wavetable/frequency/phase, so a fade row does not
+//! retrigger. `volIdx` is 0..15, so the bit was free; a song without fade rows
+//! emits identical bytes (no variant bump).
 
 use std::collections::BTreeMap;
 
@@ -259,12 +265,19 @@ fn encode_pattern(
     let mut cur_note: u8 = NOTE_PAUSE;
     let mut cur_ins: usize = 0;
     let mut cur_vol: u8 = 15;
+    // True while the current RLE run started with a volume-only row. Carried on
+    // every following hold row so the whole fade merges into one flagged record;
+    // an explicit note or instrument resets it.
+    let mut prev_volume_only = false;
     let note_pos = |n: u8| used_notes.iter().position(|&x| x == n).unwrap_or(0);
     let vol_pos = |v: u8| used_volumes.iter().position(|&x| x == v).unwrap_or(0);
 
     for row in 0..len {
         let cell = pat.rows.get(row).cloned().unwrap_or_default();
-        pd.explicit_rows[row] = cell.note.is_some();
+        let explicit_note = cell.note.is_some();
+        let explicit_ins = cell.instrument.is_some();
+        let has_volume = cell.volume.is_some();
+        pd.explicit_rows[row] = explicit_note;
         if let Some(n) = cell.note {
             if n <= NOTE_PAUSE {
                 cur_note = n;
@@ -278,13 +291,24 @@ fn encode_pattern(
         if let Some(v) = cell.volume {
             cur_vol = v.min(15);
         }
+        // A row that changes the volume without a note or instrument must not
+        // retrigger the running note: bit 7 of the volume byte tells the player
+        // to re-point the volume table base only. The flag is carried on the
+        // following hold rows so the RLE run is not split into a retriggering
+        // full record. Only a sounding note (not the pause) can fade.
+        let note_active = cur_note != NOTE_PAUSE;
+        let volume_only = note_active
+            && !explicit_note
+            && !explicit_ins
+            && (has_volume || prev_volume_only);
+        prev_volume_only = volume_only;
         if cell.primary_effect().map(|e| e.kind) == Some(EFFECT_BREAK) {
             pd.break_flags[row] = true;
         }
         let base = row * RECORD_STRIDE;
         pd.rows[base] = note_pos(cur_note) as u8;
         pd.rows[base + 1] = cur_ins as u8;
-        pd.rows[base + 2] = vol_pos(cur_vol) as u8;
+        pd.rows[base + 2] = vol_pos(cur_vol) as u8 | if volume_only { 0x80 } else { 0 };
         pd.rows[base + 3] = 0;
     }
     pd
