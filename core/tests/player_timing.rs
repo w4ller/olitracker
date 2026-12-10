@@ -88,8 +88,8 @@ fn timing_constants_match_measurements() {
     let v03 = Timing::for_target(Target::Th3V03);
     assert_eq!(v03.tick_cycles, TICK_V03);
     assert_eq!(v03.tick_cycles_wave, TICK_V03); // single loop
-    assert_eq!(v03.row_overhead_cycles, 294.0); // NextRow mean, 16 paths
-    assert_eq!(v03.row_overhead_worst_cycles, 509.0);
+    assert_eq!(v03.row_overhead_cycles, 303.5); // NextRow mean, 54 paths (fade BMI splits)
+    assert_eq!(v03.row_overhead_worst_cycles, 518.0);
 
     let v04 = Timing::for_target(Target::Th3V04);
     assert_eq!(v04.tick_cycles, TICK_V04_PCM);
@@ -156,11 +156,11 @@ fn effective_player_bpm_from_bin_spr() {
     // Player's effective BPM = 15e6 / (spr * tick + NextRow overhead), using the
     // exact samples-per-row stored in the bin. At a requested 120 BPM the FROZEN
     // formula yields:
-    //   0x03: spr 775, tick 160, over 294 -> 120.68 BPM
+    //   0x03: spr 775, tick 160, over 303.5 -> 120.67 BPM
     //   0x04: spr 622, tick 200, over 384 -> 120.21 BPM
     //   0x05: spr 938, tick 130, over 177 -> 122.83 BPM
     let cases = [
-        (Target::Th3V03, 120.6816),
+        (Target::Th3V03, 120.6724),
         (Target::Th3V04, 120.2077),
         (Target::Th3V05, 122.8332),
     ];

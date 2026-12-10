@@ -66,11 +66,11 @@ pub struct Timing {
 impl Timing {
     pub fn for_target(target: Target) -> Self {
         match target {
-            // main.asm (3ch full): MainLoop 160 cyc, NextRow 79..509 cyc.
+            // main.asm (3ch full): MainLoop 160 cyc, NextRow 79..518 cyc.
             Target::Th3V03 => Timing {
                 c_loop: 127.0, overhead: 382.0, tempo_comp: 0.79, use_floor: false,
                 tick_cycles: 160.0, tick_cycles_wave: 160.0,
-                row_overhead_cycles: 294.0, row_overhead_worst_cycles: 509.0,
+                row_overhead_cycles: 303.5, row_overhead_worst_cycles: 518.0,
                 tick_tuning: 1.0, overhead_tuning: 1.0,
             },
             // main_pcm_loop.asm (2ch + 1 PCM): MainLoop (PCM) 200, MainLoopWave 200,

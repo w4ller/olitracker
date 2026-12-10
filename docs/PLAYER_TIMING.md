@@ -19,7 +19,7 @@ families live in `Timing` and must never be conflated:
 
 | Variant | `tick_cycles` (PCM) | `tick_cycles_wave` | `NextRow` min / mean / worst |
 |---------|--------------------|--------------------|------------------------------|
-| 0x03 | 160 | 160 | 79 / 294 / 509 |
+| 0x03 | 160 | 160 | 79 / 303.5 / 518 |
 | 0x04 | 200 | 200 | 81 / 384 / 647 |
 | 0x05 | 130 | 130 | 79 / 177 / 275 |
 
@@ -145,9 +145,24 @@ the zero-order-hold models) - and it never feeds `samples_per_row`.
 
 | Variant | min | mean | worst | paths |
 |---------|-----|------|-------|-------|
-| 0x03 | 79 | 294 | 509 | 16 |
+| 0x03 | 79 | 303.5 | 518 | 54 |
 | 0x04 | 81 | 384 | 647 | 48 |
 | 0x05 | 79 | 177 | 275 | 16 |
+
+For 0x03 the volume-only decode path (`oliv3_volOnlyN`: bit 7 of the volume
+byte) adds one branch per channel, so the enumeration splits into 54 paths
+instead of 16. Measured on the same listing, one channel decoding a record
+costs:
+
+| Path | Cycles | Notes |
+|------|--------|-------|
+| full record | 155 | wavetable + frequency + volume + phase reset |
+| volume-only | 89 | volume base only, phase/note inherited |
+| delta | 66 | what a fade saves per channel |
+
+The `BMI` on the full-record path costs 3 cycles, so the path-weighted mean
+moves 294 -> **303.5** and the worst case 509 -> **518**; the minimum (all
+three channels merely holding their RLE run) stays **79**.
 
 ## 6. 0x04 `main_pcm_loop.asm` - PCM vs wavetable clocks (both 200)
 

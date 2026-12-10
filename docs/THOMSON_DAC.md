@@ -93,7 +93,7 @@ tick clock and must never be used as one.
 
 | Variant | Player / loop | tick_cycles | tick_rate | NextRow min/mean/worst |
 |---------|---------------|-------------|-----------|------------------------|
-| 0x03 | main.asm `oliv3_MainLoop`                  | 160 | 6250 Hz | 79 / 294 / 509 |
+| 0x03 | main.asm `oliv3_MainLoop`                  | 160 | 6250 Hz | 79 / 303.5 / 518 |
 | 0x04 | main_pcm_loop.asm `oliv3_MainLoop` (PCM ch2)| 200 | 5000 Hz | 81 / 384 / 647 |
 | 0x04 | main_pcm_loop.asm `oliv3_MainLoopWave` (wave ch2) | 200 | 5000 Hz | — |
 | 0x05 | main_simple.asm `oliv3_MainLoop`           | 130 | 7692 Hz | 79 / 177 / 275 |

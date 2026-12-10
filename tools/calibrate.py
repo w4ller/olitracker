@@ -33,7 +33,7 @@ VARIANTS = {
     0x03: dict(
         label="0x03  main.asm          3ch",
         c_loop=127.0, overhead=382.0, tempo_comp=0.79, use_floor=False,
-        tick=160.0, row_overhead=294.0,
+        tick=160.0, row_overhead=303.5,
     ),
     0x04: dict(
         label="0x04  main_pcm_loop.asm 2ch+PCM",
