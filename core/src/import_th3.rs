@@ -40,6 +40,13 @@
 //!   the channel phase on each new record, so a record start *is* a retrigger)
 //!   and the instrument the record carries; rows inside a record are left empty
 //!   so they keep compressing;
+//! - **volume-only rows** (0x03 channels 0..2, 0x04 channels 0/1): a wavetable
+//!   record always stores the running note, so "this row only changed the volume"
+//!   and "this row retriggers the note already playing" are the **same bytes**.
+//!   Both become a note cell (see above) and [`ImportReport::infos`] reports how
+//!   many record starts change only the volume, so that written note is not
+//!   mistaken for an authored one. 0x04 channel 2 stores `0xFF` for "keep the
+//!   note", so a volume-only record there imports without a note;
 //! - **volumes**: the level is sticky per channel across patterns and orders,
 //!   starting at 15 (the maximum) and never written on every row: a cell carries
 //!   a volume only where the level *changes*. The exporter rebuilds the unchanged
@@ -53,7 +60,9 @@
 //! Anything the format cannot express is defaulted and listed in
 //! [`ImportReport::warnings`]: names, author, rows-per-beat, effect columns,
 //! instrument default volume, `TempoMode` (always [`TempoMode::Legacy`]) and the
-//! physical sample layout (offsets/gaps).
+//! physical sample layout (offsets/gaps). [`ImportReport::infos`] carries the
+//! notes about what the file cannot be more specific about (the volume-only
+//! record starts above): they are neither losses nor warnings.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -199,6 +208,16 @@ pub struct ImportReport {
     /// for a binary produced by this program from a project that only used what
     /// the format can express.
     pub warnings: Vec<String>,
+    /// Ordered notes about what the imported song now *says* where the file
+    /// cannot be more specific. Nothing is lost, so these are not warnings: they
+    /// are printed with the report and never change the round-trip verdict.
+    ///
+    /// Currently the record starts that only change the volume on a wavetable
+    /// channel (0x03 channels 0..2, 0x04 channels 0/1). Such a record is
+    /// byte-identical to a same-note retrigger, and the players reset the phase
+    /// on every record start, so the importer writes the note: the count keeps
+    /// that written note from being mistaken for an authored one.
+    pub infos: Vec<String>,
     pub round_trip: RoundTrip,
 }
 
@@ -231,6 +250,14 @@ impl ImportReport {
             s.pattern_length,
         );
         out.push_str(&format!("Self-check: {}\n", self.round_trip.describe()));
+        if !self.infos.is_empty() {
+            out.push_str(&format!("{} info(s):\n", self.infos.len()));
+            for i in &self.infos {
+                out.push_str("  - ");
+                out.push_str(i);
+                out.push('\n');
+            }
+        }
         if self.warnings.is_empty() {
             out.push_str("No lossy conversions.\n");
         } else {
@@ -267,13 +294,15 @@ fn import_named(bin: &[u8], name: Option<&str>) -> Result<Imported, String> {
     let raw = parse(bin)?;
     let layout = raw.layout.clone();
     let mut warnings: Vec<String> = Vec::new();
-    let (song, summary) = build(raw, bin.len(), name, &mut warnings)?;
+    let mut infos: Vec<String> = Vec::new();
+    let (song, summary) = build(raw, bin.len(), name, &mut warnings, &mut infos)?;
     let round_trip = self_check(&song, bin, &layout);
     Ok(Imported {
         song,
         report: ImportReport {
             summary,
             warnings,
+            infos,
             round_trip,
         },
     })
@@ -740,6 +769,7 @@ fn build(
     file_size: usize,
     name: Option<&str>,
     warnings: &mut Vec<String>,
+    infos: &mut Vec<String>,
 ) -> Result<(Song, Summary), String> {
     let variant = raw.variant;
     let target = match variant {
@@ -917,6 +947,58 @@ fn build(
             row_levels[ch].push(levels);
             patterns[ch].push(pat);
         }
+    }
+
+    // -- record starts that only change the volume ---------------------------
+    // A wavetable record always stores the running note as an index into the
+    // frequency table, so "this row only changed the volume" and "this row
+    // retriggers the note the channel already plays" are the *same bytes*: the
+    // exporter has to open a record for a volume change anyway, and the payload
+    // is rebuilt from the running state. The players reset the phase on every
+    // record start, so a volume-only row retriggers in hardware; the importer
+    // writes the note for that reason. Counting the record starts whose only
+    // visible change is the volume keeps the imported notes from being read as
+    // authored ones, without pretending the file says more than it does.
+    //
+    // 0x05 has no volume byte at all, so nothing there can be volume-only. 0x04
+    // channel 2 keeps the note in the record itself (`0xFF` = continue) and the
+    // player jumps before the trigger path, so a volume-only record there is
+    // explicit and does not retrigger: those rows import without a note.
+    //
+    // A pattern's first record has no predecessor in the file (its entry state is
+    // whatever the channel held at the end of the previous order), so only the
+    // record starts after it can be compared.
+    // The level a record's volume byte decodes to (`None` for an index past the
+    // stored table, which `Decode::volume` already warned about).
+    let level_of = |rec: &Record| dec.volumes.get(rec.vol as usize).copied();
+    let mut volume_only = 0usize;
+    if variant != 0x05 {
+        for ch in 0..3 {
+            if variant == 0x04 && ch == 2 {
+                continue;
+            }
+            for rp in &raw.patterns[ch] {
+                let mut previous: Option<&Record> = None;
+                for rec in &rp.records {
+                    if let Some(prev) = previous {
+                        let same = level_of(rec);
+                        if rec.note == prev.note
+                            && rec.ins == prev.ins
+                            && same.is_some()
+                            && same != level_of(prev)
+                        {
+                            volume_only += 1;
+                        }
+                    }
+                    previous = Some(rec);
+                }
+            }
+        }
+    }
+    if volume_only > 0 {
+        infos.push(format!(
+            "{banner}: {volume_only} record start(s) change only the volume; the wavetable players retrigger the note there"
+        ));
     }
 
     // -- volumes: sticky per channel ----------------------------------------

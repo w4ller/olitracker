@@ -377,6 +377,19 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   cells its **first** occurrence in play order needed — a later occurrence never
   injects a volume to compensate for a different entry level. The exporter rebuilds
   the repeated rows from that state, so the re-export bytes do not move.
+- **Volume-only rows are reported, never guessed:** a wavetable record (0x03
+  channels 0–2, 0x04 channels 0/1) always stores the running note as a frequency
+  index, so "this row only changed the volume" and "this row retriggers the note
+  already playing" are the **same bytes** — and both players clear the wave phase
+  on a record start, so such a row really does retrigger. The importer therefore
+  writes the note (the model then retriggers where the hardware does) and adds one
+  **info** line to the report, "N record start(s) change only the volume; the
+  wavetable players retrigger the note there" (`import_th3::ImportReport::infos`),
+  so the written note is not mistaken for an authored one. It is not a warning: it
+  changes no cell decision and leaves the round-trip verdict alone. 0x04 channel 2
+  is exempt — the record carries `0xFF` for "keep the note" and the player skips
+  the trigger path, so a volume-only record there imports with a volume and **no**
+  note. 0x05 stores no volume byte at all, so the case cannot arise.
 - **Tempo:** the tempo table is inverted through
   `Timing::samples_per_row_mode` (bisection over BPM, `Legacy` first). A table
   that only matches `TempoMode::Exact` is imported as the nearest `Legacy` BPM
@@ -391,7 +404,8 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   and both values (amber, `RoundTrip::Diff`). For a file the exporter itself
   produced, only an `Exact`-mode tempo table is allowed to differ.
 - **Report window:** a monospace block with the counts read from the header
-  (`import_th3::ImportReport::text`) plus one line per lossy mapping: a frequency
+  (`import_th3::ImportReport::text`), the `info(s)` lines for what the file itself
+  cannot be more specific about (above), plus one line per lossy mapping: a frequency
   entry that matches no note exactly, a volume block off the reference levels
   (mapped to the nearest canonical level; a collision takes the nearest free level
   so the cells stay distinct, and the table is normalized on export), regenerated

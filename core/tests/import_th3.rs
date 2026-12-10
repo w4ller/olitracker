@@ -332,10 +332,8 @@ fn round_trip_or_panic(name: &str, song: &Song) -> Vec<u8> {
 fn multi_order_song_with_a_shorter_order_round_trips() {
     let mut ch0_a = Pattern::new(16);
     for r in [0usize, 4, 8, 12] {
-        // No volume: level 15 *is* the sticky default, so the importer would not
-        // write it back into the cells (and the exporter rebuilds the
-        // used-volume table from the cells, so an explicit 15 would add a block
-        // the imported song does not need).
+        // No volume: level 15 is the sticky default the channel starts on, so
+        // the importer never writes it back into the cells.
         put_note(&mut ch0_a, r, 36 + r as u8, 0, None);
     }
     // Second order: own pattern on channel 0, break after 8 rows.
@@ -788,3 +786,97 @@ fn a_shared_pattern_keeps_only_its_first_occurrence() {
     );
     assert_eq!(imported.song.patterns[0][1].rows[0].volume, Some(8));
 }
+
+// ---------------------------------------------------------------------------
+// Volume-only record starts: a wavetable record always stores the running note,
+// so "only the volume changed on this row" and "the note already playing is
+// retriggered" are the same bytes. Between them, "only the volume changed" means
+// "restart the wavetable" - both players clear the phase on a record start - so
+// the waves come out exactly as the file plays.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn volume_only_record_starts_are_reported() {
+    let mut ch0 = Pattern::new(16);
+    put_note(&mut ch0, 0, 36, 0, Some(12)); // starts on level 12
+    put_note(&mut ch0, 4, 36, 0, Some(8)); // same note, only the level moves
+    put_note(&mut ch0, 8, 40, 0, Some(8)); // a real note change, not counted
+    let song = volume_song_3ch(
+        vec![vec![ch0], vec![Pattern::new(16)], vec![Pattern::new(16)]],
+        vec![[0, 0, 0]],
+    );
+
+    let bin = round_trip_or_panic("volume-only", &song);
+    let imported = import_th3::import(&bin).expect("import");
+    let rows = &imported.song.patterns[0][0].rows;
+    // The note is written on the volume change: the player retriggers there.
+    assert_eq!(rows[0].volume, Some(12));
+    assert_eq!(rows[4].note, Some(36));
+    assert_eq!(rows[4].volume, Some(8));
+
+    let infos = &imported.report.infos;
+    assert_eq!(infos.len(), 1, "{infos:?}");
+    assert!(
+        infos[0].contains("1 record start(s) change only the volume"),
+        "{infos:?}"
+    );
+    assert!(infos[0].contains("retrigger the note there"), "{infos:?}");
+
+    // An info, not a loss: the re-export is still byte-identical and the count is
+    // not listed among the warnings.
+    assert_eq!(imported.report.round_trip, RoundTrip::Identical);
+    assert!(
+        !imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("change only the volume")),
+        "{:?}",
+        imported.report.warnings
+    );
+    let text = imported.report.text();
+    assert!(
+        text.contains("1 info(s):") && text.contains("change only the volume"),
+        "{text}"
+    );
+}
+
+#[test]
+fn volume_only_starts_are_not_reported_where_the_file_says_it() {
+    // Every record of the demo changes the note, so nothing is ambiguous.
+    let demo = import_th3::import(&fixture("demo_v03.bin")).expect("import demo");
+    assert!(demo.report.infos.is_empty(), "{:?}", demo.report.infos);
+
+    // 0x05 has no volume byte at all: a volume-only row cannot exist.
+    let simple = import_th3::import(&fixture("demo_v05_legacy.bin")).expect("import 0x05");
+    assert!(simple.report.infos.is_empty(), "{:?}", simple.report.infos);
+
+    // 0x04 channel 2 stores 0xFF for "keep the note" and the player jumps before
+    // the trigger path, so a volume-only record there does not retrigger: the row
+    // imports with a volume and no note, and there is nothing to report.
+    let mut ch0 = Pattern::new(16);
+    put_note(&mut ch0, 0, 36, 0, None);
+    let mut ch2 = Pattern::new(16);
+    put_note(&mut ch2, 0, 51, 1, None); // shared wavetable 1, default level
+    ch2.rows[8].volume = Some(8); // volume only: no note, no instrument
+    let mut song = base_song(
+        Target::Th3V04,
+        vec![vec![ch0], vec![Pattern::new(16)], vec![ch2]],
+        vec![[0, 0, 0]],
+        16,
+    );
+    song.wavetables = vec![square(true), square(false)];
+    song.instruments = vec![wave_instrument("a", 0), wave_instrument("b", 1)];
+
+    let bin = round_trip_or_panic("volume-only-ch2", &song);
+    let imported = import_th3::import(&bin).expect("import");
+    let rows = &imported.song.patterns[2][0].rows;
+    assert_eq!(rows[8].note, None, "0xFF keeps the note: no cell");
+    assert_eq!(rows[8].volume, Some(8), "the level is imported anyway");
+    assert!(
+        imported.report.infos.is_empty(),
+        "channel 2 does not retrigger on a volume-only record: {:?}",
+        imported.report.infos
+    );
+}
+
