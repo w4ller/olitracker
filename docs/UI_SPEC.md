@@ -192,6 +192,25 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   keeps the shown order fixed so a different order can be edited during playback.
   The playing-row/order highlight and the pattern header index both read the
   read-only `Engine::position()` playhead shared through an `AtomicUsize`.
+- **Channel mute (audio only):** each `CHn` header carries a small **speaker
+  toggle**, drawn with the `Painter` (a cone plus two waves when audible, a dimmed
+  cone with a cross plus a dimmed `CHn` label when muted) because the default egui
+  font has no speaker glyph — an emoji would render as a box; tooltip
+  `Mute/unmute channel N`. A muted channel is removed from the **preview mix
+  only**: `Engine::set_muted` drops its DAC contribution while its phase/PCM
+  position, instrument and volume keep running, so the row clock, the order flow,
+  tempo events (0xF0 on channel 0), breaks and loops behave exactly as when
+  audible. The mute takes effect immediately while playing (the live engine is
+  reached through the shared mixer state — no restart, no re-sync) and unmuting
+  resumes in phase with an unmuted run. An audition note on a muted channel is
+  refused with a status line, and engaging a mute cuts the notes that channel is
+  holding; the lists/editors preview the *selected instrument*, which is not
+  channel-scoped, so a mute does not apply there (documented, not silent). One
+  toggle per `Target::channel_count()` channel. The state is **session/UI only** —
+  not in `Song`, not in the `.olt`, not in the undo stack, reset to "all audible"
+  on New/Open/Import. Exports are unaffected: `th3::export` takes a `Song` and
+  never sees the engine, so the `.bin` and its self-check stay byte-identical
+  whatever the mute state.
 - **Effect columns:** `song.effect_columns` is resized with
   `Song::set_effect_columns`; reducing it drops the tail columns, so the UI first
   asks `Song::effects_lost_if_reduced_to` how many non-empty effects would be lost

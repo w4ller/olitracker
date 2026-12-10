@@ -610,6 +610,25 @@
         `tools/calibrate.py` unchanged (775/622/938 @120). `docs/UI_SPEC.md`,
         `docs/TH3_FORMAT.md`, `memory-bank/` updated.
 
+- [x] Per-channel audio mute in the pattern grid header (**audio only**; no
+      player, TH3 layout, timing, exporter or schema change).
+      - `core::engine`: `muted: [bool; 3]` + `set_muted` / `is_muted` / `mutes`.
+        `tick` still computes every channel's amplitude and then skips adding a
+        muted one to the mix, so rows, the order flow (0xF0, break, loop), the
+        0x04 tick clock and the channel state are untouched: muting is a live mix
+        switch, unmuting resumes in phase.
+      - UI session state `OliTrackerApp::mute` (not `Song`, not `.olt`, not undo,
+        reset on New/Open/Import); `toggle_mute` clamps to `channel_count()` and
+        writes through `AudioShared` into the live engine (immediate while
+        playing), cuts that channel's held preview notes, status line. Play
+        copies the mask into the new engine; a channel-scoped audition on a muted
+        channel is refused (`held_keys` now records the audition channel; the
+        lists/editors preview the selected instrument and stay audible).
+      - Grid header: painted speaker toggle (`speaker_shapes`, cross when muted,
+        tooltip `Mute/unmute channel N`, dimmed `CHn` label) — no font glyph.
+      - 15 new tests (269 green, 1 ignored), build warning-free,
+        `tools/calibrate.py` unchanged; `docs/UI_SPEC.md` + memory bank updated.
+
 ## In progress
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
 - [ ] User smoke test of the UI audio preview (`cargo run -p olitracker-ui`).

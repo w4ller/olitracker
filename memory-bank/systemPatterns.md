@@ -38,6 +38,28 @@
   so the rows before the first volume cell index that block).
 - Mixer budget: 3 channels x 21 = 63 = 6-bit full scale. Never clip.
 
+## Audio-only state (channel mute)
+
+- **State that is not song data never enters `Song`.** The per-channel mute lives
+  in `Engine.muted` (core) and `OliTrackerApp.mute` (UI session); it is not in
+  the `.olt`, not in the undo stack and not visible to any exporter (they take a
+  `Song`). Same rule as `AuditionSource`, `export_dir`, the browser directories
+  and the editor view state.
+- **Mute at the mix, never at the state machine.** `Engine::tick` still computes
+  each channel's amplitude and only skips adding it to `mix`. Anything that
+  gates *playing* (skipping `next_row`, freezing a channel's phase, switching the
+  0x04 tick clock, dropping effects) would change timing — the tests
+  (`core/tests/channel_mute.rs`) pin the playhead sequence, the finish frame and
+  the "unmute resumes in phase" property to catch that regression.
+- **UI -> live engine path:** every playback action rebuilds the `Engine`, so the
+  mask is copied in at start (`apply_mutes`); a toggle while playing writes
+  through `Arc<Mutex<AudioShared>>` (`try_lock` in the callback keeps that safe).
+  `AudioShared::is_silent` deliberately ignores the mute: it skips `next_dac`
+  entirely, which would freeze the playhead.
+- **Painted icons, not glyphs:** egui's default font has no speaker symbol, so
+  the header toggle is drawn from `speaker_shapes` (pure geometry, unit-tested
+  for staying inside its cell) and added by a `Painter` in `speaker_toggle`.
+
 ## Timing patterns
 
 - **Two clocks stay separate.** The player/export clock (frozen integer

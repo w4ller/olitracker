@@ -647,6 +647,54 @@ routing was **not** the cause any more; the write itself was:
   point the browser at a non-TH3 file and confirm the red error line keeps the
   dialog open with the project unchanged.
 
+## Channel mute (audio only, done)
+
+Reported by the user as a grid-header feature; the players, TH3 layouts, timing
+and exporters were not touched (no `.bin`, snapshot or calibration anchor
+changed).
+
+- **Engine (`core::engine`):** new `muted: [bool; 3]` field with `set_muted(ch,
+  muted)` / `is_muted(ch)` / `mutes()` (out-of-range indices are no-ops). `tick`
+  computes each channel's amplitude as before and then `continue`s on a muted
+  channel, so **only the mix contribution is dropped**: phase/PCM position,
+  instrument, volume, `next_row`, the row clock, `ch2_is_pcm` (the 0x04 tick
+  clock therefore does not switch) and the order flow keep running. Consequence:
+  muting is a live mix switch — no restart, no re-sync, unmute resumes in phase —
+  and tempo events (0xF0 on channel 0), breaks and loops behave identically.
+- **UI state:** `OliTrackerApp::mute: [bool; 3]` (session only; not in `Song`,
+  `.olt`, undo; reset in `reset_edit_state`, i.e. New/Open/Import).
+  `toggle_mute(ch)` clamps to `channel_count()`, pushes the state into the live
+  `Engine` inside `AudioShared` (immediate while playing), cuts the preview voices
+  that channel holds and writes a status line (`CH2 muted` / `CH2 audible`).
+  `start_playback_at` copies the mask into each new engine (`apply_mutes`).
+- **Preview:** `preview_note_on` refuses a channel-scoped audition on a muted
+  channel (status line, no stream opened). `held_keys` now carries the audition
+  channel (`Option<usize>`; `None` = lists/editors, which preview the *selected
+  instrument* and are not channel-scoped — left audible on purpose, documented in
+  UI_SPEC).
+- **Grid header (`ui::windows::pattern`):** `speaker_toggle(ui, ch, muted)` paints
+  the icon (`speaker_shapes`: convex cone + two 9-point wave arcs, or a cone + a
+  cross when muted) because the default egui font has no speaker glyph;
+  tooltip `Mute/unmute channel N`; the `CHn` label is dimmed while muted. The
+  icon is allocated (15x13) before the label in the same grid cell, so the grid
+  keeps one column width per row.
+- **Tests (+15, 254 -> 269 green, 1 ignored):** `core/tests/channel_mute.rs` (5:
+  mute removes exactly one channel / muting only lowers the mix / mid-render
+  mute+unmute equals an unmuted run / playhead+finish-frame identical with 0xF0
+  and break cells / export bytes unchanged) and `ui/src/app.rs` (8: session state
+  + no undo/no `.olt` change, one toggle per target channel, reset on
+  open/import/new, export + round-trip self-check identical while everything is
+  muted, muted channel auditions nothing + held notes cut, live engine reached
+  while playing, new engine inherits the mask, header draws both shapes in a real
+  frame) plus 2 icon-geometry tests in `ui/src/windows/pattern.rs`.
+- `cargo build --workspace --all-targets` warning-free; `tools/calibrate.py` exit
+  0 with the 775/622/938 @120 anchors unchanged.
+- **Not smoke-tested by hand** (no desktop session): to check in
+  `cargo run -p olitracker-ui` — mute CH2 during playback (channel goes silent
+  instantly, playhead/rows keep moving), unmute (resumes in phase), confirm the
+  export of a muted song is byte-identical, and that CH1's tempo effect keeps
+  running with CH1 muted.
+
 ## Toolchain constraints (important)
 
 The machine has rustc/cargo **1.75.0** (no rustup); both crates declare
