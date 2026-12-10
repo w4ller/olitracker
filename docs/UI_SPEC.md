@@ -370,6 +370,13 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   wavetables (per instrument for 0x03/0x04, per channel for 0x05), PCM samples
   with their loop points (0x04) and tempo changes as `F0` effects. `rows_per_beat`
   is fixed at 4 and `tempo_mode` at `Legacy`, the format's own clock.
+- **Volumes are sticky:** every TH3 record repeats the level the channel already
+  holds, so the importer writes a cell `volume` only where the level **changes**.
+  The channel starts at 15 (the maximum, never written), a row that repeats the
+  current level stays empty, and a pattern played by several orders keeps only the
+  cells its **first** occurrence in play order needed — a later occurrence never
+  injects a volume to compensate for a different entry level. The exporter rebuilds
+  the repeated rows from that state, so the re-export bytes do not move.
 - **Tempo:** the tempo table is inverted through
   `Timing::samples_per_row_mode` (bisection over BPM, `Legacy` first). A table
   that only matches `TempoMode::Exact` is imported as the nearest `Legacy` BPM
@@ -377,21 +384,33 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   integer `samples_per_row`; the difference is then confined to the tempo table.
 - **Self-check:** after decoding, the importer **re-exports** the song and
   compares it byte for byte with the file (`import_th3::RoundTrip`). The report
-  window says either "Re-export is byte-identical to the file." (green) or names
-  the first differing offset, the section it belongs to and both values (amber) —
-  for a file the exporter itself produced, only an `Exact`-mode tempo table is
-  allowed to differ.
+  window says "Re-export is byte-identical to the file." (green), or — when the
+  only differences are inside the volume-table region — "Volume table normalized
+  to the canonical rows (info)…" (blue, `RoundTrip::Normalized`), or names the
+  first differing offset *outside* the volume table, the section it belongs to
+  and both values (amber, `RoundTrip::Diff`). For a file the exporter itself
+  produced, only an `Exact`-mode tempo table is allowed to differ.
 - **Report window:** a monospace block with the counts read from the header
   (`import_th3::ImportReport::text`) plus one line per lossy mapping: a frequency
-  entry that matches no note exactly, a volume block off the reference levels,
-  regenerated 0x04 PCM increments, a pattern beyond the 256-row cap, tempo events
+  entry that matches no note exactly, a volume block off the reference levels
+  (mapped to the nearest canonical level; a collision takes the nearest free level
+  so the cells stay distinct, and the table is normalized on export), regenerated
+  0x04 PCM increments, a pattern beyond the 256-row cap, tempo events
   dropped (past the song, past a break, colliding with another effect, or needing
   more than 255 BPM), and any table entry the layout cannot express. It is UI
   state only — never part of the song and never in the undo stack.
 - **Invariants:** the importer never touches `th3.rs`, the frozen layouts in
   `docs/TH3_FORMAT.md`, the timing constants or the players; `song → .bin → song
   → .bin` is byte-identical for everything the exporter can emit in `Legacy`
-  mode (covered by `core/tests/import_th3.rs`, including the committed fixtures).
+  mode (covered by `core/tests/import_th3.rs`, including the committed
+  fixtures). A legacy volume curve is the one tolerated normalization: the table
+  is rewritten to the canonical rows, so the difference is confined to the
+  volume-table region and reported as `RoundTrip::Normalized`. The one consequence
+  of the sticky volumes: the exporter rebuilds the **used-volume table** from the
+  cells, so a level that only ever appears where the channel already holds it
+  (typically the default 15, or a level a shared pattern is entered with) has no
+  cell left and loses its table block — that difference shows up in the header
+  count and is reported as a `Diff`, never silently.
 - **Not copied from Furnace:** no auto-detection of other tracker formats and no
   "import as new module" tab — there is exactly one importable format.
 

@@ -165,6 +165,14 @@ pub fn import_report(app: &mut OliTrackerApp, ctx: &egui::Context) {
                         .strong()
                         .color(egui::Color32::from_rgb(120, 200, 120)),
                 );
+            } else if report.round_trip.is_normalized() {
+                ui.label(
+                    egui::RichText::new(
+                        "Volume table normalized to the canonical rows (info); everything else re-exports identically.",
+                    )
+                    .strong()
+                    .color(egui::Color32::from_rgb(150, 190, 230)),
+                );
             } else {
                 ui.label(
                     egui::RichText::new("Re-export differs from the file:")

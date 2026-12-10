@@ -3,20 +3,25 @@
 //! Ground truth is the exporter: every committed fixture must import back to a
 //! song whose re-export is **byte-identical** to the file (the importer's own
 //! self-check asserts the same thing, so a mismatch here is a real loss). The
-//! only deliberate exception is the `TempoMode::Exact` snapshots, whose frozen
-//! `samples_per_row` values have no Legacy BPM: they must import and re-export to
-//! the matching Legacy file, differing from the input only inside the tempo table.
+//! only deliberate exceptions are the `TempoMode::Exact` snapshots, whose frozen
+//! `samples_per_row` values have no Legacy BPM (they must import and re-export to
+//! the matching Legacy file, differing from the input only inside the tempo table),
+//! and a legacy volume curve, which the exporter always normalizes to the canonical
+//! rows (differences confined to the volume table are reported as `Normalized`).
 //!
 //! Synthetic songs cover what the tiny demo does not: several orders, a shorter
 //! order (break), a `0xF0` tempo change, a looped PCM sample and per-channel
-//! wavetables on 0x05. Truncated and corrupted inputs must fail cleanly (or
-//! import with warnings) and never panic.
+//! wavetables on 0x05. Volumes are **sticky**: the file repeats the running level
+//! on every record and the imported song keeps only the changes (initial state 15
+//! is never written, a shared pattern keeps its first play's cells). Truncated and
+//! corrupted inputs must fail cleanly (or import with warnings) and never panic.
 
 use std::path::PathBuf;
 
 use olitracker_core::import_th3::{self, RoundTrip};
 use olitracker_core::song::*;
 use olitracker_core::th3;
+use olitracker_core::volume::{VOLUME_TABLE, WAVE_VALUES};
 
 fn root() -> PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -327,7 +332,11 @@ fn round_trip_or_panic(name: &str, song: &Song) -> Vec<u8> {
 fn multi_order_song_with_a_shorter_order_round_trips() {
     let mut ch0_a = Pattern::new(16);
     for r in [0usize, 4, 8, 12] {
-        put_note(&mut ch0_a, r, 36 + r as u8, 0, Some(15));
+        // No volume: level 15 *is* the sticky default, so the importer would not
+        // write it back into the cells (and the exporter rebuilds the
+        // used-volume table from the cells, so an explicit 15 would add a block
+        // the imported song does not need).
+        put_note(&mut ch0_a, r, 36 + r as u8, 0, None);
     }
     // Second order: own pattern on channel 0, break after 8 rows.
     let mut ch0_b = Pattern::new(16);
@@ -525,4 +534,257 @@ fn import_report_text_is_informative() {
     assert!(text.contains("Self-check:"), "{text}");
     assert!(text.contains("byte-identical"), "{text}");
     assert!(!imported.report.has_warnings() || text.contains("warning(s)"), "{text}");
+}
+
+// ---------------------------------------------------------------------------
+// Legacy volume tables: the original olitracker3v wrote a slightly different
+// curve, so a stored block does not match any canonical row exactly.
+// ---------------------------------------------------------------------------
+
+/// 0x03 song that plays `levels[i]` at row `i * 8` on channel 0.
+fn volume_song(levels: &[u8]) -> Song {
+    let mut ch0 = Pattern::new(16);
+    for (i, &level) in levels.iter().enumerate() {
+        put_note(&mut ch0, i * 8, 36 + (i as u8) * 2, 0, Some(level));
+    }
+    let mut song = base_song(
+        Target::Th3V03,
+        vec![vec![ch0], vec![Pattern::new(16)], vec![Pattern::new(16)]],
+        vec![[0, 0, 0]],
+        16,
+    );
+    song.wavetables = vec![square(true)];
+    song.instruments = vec![wave_instrument("square", 0)];
+    song
+}
+
+/// Start of the 22-byte volume table in a 0x03 export (exporter output ends there).
+fn volume_table_offset(bin: &[u8]) -> usize {
+    let used = bin[10] as usize; // used-volume count for 0x03
+    assert!(used > 0, "0x03 always stores at least one volume block");
+    bin.len() - used * WAVE_VALUES
+}
+
+/// The legacy curve the original olitracker3v wrote for its ~level-10 block: its
+/// nearest canonical row is `VOLUME_TABLE[10]`, but it does not match it exactly.
+const LEGACY_NEAR_10: [u8; WAVE_VALUES] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 5, 5, 6, 6, 7, 7, 8,
+];
+
+#[test]
+fn legacy_volume_curve_is_normalized_to_the_nearest_level() {
+    let song = volume_song(&[10]);
+    let mut bin = th3::export(&song).expect("export");
+    assert_eq!(bin[10], 1, "only level 10 is used, so a single volume block");
+
+    // Replace the canonical row with the legacy curve that is closest to level 10.
+    let vt = volume_table_offset(&bin);
+    bin[vt..vt + WAVE_VALUES].copy_from_slice(&LEGACY_NEAR_10);
+
+    let imported = import_th3::import(&bin).expect("import");
+    // The non-canonical block maps to the nearest level, so the cell keeps 10.
+    assert_eq!(imported.song.patterns[0][0].rows[0].volume, Some(10));
+
+    // Only the volume table differs, and it is reported as normalization.
+    match imported.report.round_trip {
+        RoundTrip::Normalized { bytes, blocks } => {
+            assert_eq!(blocks, 1, "exactly one volume block changed");
+            assert_eq!(bytes, 5, "the legacy curve differs from row 10 at 5 bytes");
+        }
+        other => panic!("expected a normalization, got {}", other.describe()),
+    }
+    // The warning explains the mapping and the normalization.
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("nearest level 10") && w.contains("normalized")),
+        "{:?}",
+        imported.report.warnings
+    );
+    // The report text carries the normalization as an info line.
+    let text = imported.report.text();
+    assert!(
+        text.contains("normalized") && text.contains("intentionally differ"),
+        "{text}"
+    );
+
+    // The re-export writes the canonical row, whatever the input held.
+    let reexport = th3::export(&imported.song).expect("re-export");
+    assert_eq!(&reexport[vt..vt + WAVE_VALUES], &VOLUME_TABLE[10][..]);
+    assert_ne!(&reexport[vt..vt + WAVE_VALUES], &LEGACY_NEAR_10[..]);
+}
+
+#[test]
+fn colliding_volume_blocks_are_kept_distinct() {
+    // Two different blocks that both match canonical level 10 must not merge in
+    // the song: the second one takes the nearest free level.
+    let song = volume_song(&[10, 14]);
+    let mut bin = th3::export(&song).expect("export");
+    assert_eq!(bin[10], 2, "two distinct levels are used");
+
+    // Overwrite the level-14 block with the level-10 row so the two collide.
+    let vt = volume_table_offset(&bin);
+    let canonical10 = VOLUME_TABLE[10];
+    bin[vt + WAVE_VALUES..vt + 2 * WAVE_VALUES].copy_from_slice(&canonical10);
+
+    let imported = import_th3::import(&bin).expect("import");
+    let rows = &imported.song.patterns[0][0].rows;
+    assert_eq!(rows[0].volume, Some(10), "the exact block keeps level 10");
+    assert_eq!(
+        rows[8].volume,
+        Some(11),
+        "the colliding block takes the nearest free level (11), not 10"
+    );
+    assert_ne!(rows[0].volume, rows[8].volume, "the two cells stay distinct");
+
+    // The collision is explained in a warning.
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("share level 10") && w.contains("level 11")),
+        "{:?}",
+        imported.report.warnings
+    );
+    // Still only the volume table differs from the file.
+    match imported.report.round_trip {
+        RoundTrip::Normalized { blocks, .. } => assert_eq!(blocks, 1, "one block rewritten"),
+        other => panic!("expected a normalization, got {}", other.describe()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sticky volumes: every TH3 record carries the running level, so a legacy file
+// repeats it on almost every row. The model keeps only the changes.
+// ---------------------------------------------------------------------------
+
+/// A 0x03 song with one square wavetable, the shape every test below needs.
+fn volume_song_3ch(
+    patterns: Vec<Vec<Pattern>>,
+    orders: Vec<[u8; 3]>,
+) -> Song {
+    let mut song = base_song(Target::Th3V03, patterns, orders, 16);
+    song.wavetables = vec![square(true)];
+    song.instruments = vec![wave_instrument("square", 0)];
+    song
+}
+
+#[test]
+fn a_song_without_volume_changes_keeps_every_cell_empty() {
+    let mut ch0 = Pattern::new(16);
+    put_note(&mut ch0, 0, 36, 0, None);
+    put_note(&mut ch0, 8, 40, 0, None);
+    let mut ch1 = Pattern::new(16);
+    put_note(&mut ch1, 4, 48, 0, None);
+
+    let song = volume_song_3ch(
+        vec![vec![ch0], vec![ch1], vec![Pattern::new(16)]],
+        vec![[0, 0, 0]],
+    );
+
+    // The file repeats level 15 on every row; the model writes none of them.
+    let bin = round_trip_or_panic("no-volumes", &song);
+    let imported = import_th3::import(&bin).expect("import");
+    for (ch, pats) in imported.song.patterns.iter().enumerate() {
+        for (pi, pat) in pats.iter().enumerate() {
+            for (row, cell) in pat.rows.iter().enumerate() {
+                assert_eq!(cell.volume, None, "channel {ch} pattern {pi} row {row}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_repeated_volume_is_written_once() {
+    let mut ch0 = Pattern::new(16);
+    for r in [0usize, 4, 8, 12] {
+        put_note(&mut ch0, r, 36 + r as u8, 0, Some(10));
+    }
+    let song = volume_song_3ch(
+        vec![vec![ch0], vec![Pattern::new(16)], vec![Pattern::new(16)]],
+        vec![[0, 0, 0]],
+    );
+
+    let bin = round_trip_or_panic("repeated-volume", &song);
+    let imported = import_th3::import(&bin).expect("import");
+    let rows = &imported.song.patterns[0][0].rows;
+    assert_eq!(
+        rows[0].volume,
+        Some(10),
+        "the level is written where the channel takes it"
+    );
+    for r in [4usize, 8, 12] {
+        assert_eq!(rows[r].volume, None, "row {r} only repeats level 10");
+    }
+}
+
+#[test]
+fn a_volume_change_across_orders_is_written() {
+    let mut first = Pattern::new(16);
+    put_note(&mut first, 0, 36, 0, Some(10));
+    put_note(&mut first, 8, 40, 0, Some(10));
+    let mut second = Pattern::new(16);
+    put_note(&mut second, 0, 43, 0, Some(8));
+
+    let song = volume_song_3ch(
+        vec![
+            vec![first, second],
+            vec![Pattern::new(16)],
+            vec![Pattern::new(16)],
+        ],
+        vec![[0, 0, 0], [1, 0, 0]],
+    );
+
+    let bin = round_trip_or_panic("volume-across-orders", &song);
+    let imported = import_th3::import(&bin).expect("import");
+    let first = &imported.song.patterns[0][0].rows;
+    assert_eq!(first[0].volume, Some(10), "the first order sets the level");
+    assert_eq!(first[8].volume, None, "row 8 repeats level 10");
+    let second = &imported.song.patterns[0][1].rows;
+    assert_eq!(
+        second[0].volume,
+        Some(8),
+        "the next order starts on a different level, so it is written"
+    );
+}
+
+#[test]
+fn a_shared_pattern_keeps_only_its_first_occurrence() {
+    // Pattern 0 is played by orders 0 and 2, with pattern 1 dropping the channel
+    // to 8 in between, so the second play of pattern 0 starts on a different
+    // level than the first. The pattern is stored once: it keeps the cell its
+    // first play needed and gets no compensating volume for the second one.
+    let mut shared = Pattern::new(16);
+    put_note(&mut shared, 0, 36, 0, Some(10));
+    let mut quieter = Pattern::new(16);
+    put_note(&mut quieter, 0, 40, 0, Some(8));
+
+    let song = volume_song_3ch(
+        vec![
+            vec![shared, quieter],
+            vec![Pattern::new(16)],
+            vec![Pattern::new(16)],
+        ],
+        vec![[0, 0, 0], [1, 0, 0], [0, 0, 0]],
+    );
+
+    let bin = round_trip_or_panic("shared-pattern", &song);
+    let imported = import_th3::import(&bin).expect("import");
+    let rows = &imported.song.patterns[0][0].rows;
+    let written: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, cell)| cell.volume.is_some())
+        .map(|(row, _)| row)
+        .collect();
+    assert_eq!(written, vec![0], "a single cell, from the first play only");
+    assert_eq!(
+        rows[0].volume,
+        Some(10),
+        "the level the first play needed, not the second entry level"
+    );
+    assert_eq!(imported.song.patterns[0][1].rows[0].volume, Some(8));
 }

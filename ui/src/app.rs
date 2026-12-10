@@ -749,7 +749,20 @@ impl OliTrackerApp {
         let import_th3::Imported { song, report } = imported;
         let summary = report.summary.clone();
         let warnings = report.warnings.len();
-        let identical = report.round_trip.is_identical();
+        let round_trip = report.round_trip.clone();
+        let verdict = if round_trip.is_identical() {
+            match warnings {
+                0 => "re-export byte-identical".to_owned(),
+                n => format!("re-export byte-identical, {n} warning(s)"),
+            }
+        } else if round_trip.is_normalized() {
+            match warnings {
+                0 => "volume table normalized (see the report)".to_owned(),
+                n => format!("volume table normalized, {n} warning(s) (see the report)"),
+            }
+        } else {
+            "re-export differs (see the report)".to_owned()
+        };
 
         self.song = song;
         self.path = None;
@@ -763,11 +776,7 @@ impl OliTrackerApp {
             summary.order_count,
             summary.pattern_length,
             summary.file_size,
-            match (identical, warnings) {
-                (true, 0) => "re-export byte-identical".to_owned(),
-                (true, n) => format!("re-export byte-identical, {n} warning(s)"),
-                (false, _) => "re-export differs (see the report)".to_owned(),
-            }
+            verdict
         ));
         self.import_report = Some(report);
         Ok(())

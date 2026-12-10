@@ -10,8 +10,11 @@
 //!
 //! For a binary written by [`crate::th3`] the import is byte-exact: exporting the
 //! imported song reproduces the input file. [`ImportReport::round_trip`] verifies
-//! this and reports the first differing byte (with the section that holds it) when
-//! it does not hold.
+//! this. A legacy volume table is the one tolerated exception: differences that
+//! are confined to the volume-table region are reported as
+//! [`RoundTrip::Normalized`] (an info line) because the exporter always writes the
+//! canonical rows; any difference outside that region is a [`RoundTrip::Diff`]
+//! with the first differing byte and the section that holds it.
 //!
 //! The TH3 format does not store everything the model holds, and it stores some
 //! things in a state-based (RLE) form. The mapping is therefore:
@@ -19,7 +22,12 @@
 //! - **notes**: the frequency counter is inverted through the variant's frozen
 //!   frequency table, so a stored counter maps back to exactly one note;
 //! - **volumes**: the stored 22-byte block is matched against the 16 rows of
-//!   [`crate::volume::VOLUME_TABLE`];
+//!   [`crate::volume::VOLUME_TABLE`]. Exporter-written files match a row exactly;
+//!   legacy files from the original olitracker3v use a slightly different curve,
+//!   so each block is mapped to its **nearest** row (exact matches are honoured
+//!   first), distinct blocks are kept on distinct levels (nearest free level) so
+//!   no two cells collapse into one, and the re-export **normalizes** the table
+//!   to the canonical rows;
 //! - **wavetables / samples**: imported at the DAC resolution actually stored
 //!   (256 x 21 points, 6-bit levels), one instrument per stored block/sample;
 //! - **tempo**: the stored `samples_per_row` integers are inverted through the
@@ -30,8 +38,17 @@
 //!   the truncation is byte-invisible;
 //! - **cells**: every RLE record start gets an explicit note (the players reset
 //!   the channel phase on each new record, so a record start *is* a retrigger)
-//!   plus the instrument/volume the record carries; rows inside a record are left
-//!   empty so they keep compressing.
+//!   and the instrument the record carries; rows inside a record are left empty
+//!   so they keep compressing;
+//! - **volumes**: the level is sticky per channel across patterns and orders,
+//!   starting at 15 (the maximum) and never written on every row: a cell carries
+//!   a volume only where the level *changes*. The exporter rebuilds the unchanged
+//!   rows from that state, so the round trip stays byte-exact, and a pattern
+//!   played twice keeps the volumes its first occurrence in play order needed
+//!   (no compensation for a different entry level). The used-volume **table** is
+//!   rebuilt from the cells, so a level that only ever appears where the channel
+//!   already holds it (typically the default 15) loses its block and the
+//!   self-check reports that difference.
 //!
 //! Anything the format cannot express is defaulted and listed in
 //! [`ImportReport::warnings`]: names, author, rows-per-beat, effect columns,
@@ -113,6 +130,16 @@ pub struct Summary {
 pub enum RoundTrip {
     /// Re-exporting the imported song reproduces the input exactly.
     Identical,
+    /// The only differences are inside the volume table: the file used a legacy
+    /// (non-canonical) curve, so the import mapped each block to a canonical level
+    /// and the re-export writes the canonical rows. This is an intentional,
+    /// documented normalization, not a loss elsewhere in the song.
+    Normalized {
+        /// Number of differing bytes inside the volume-table region.
+        bytes: usize,
+        /// Number of volume blocks touched by those differences.
+        blocks: usize,
+    },
     /// The first byte that differs, with the section it belongs to and both
     /// values, so a lossy input is easy to explain (e.g. an `Exact`-mode tempo
     /// table).
@@ -131,10 +158,19 @@ impl RoundTrip {
         matches!(self, RoundTrip::Identical)
     }
 
+    /// True when the only differences are the intentional volume-table
+    /// normalization (a legacy curve mapped onto the canonical rows).
+    pub fn is_normalized(&self) -> bool {
+        matches!(self, RoundTrip::Normalized { .. })
+    }
+
     /// One-line, user-facing description of the self-check result.
     pub fn describe(&self) -> String {
         match self {
             RoundTrip::Identical => "re-export is byte-identical to the file".into(),
+            RoundTrip::Normalized { bytes, blocks } => format!(
+                "volume table normalized to the canonical rows (info: {bytes} byte(s) in {blocks} block(s) intentionally differ)"
+            ),
             RoundTrip::Diff {
                 offset,
                 field,
@@ -270,6 +306,14 @@ impl Layout {
             }
         }
         "beyond the last section".to_string()
+    }
+
+    /// Byte range `[start, end)` of the first region whose label is `label`.
+    fn region(&self, label: &str) -> Option<(usize, usize)> {
+        self.regions
+            .iter()
+            .find(|(_, _, l)| l == label)
+            .map(|(start, end, _)| (*start, *end))
     }
 }
 
@@ -751,15 +795,9 @@ fn build(
         }
         dec.notes.push(note);
     }
-    for (i, block) in raw.volume_blocks.iter().enumerate() {
-        let (level, exact) = nearest_volume(block);
-        if !exact {
-            warnings.push(format!(
-                "{banner}: volume block {i} matches no reference level exactly; imported as level {level}"
-            ));
-        }
-        dec.volumes.push(level);
-    }
+    // Volumes: map every stored block to a canonical level while keeping
+    // distinct blocks on distinct levels (see `assign_volume_levels`).
+    dec.volumes = assign_volume_levels(&raw.volume_blocks, warnings, &banner);
 
     // The 0x04 PCM increment table is derived from the note list, so a stored
     // entry that disagrees with it cannot survive the re-export.
@@ -804,6 +842,10 @@ fn build(
     // -- patterns ------------------------------------------------------------
     let mut patterns: [Vec<Pattern>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut record_starts: [Vec<Vec<usize>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    // Decoded volume level per row, from the records only (a TH3 record start is
+    // the only place a pattern carries a volume byte). `None` where the record
+    // start has no volume or the file has no volume table (0x05).
+    let mut row_levels: [Vec<Vec<Option<u8>>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     // Channel 2 (0x04) row bytes, kept to rebuild record boundaries that only
     // the compressor could have produced (see the pass below).
     let mut ch2_bytes: Vec<Vec<(u8, u8, u8)>> = Vec::new();
@@ -812,6 +854,7 @@ fn build(
         for (pi, rp) in raw.patterns[ch].iter().enumerate() {
             let mut pat = Pattern::new(pattern_length);
             let mut starts: Vec<usize> = Vec::new();
+            let mut levels: Vec<Option<u8>> = vec![None; pattern_length];
             let mut triples: Vec<(u8, u8, u8)> = Vec::new();
             let mut row = 0usize;
             for rec in &rp.records {
@@ -839,8 +882,8 @@ fn build(
                     if let Some(cell) = pat.rows.get_mut(row) {
                         cell.note = note;
                         cell.instrument = instrument;
-                        cell.volume = volume;
                     }
+                    levels[row] = volume;
                 }
                 for _ in 0..span {
                     if triples.len() < pattern_length {
@@ -871,7 +914,51 @@ fn build(
                 )),
             }
             record_starts[ch].push(starts);
+            row_levels[ch].push(levels);
             patterns[ch].push(pat);
+        }
+    }
+
+    // -- volumes: sticky per channel ----------------------------------------
+    // A TH3 record stores the running volume level on every row, so a legacy
+    // file repeats the level the channel already holds on almost every row. The
+    // model stores only the transitions: walking the orders in play order, a cell
+    // gets a volume only when the row's level differs from the level the channel
+    // carries into it (initial state 15, the DAC maximum, which is never
+    // written), and the state then follows the level. Rows that repeat the level
+    // stay empty, so a pattern that holds one volume carries a single cell (its
+    // first row) instead of one per record, and a song that never changes volume
+    // carries none at all. The exporter rebuilds the repeated bytes from the
+    // state, so this does not change the export.
+    //
+    // A pattern is stored once but may be played by several orders. Only its
+    // first occurrence in play order decides which cells it needs; a later
+    // occurrence never adds volumes to compensate for a different entry level,
+    // exactly like a user writing the pattern once and reusing it. Its rows still
+    // advance the carried state, so the orders after it are diffed against the
+    // level the player actually holds.
+    let mut state = [15u8; 3];
+    let mut materialized: [Vec<bool>; 3] = [
+        vec![false; patterns[0].len()],
+        vec![false; patterns[1].len()],
+        vec![false; patterns[2].len()],
+    ];
+    for order in &raw.orders {
+        for ch in 0..3 {
+            let pid = order[ch] as usize;
+            let first = !materialized[ch][pid];
+            let levels = &row_levels[ch][pid];
+            let pattern = &mut patterns[ch][pid];
+            for (row, level) in levels.iter().enumerate() {
+                let Some(level) = *level else { continue };
+                if first && level != state[ch] {
+                    if let Some(cell) = pattern.rows.get_mut(row) {
+                        cell.volume = Some(level);
+                    }
+                }
+                state[ch] = level;
+            }
+            materialized[ch][pid] = true;
         }
     }
 
@@ -1272,6 +1359,100 @@ fn nearest_volume(block: &[u8; WAVE_VALUES]) -> (u8, bool) {
     (best.0, false)
 }
 
+/// Total absolute difference between `block` and canonical `level`.
+fn volume_distance(block: &[u8; WAVE_VALUES], level: usize) -> u32 {
+    VOLUME_TABLE[level]
+        .iter()
+        .zip(block.iter())
+        .map(|(a, b)| (*a as i32 - *b as i32).unsigned_abs())
+        .sum()
+}
+
+/// Canonical level closest to `block` that is not in `taken` (ties go to the
+/// lower level, so the result is deterministic).
+fn nearest_free_level(block: &[u8; WAVE_VALUES], taken: &BTreeSet<u8>) -> Option<u8> {
+    let mut best: Option<(u8, u32)> = None;
+    for level in 0..VOLUME_TABLE.len() {
+        if taken.contains(&(level as u8)) {
+            continue;
+        }
+        let diff = volume_distance(block, level);
+        // Strict `<` keeps the first (lowest) level on a tie.
+        if best.map_or(true, |(_, best_diff)| diff < best_diff) {
+            best = Some((level as u8, diff));
+        }
+    }
+    best.map(|(level, _)| level)
+}
+
+/// Map every stored 22-byte block to a canonical volume level.
+///
+/// The file keys its pattern volume bytes by *index into the used-volumes list*,
+/// so two requirements must hold together:
+///
+/// - **nearest**: a block that is not exactly one of the 16 canonical rows (a
+///   legacy curve) is mapped to the closest row;
+/// - **distinct**: two different blocks must never collapse onto the same level,
+///   otherwise the cells that referenced them would merge in the song.
+///
+/// Exact matches are assigned first, so a block that is already canonical keeps
+/// its own level. Every remaining block then takes the nearest still-free level,
+/// which resolves a collision with the closest level no other block is using.
+/// With at most 16 blocks and 16 levels this always succeeds; a corrupt file that
+/// stores more than 16 blocks cannot be kept distinct and the extra blocks share
+/// the nearest level, with a warning.
+fn assign_volume_levels(
+    blocks: &[[u8; WAVE_VALUES]],
+    warnings: &mut Vec<String>,
+    banner: &str,
+) -> Vec<u8> {
+    let mut assigned: Vec<Option<u8>> = vec![None; blocks.len()];
+    let mut taken: BTreeSet<u8> = BTreeSet::new();
+
+    // Pass 1: honour exact matches (the lowest block index wins a shared level).
+    for (i, block) in blocks.iter().enumerate() {
+        let (level, exact) = nearest_volume(block);
+        if exact && !taken.contains(&level) {
+            assigned[i] = Some(level);
+            taken.insert(level);
+        }
+    }
+
+    // Pass 2: everything else takes the nearest free level.
+    for (i, block) in blocks.iter().enumerate() {
+        if assigned[i].is_some() {
+            continue;
+        }
+        let (nearest, exact) = nearest_volume(block);
+        let level = match nearest_free_level(block, &taken) {
+            Some(level) => level,
+            None => {
+                warnings.push(format!(
+                    "{banner}: volume block {i} cannot get a distinct level (all 16 are in use); it shares level {nearest}"
+                ));
+                nearest
+            }
+        };
+        if !exact {
+            warnings.push(format!(
+                "{banner}: volume block {i} matches no reference level exactly; mapped to the nearest level {level} and the volume table is normalized to the canonical rows on export"
+            ));
+        }
+        if level != nearest {
+            warnings.push(format!(
+                "{banner}: volume block {i} would otherwise share level {nearest} with an earlier block; imported as level {level} to keep the cells distinct"
+            ));
+        }
+        assigned[i] = Some(level);
+        taken.insert(level);
+    }
+
+    assigned
+        .into_iter()
+        .map(|level| level.unwrap_or(15))
+        .collect()
+}
+
 /// Smallest BPM whose `samples_per_row` is `<= target`.
 ///
 /// `samples_per_row` is non-increasing in BPM (row time falls as BPM rises, both
@@ -1313,31 +1494,62 @@ fn nearest_bpm(timing: &Timing, mode: TempoMode, spr: u16) -> u16 {
 }
 
 /// Re-export the imported song and compare it byte for byte with the input.
+///
+/// Differences that lie entirely inside the volume table are an intentional
+/// normalization (a legacy curve mapped to the canonical rows) and are reported
+/// as [`RoundTrip::Normalized`]. Everything else is a [`RoundTrip::Diff`] at the
+/// first byte that differs *outside* the volume table, with the section label.
 fn self_check(song: &Song, bin: &[u8], layout: &Layout) -> RoundTrip {
     let reexport = match crate::th3::export(song) {
         Ok(bytes) => bytes,
         Err(e) => return RoundTrip::Unreproducible(e),
     };
-    if reexport == bin {
+    let volume = layout.region("volume table");
+    let len = reexport.len().max(bin.len());
+    let mut volume_bytes = 0usize;
+    let mut volume_blocks: BTreeSet<usize> = BTreeSet::new();
+    let mut first_outside: Option<usize> = None;
+    for offset in 0..len {
+        let file = bin.get(offset).copied();
+        let out = reexport.get(offset).copied();
+        if file == out {
+            continue;
+        }
+        let inside_volume = match (volume, file, out) {
+            (Some((start, end)), Some(_), Some(_)) => offset >= start && offset < end,
+            _ => false,
+        };
+        if inside_volume {
+            volume_bytes += 1;
+            if let Some((start, _)) = volume {
+                volume_blocks.insert((offset - start) / WAVE_VALUES);
+            }
+        } else if first_outside.is_none() {
+            first_outside = Some(offset);
+        }
+    }
+    if let Some(offset) = first_outside {
+        let mut field = layout.label(offset);
+        if reexport.len() != bin.len() {
+            field.push_str(&format!(
+                " (re-export {} B, file {} B)",
+                reexport.len(),
+                bin.len()
+            ));
+        }
+        return RoundTrip::Diff {
+            offset,
+            field,
+            in_file: bin.get(offset).copied().unwrap_or(0),
+            reexport: reexport.get(offset).copied().unwrap_or(0),
+        };
+    }
+    if volume_bytes == 0 {
         return RoundTrip::Identical;
     }
-    let mut offset = 0usize;
-    while offset < reexport.len() && offset < bin.len() && reexport[offset] == bin[offset] {
-        offset += 1;
-    }
-    let mut field = layout.label(offset);
-    if reexport.len() != bin.len() {
-        field.push_str(&format!(
-            " (re-export {} B, file {} B)",
-            reexport.len(),
-            bin.len()
-        ));
-    }
-    RoundTrip::Diff {
-        offset,
-        field,
-        in_file: bin.get(offset).copied().unwrap_or(0),
-        reexport: reexport.get(offset).copied().unwrap_or(0),
+    RoundTrip::Normalized {
+        bytes: volume_bytes,
+        blocks: volume_blocks.len(),
     }
 }
 

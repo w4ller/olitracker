@@ -522,6 +522,60 @@
 
 
 
+- [x] Legacy volume-table normalization on import (option (c); no schema, `.olt`
+      or exporter change; player / TH3 layouts / timing untouched).
+      - `import_th3::assign_volume_levels` maps every stored 22-byte block to a
+        canonical `VOLUME_TABLE` row: exact matches are assigned first, then each
+        remaining block takes the **nearest still-free** level (L1 distance, ties
+        to the lower level). The assignment stays injective, so two distinct
+        blocks never collapse onto one level and the cells that referenced them
+        stay distinct in the song (the old loop mapped both to the same level).
+      - Re-export always writes `VOLUME_TABLE` rows, so legacy curves are
+        intentionally normalized. Warnings reworded: "matches no reference level
+        exactly; mapped to the nearest level N and the volume table is normalized
+        on export", plus a collision line "would otherwise share level N …
+        imported as level M to keep the cells distinct".
+      - `RoundTrip` gained a `Normalized { bytes, blocks }` variant (and
+        `is_normalized()`): the self-check classifies differences, treats those
+        confined to the volume-table region as an intentional normalization info
+        line, and flags `Diff` at the first offset **outside** the volume table
+        only for differences elsewhere. UI report header + status are tri-state
+        (identical / normalized / differs).
+      - `core/tests/import_th3.rs` — 2 new tests (13 total): a legacy curve nearest
+        to level 10 re-exports to the canonical row and is reported
+        `Normalized { blocks: 1, bytes: 5 }`; two blocks that both match level 10
+        stay distinct (the second takes the nearest free level 11) with the
+        collision warning and a `Normalized` self-check. Workspace tests green
+        (1 ignored hardware test), build warning-free; `tools/calibrate.py`
+        unchanged (775/622/938 @120). `docs/UI_SPEC.md` updated.
+
+- [x] Sticky volumes on import (no schema/exporter/player change): the importer no
+      longer writes a volume on every pattern row.
+      - A TH3 record carries the *running* level on every row, so the old importer
+        stamped one `cell.volume` per record start. It now keeps the decoded level
+        per row (`row_levels[ch][pid][row]`) and walks the orders in play order with
+        one sticky state per channel (`[u8; 3]`, initial **15**): a cell gets a
+        volume only where the row's level differs from the state, then the state
+        follows the level. Rows that repeat the level and the untouched initial 15
+        stay empty, so a pattern holding one volume carries a single cell.
+      - Shared patterns: `materialized[ch][pid]` marks a pattern after its first
+        occurrence, so a later order never adds volumes to compensate for a
+        different entry level (its rows still advance the carried state). Exactly
+        what a user writing the pattern once and reusing it would have.
+      - Exporter unchanged: it rebuilds the repeated rows from the state, so every
+        committed fixture still round-trips byte-identically (0x03/0x04/0x05, PCM,
+        `Exact` tempo-only diff, legacy volume-curve `Normalized`). One documented
+        consequence: the used-volume **table** is rebuilt from the cells, so a level
+        that only ever appears where the channel already holds it (typically 15)
+        loses its block and the self-check reports a `Diff` there.
+      - `core/tests/import_th3.rs` — 4 new tests (17 total): no volume changes ⇒
+        every cell empty; a repeated volume is written once (first row only); a
+        change across orders is written where it happens; a shared pattern keeps
+        only its first play's cell. `multi_order_song_with_a_shorter_order_round_trips`
+        now writes no explicit 15 (it is the sticky default and would only add a
+        used-volume block). Workspace tests green (251, 1 ignored), build
+        warning-free, `tools/calibrate.py` unchanged (775/622/938 @120).
+
 ## In progress
 
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.

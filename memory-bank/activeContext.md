@@ -553,15 +553,42 @@ routing was **not** the cause any more; the write itself was:
   `nearest_bpm`); every non-exact fallback pushes a warning. `Legacy` values are
   the frozen ones, so a `Legacy` file re-exports byte-identically and an `Exact`
   file differs only inside the tempo table.
-- **Self-check + report:** `RoundTrip::{Identical, Diff{offset, field, in_file,
-  reexport}, Unreproducible}` from re-exporting the imported song;
-  `ImportReport { summary, warnings, round_trip }` with `text()` for the UI.
+- **Volume normalization:** the stored 22-byte blocks are mapped to `VOLUME_TABLE`
+  rows (`assign_volume_levels`): exact matches first, then each remaining block
+  takes the **nearest still-free** level, so distinct blocks keep distinct levels
+  (cells that used different volumes never collapse) and the re-export always
+  writes the canonical rows. Legacy curves from the original olitracker3v are
+  therefore intentionally normalized; the warnings say so.
+- **Sticky volumes:** a TH3 record carries the *running* level on every row, so the
+  importer stores the decoded level per row (`row_levels[ch][pid][row]`) and then
+  walks the orders in play order with one sticky state per channel (`[u8; 3]`,
+  initial **15**): a cell gets `volume` only where the row's level differs from the
+  state, and the state then follows the level. Repeated levels and the untouched
+  initial 15 stay empty (a pattern holding one level carries one cell; a song with
+  no volume change carries none). `materialized[ch][pid]` makes a shared pattern
+  keep only what its **first** occurrence in play order needed — a later order
+  never injects a compensating volume for a different entry level, though its rows
+  still advance the carried state. The exporter rebuilds the repeated rows from the
+  state, so the bytes do not move; the only visible consequence is that a level
+  which only ever appears where the channel already holds it (typically 15) has no
+  cell left, so the exporter's rebuilt used-volume table drops that block and the
+  self-check reports a `Diff` there.
+- **Self-check + report:** `RoundTrip::{Identical, Normalized{bytes, blocks},
+  Diff{offset, field, in_file, reexport}, Unreproducible}` from re-exporting the
+  imported song; `Normalized` means the only differences are inside the
+  volume-table region (an info line), while `Diff` names the first offset
+  **outside** it. `ImportReport { summary, warnings, round_trip }` with `text()`
+  for the UI.
 - **UI:** File → **Import `.bin`…** → `FileKind::Bin` browser in `Open` mode
   (`ui/src/fs_browse.rs` title "Import TH3 .bin") → `OliTrackerApp::import_bin`
   (replaces the song like Open, `path = None`, undo cleared) → modal
   **report window** (`windows::menu::import_report`, `app.import_report`).
-- **Tests:** `core/tests/import_th3.rs` (11) + 3 app-level UI tests; 245
-  workspace tests green, build warning-free, `tools/calibrate.py` unchanged.
+- **Tests:** `core/tests/import_th3.rs` (17: adds a legacy-curve normalization
+  fixture, a colliding-block distinctness fixture, and 4 sticky-volume cases: no
+  volume change ⇒ every cell empty, a repeated volume written once, a change across
+  orders written at the change, a shared pattern keeping only its first play) + 3
+  app-level UI tests; 251 workspace tests green, build warning-free,
+  `tools/calibrate.py` unchanged.
 - **No unsaved-changes prompt:** the app has no dirty tracking, so File → Open
   and File → New already replace the song silently; the import matches that
   (and clears `path`, so the status line plus File → Save asking for a
