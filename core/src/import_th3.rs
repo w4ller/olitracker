@@ -53,9 +53,9 @@
 //!   rows from that state, so the round trip stays byte-exact, and a pattern
 //!   played twice keeps the volumes its first occurrence in play order needed
 //!   (no compensation for a different entry level). The used-volume **table** is
-//!   rebuilt from the cells, so a level that only ever appears where the channel
-//!   already holds it (typically the default 15) loses its block and the
-//!   self-check reports that difference.
+//!   rebuilt from the cells plus the level 15 the exporter always stores, so a
+//!   file whose leading rows repeat the default 15 keeps that block and those rows
+//!   keep reading 15 - never whatever level happens to sort first.
 //!
 //! Anything the format cannot express is defaulted and listed in
 //! [`ImportReport::warnings`]: names, author, rows-per-beat, effect columns,
@@ -1644,10 +1644,11 @@ fn csv(vals: &[u8]) -> String {
 /// Warn about table entries that no pattern record references.
 ///
 /// The exporter rebuilds every table from the cells it scans (and forces note 96
-/// and, for 0x04, volume 15), so a stored entry that no played row reaches - or a
-/// forced entry the file does not store - changes the header counts on re-export.
-/// This is an over-approximation of the scan (it reads every record, including
-/// rows past a break), so it never reports a false loss.
+/// and volume 15, which is why a table without them shows up here), so a stored
+/// entry that no played row reaches - or a forced entry the file does not store -
+/// changes the header counts on re-export. This is an over-approximation of the
+/// scan (it reads every record, including rows past a break), so it never reports
+/// a false loss.
 fn check_references(raw: &Raw, dec: &Decode, warnings: &mut Vec<String>) {
     let variant = raw.variant;
     let banner = format!("TH3 0x{variant:02X}");
@@ -1695,9 +1696,9 @@ fn check_references(raw: &Raw, dec: &Decode, warnings: &mut Vec<String>) {
 
     // Entries the exporter always emits.
     notes.insert(NOTE_PAUSE);
-    if variant == 0x04 {
-        volumes.insert(15);
-    } else if volumes.is_empty() {
+    if variant != 0x05 {
+        // Every variant with a volume table stores level 15, referenced or not
+        // (see `th3::scan`), so a table without it re-exports with one more block.
         volumes.insert(15);
     }
 

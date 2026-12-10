@@ -573,7 +573,10 @@ const LEGACY_NEAR_10: [u8; WAVE_VALUES] = [
 fn legacy_volume_curve_is_normalized_to_the_nearest_level() {
     let song = volume_song(&[10]);
     let mut bin = th3::export(&song).expect("export");
-    assert_eq!(bin[10], 1, "only level 10 is used, so a single volume block");
+    assert_eq!(
+        bin[10], 2,
+        "level 10 plus the always-stored level 15"
+    );
 
     // Replace the canonical row with the legacy curve that is closest to level 10.
     let vt = volume_table_offset(&bin);
@@ -620,7 +623,7 @@ fn colliding_volume_blocks_are_kept_distinct() {
     // the song: the second one takes the nearest free level.
     let song = volume_song(&[10, 14]);
     let mut bin = th3::export(&song).expect("export");
-    assert_eq!(bin[10], 2, "two distinct levels are used");
+    assert_eq!(bin[10], 3, "two played levels plus the always-stored 15");
 
     // Overwrite the level-14 block with the level-10 row so the two collide.
     let vt = volume_table_offset(&bin);
@@ -877,6 +880,91 @@ fn volume_only_starts_are_not_reported_where_the_file_says_it() {
         imported.report.infos.is_empty(),
         "channel 2 does not retrigger on a volume-only record: {:?}",
         imported.report.infos
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The default level is always stored: the rows before the first volume cell
+// repeat level 15, so the used-volume table must index that block (and a file
+// that does not store it is reported, never silently misread).
+// ---------------------------------------------------------------------------
+
+/// `(dataOffset, recordCount)` of channel `ch` pattern 0 in a 0x03 export, for the
+/// one-pattern-per-channel songs these tests build.
+fn pattern0_entry(bin: &[u8], ch: usize) -> (usize, usize) {
+    assert_eq!(bin[3], 0x03, "not a 0x03 file");
+    let orders = u16::from_be_bytes([bin[4], bin[5]]) as usize;
+    let tempo = u16::from_be_bytes([bin[12], bin[13]]) as usize;
+    let dir = 14 + tempo * 4 + orders * 4;
+    let base = dir + ch * 3;
+    (
+        u16::from_be_bytes([bin[base], bin[base + 1]]) as usize,
+        bin[base + 2] as usize,
+    )
+}
+
+#[test]
+fn the_default_level_is_always_stored() {
+    // Row 0 plays a note and writes no volume, so its record repeats level 15;
+    // row 8 drops to level 8.
+    let mut ch0 = Pattern::new(16);
+    put_note(&mut ch0, 0, 36, 0, None);
+    put_note(&mut ch0, 8, 40, 0, Some(8));
+    let song = volume_song_3ch(
+        vec![vec![ch0], vec![Pattern::new(16)], vec![Pattern::new(16)]],
+        vec![[0, 0, 0]],
+    );
+
+    let bin = th3::export(&song).expect("export");
+    // Two blocks, ascending: the played level 8 and the always-stored 15.
+    assert_eq!(bin[10], 2, "level 8 plus the forced level 15");
+    let vt = volume_table_offset(&bin);
+    assert_eq!(&bin[vt..vt + WAVE_VALUES], &VOLUME_TABLE[8][..]);
+    assert_eq!(
+        &bin[vt + WAVE_VALUES..vt + 2 * WAVE_VALUES],
+        &VOLUME_TABLE[15][..]
+    );
+
+    // Row 0's record indexes level 15, not whatever sorts first in the table.
+    let (data, records) = pattern0_entry(&bin, 0);
+    assert_eq!(records, 2, "row 0 and row 8 open a record each");
+    assert_eq!(bin[data], 0, "used notes are 36, 40, 96: note 36 is index 0");
+    assert_eq!(bin[data + 1], 0, "instrument 0");
+    assert_eq!(
+        bin[data + 2],
+        1,
+        "volume index 1 is level 15, not index 0 (level 8)"
+    );
+    assert_eq!(bin[data + 3], 7, "the row-0 record covers rows 0..8");
+
+    // The import keeps row 0 on the default and the round trip stays exact.
+    let imported = import_th3::import(&bin).expect("import");
+    let rows = &imported.song.patterns[0][0].rows;
+    assert_eq!(rows[0].volume, None, "level 15 is never written");
+    assert_eq!(rows[8].volume, Some(8));
+    assert_eq!(imported.report.round_trip, RoundTrip::Identical);
+    assert_eq!(th3::export(&imported.song).expect("re-export"), bin);
+
+    // A file that does not store level 15 at all (an older writer) cannot be
+    // reproduced: the block is added on export, so the self-check says so
+    // instead of reading a later level silently.
+    let mut legacy = bin.clone();
+    legacy[10] = 1;
+    legacy.truncate(legacy.len() - WAVE_VALUES);
+    let imported = import_th3::import(&legacy).expect("import legacy");
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("volume table does not store level(s) 15")),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert!(
+        !imported.report.round_trip.is_identical(),
+        "adding the missing block changes the bytes: {}",
+        imported.report.round_trip.describe()
     );
 }
 

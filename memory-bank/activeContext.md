@@ -569,10 +569,30 @@ routing was **not** the cause any more; the write itself was:
   keep only what its **first** occurrence in play order needed — a later order
   never injects a compensating volume for a different entry level, though its rows
   still advance the carried state. The exporter rebuilds the repeated rows from the
-  state, so the bytes do not move; the only visible consequence is that a level
-  which only ever appears where the channel already holds it (typically 15) has no
-  cell left, so the exporter's rebuilt used-volume table drops that block and the
-  self-check reports a `Diff` there.
+  state, so the bytes do not move. A level that only ever appears where the channel
+  already holds it has no cell left, but only 15 can sit in that position and the
+  exporter now always stores it (next bullet), so the rebuilt used-volume table is
+  complete and the self-check stays `Identical`.
+- **Volume-only record starts are reported, never guessed:** a wavetable record
+  always stores the running note as a frequency index, so "this row only changed
+  the volume" and "this row retriggers the note already playing" are the **same
+  bytes** — and both players clear the wave phase on a record start, so the row
+  really does retrigger. The importer keeps writing the note and fills
+  `ImportReport.infos`: one line per file, "N record start(s) change only the
+  volume; the wavetable players retrigger the note there", rendered by `text()`
+  after the self-check line. Infos never touch `warnings`, `has_warnings()` or the
+  round-trip verdict. Counted: 0x03 ch0–2 and 0x04 ch0/1, comparing consecutive
+  records of the same pattern (note and instrument index equal, decoded level
+  different), so a pattern's first record is never counted. 0x04 ch2 is exempt
+  (`0xFF` = continue, and `main_pcm_loop.asm` jumps before the trigger path), so a
+  volume-only record there imports with a volume and no note; 0x05 has no volume
+  byte.
+- **The exporter always stores level 15** (`th3::scan`, fixed): every record
+  repeats the running level, so the rows before the first volume cell read the
+  default 15 and must index its block. Forcing 15 only when the list was empty made
+  those rows read whatever level sorted first (silent level loss).
+  `check_references` mirrors the rule, so a file without the 15 block is reported
+  as a re-export `Diff` instead of being read back at a later level.
 - **Self-check + report:** `RoundTrip::{Identical, Normalized{bytes, blocks},
   Diff{offset, field, in_file, reexport}, Unreproducible}` from re-exporting the
   imported song; `Normalized` means the only differences are inside the
@@ -583,12 +603,13 @@ routing was **not** the cause any more; the write itself was:
   (`ui/src/fs_browse.rs` title "Import TH3 .bin") → `OliTrackerApp::import_bin`
   (replaces the song like Open, `path = None`, undo cleared) → modal
   **report window** (`windows::menu::import_report`, `app.import_report`).
-- **Tests:** `core/tests/import_th3.rs` (17: adds a legacy-curve normalization
-  fixture, a colliding-block distinctness fixture, and 4 sticky-volume cases: no
-  volume change ⇒ every cell empty, a repeated volume written once, a change across
-  orders written at the change, a shared pattern keeping only its first play) + 3
-  app-level UI tests; 251 workspace tests green, build warning-free,
-  `tools/calibrate.py` unchanged.
+- **Tests:** `core/tests/import_th3.rs` (20: a legacy-curve normalization fixture,
+  a colliding-block distinctness fixture, 4 sticky-volume cases, 2 volume-only
+  info-line cases (N>0 and N=0 including the ch2/0x05 exemptions) and a
+  default-level case: row 0 without a volume keeps level 15 in the bytes, and a
+  file whose table lacks the block is reported as a `Diff`) + 3 app-level UI tests;
+  254 workspace tests green, build warning-free, `tools/calibrate.py` unchanged
+  (775/622/938 @120).
 - **No unsaved-changes prompt:** the app has no dirty tracking, so File → Open
   and File → New already replace the song silently; the import matches that
   (and clears `path`, so the status line plus File → Save asking for a

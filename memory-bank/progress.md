@@ -576,8 +576,41 @@
         used-volume block). Workspace tests green (251, 1 ignored), build
         warning-free, `tools/calibrate.py` unchanged (775/622/938 @120).
 
-## In progress
+- [x] Volume-only record starts: report them on import, and always store level 15
+      in the export (two commits; no player, TH3 layout, schema or timing change).
+      - **Commit 1 — `core: report volume-only TH3 record starts on import`:** a
+        wavetable record stores the running note, so a volume-only row and a
+        same-note retrigger are the same bytes, and both players reset the wave
+        phase on a record start — the row *is* a retrigger, so the note stays in the
+        cell. `ImportReport` gained `infos: Vec<String>`: one line per file, "N
+        record start(s) change only the volume; the wavetable players retrigger the
+        note there", rendered by `text()` after the self-check line. Infos are not
+        warnings: `has_warnings()`, the UI verdict and the round-trip result ignore
+        them. Counted: 0x03 ch0-2 and 0x04 ch0/1, comparing consecutive records of
+        one pattern (note + instrument index equal, decoded level different), so a
+        pattern's first record is never counted. 0x04 ch2 is exempt (it stores
+        `0xFF` = continue and `main_pcm_loop.asm` jumps before the trigger path), and
+        0x05 has no volume byte. 2 new tests (N>0; N=0 across a fixture, 0x05 and a
+        ch2 volume-only record that imports with a volume and no note).
+      - **Commit 2 — `core: always store volume level 15 in the TH3 export`:**
+        `th3::scan` pushed 15 only when no cell wrote a volume, so a song whose
+        leading rows carry no volume cell exported them with `volIdx 0` — the first
+        level in the table, i.e. a silent level loss. `scan` now always includes 15
+        (as `scan_v04` already did, per `docs/TH3_FORMAT.md`), and
+        `check_references` mirrors it, so an old file without the block is reported
+        ("the volume table does not store level(s) 15, which the exporter adds")
+        instead of being read back at a later level. Regression test: row 0 without
+        a volume + row 8 at level 8 ⇒ 2 blocks `[8, 15]`, row 0's record indexes 1,
+        the import leaves row 0 empty and re-exports byte-identically; plus the
+        table-without-15 case (warning + `Diff`). Two synthetic `bin[10]`
+        expectations moved (1→2, 2→3) because those songs now store 15 too.
+        **No fixture, `.bin`, snapshot or calibration anchor changed** — every
+        committed fixture stores exactly one block (the level-15 ramp).
+      - 254 workspace tests green (1 ignored), build warning-free,
+        `tools/calibrate.py` unchanged (775/622/938 @120). `docs/UI_SPEC.md`,
+        `docs/TH3_FORMAT.md`, `memory-bank/` updated.
 
+## In progress
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
 - [ ] User smoke test of the UI audio preview (`cargo run -p olitracker-ui`).
 - [ ] User smoke test of the sample editor (import 8/16/24-bit + stereo WAV, drag

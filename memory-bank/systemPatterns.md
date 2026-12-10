@@ -33,8 +33,9 @@
   explicit-note and break rows always open a record).
 - Pattern directory stores physical record counts; offsets patched after the
   data pass, absolute from file start, big-endian everywhere.
-- Note 96 = pause/OFF is always in the used-notes list; volume 15 is always
-  in the used-volumes list.
+- Note 96 = pause/OFF is always in the used-notes list; volume 15 is always in
+  the used-volumes list, referenced or not (a record repeats the running level,
+  so the rows before the first volume cell index that block).
 - Mixer budget: 3 channels x 21 = 63 = 6-bit full scale. Never clip.
 
 ## Timing patterns

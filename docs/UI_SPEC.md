@@ -419,12 +419,12 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   mode (covered by `core/tests/import_th3.rs`, including the committed
   fixtures). A legacy volume curve is the one tolerated normalization: the table
   is rewritten to the canonical rows, so the difference is confined to the
-  volume-table region and reported as `RoundTrip::Normalized`. The one consequence
-  of the sticky volumes: the exporter rebuilds the **used-volume table** from the
-  cells, so a level that only ever appears where the channel already holds it
-  (typically the default 15, or a level a shared pattern is entered with) has no
-  cell left and loses its table block — that difference shows up in the header
-  count and is reported as a `Diff`, never silently.
+  volume-table region and reported as `RoundTrip::Normalized`. The exporter
+  rebuilds the **used-volume table** from the cells in play order plus the level
+  15 it always stores, referenced or not: the rows before the first volume cell
+  repeat that block, so they can never read a level that merely sorts first (a
+  file that does not store 15 at all cannot be reproduced and is reported as a
+  `Diff`, never silently misread).
 - **Not copied from Furnace:** no auto-detection of other tracker formats and no
   "import as new module" tab — there is exactly one importable format.
 

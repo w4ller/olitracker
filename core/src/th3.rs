@@ -131,8 +131,9 @@ struct TempoEvent {
     samples_per_row: u16,
 }
 
-/// Collects used notes (always including 96 = pause), volumes and wavetable
-/// instruments, sorted ascending, mirroring the exporter scan phase.
+/// Collects used notes (always including 96 = pause), volumes (always including
+/// 15) and wavetable instruments, sorted ascending, mirroring the exporter scan
+/// phase.
 fn scan(song: &Song) -> (Vec<u8>, Vec<u8>, Vec<usize>) {
     let mut notes: Vec<u8> = Vec::new();
     let mut vols: Vec<u8> = Vec::new();
@@ -167,7 +168,11 @@ fn scan(song: &Song) -> (Vec<u8>, Vec<u8>, Vec<usize>) {
     if !notes.contains(&NOTE_PAUSE) {
         notes.push(NOTE_PAUSE);
     }
-    if vols.is_empty() {
+    // Level 15 is stored even when no cell writes it. A record repeats the running
+    // level, so the rows before the first volume cell carry the default 15 and
+    // must index its block; pushing it only when the list was empty made those
+    // rows read whatever level happened to sort first (docs/TH3_FORMAT.md).
+    if !vols.contains(&15) {
         vols.push(15);
     }
     notes.sort_unstable();

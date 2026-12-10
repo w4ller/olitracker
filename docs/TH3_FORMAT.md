@@ -13,8 +13,11 @@ same song data.
   whole byte, not semver: new layouts require a new ID, never a modification.
 - Notes: 0..=95 semitones, 96 = pause/OFF. Note 96 must always be present in
   the used-notes list (the exporters force it).
-- Volumes: 0..=15 (Furnace volume `>> 4`). The used-volumes list is never
-  empty (volume 15 is forced).
+- Volumes: 0..=15 (Furnace volume `>> 4`). The used-volumes list always contains
+  15, referenced or not: every record repeats the running level, so the rows
+  before the first volume cell read the default 15 and must index its block
+  (writers that only stored 15 when no other level existed made those rows read
+  the first level in the table instead).
 - The players do NOT validate magic/version at runtime: correctness of the
   pairing bin/player is the producer's responsibility.
 
