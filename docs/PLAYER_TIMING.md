@@ -20,7 +20,7 @@ families live in `Timing` and must never be conflated:
 | Variant | `tick_cycles` (PCM) | `tick_cycles_wave` | `NextRow` min / mean / worst |
 |---------|--------------------|--------------------|------------------------------|
 | 0x03 | 160 | 160 | 79 / 303.5 / 518 |
-| 0x04 | 200 | 200 | 81 / 384 / 647 |
+| 0x04 | 200 | 200 | 81 / 390.5 / 653 |
 | 0x05 | 130 | 130 | 79 / 177 / 275 |
 
 `tick_cycles` is the steady-state MainLoop iteration (one DAC write). For 0x04
@@ -146,7 +146,7 @@ the zero-order-hold models) - and it never feeds `samples_per_row`.
 | Variant | min | mean | worst | paths |
 |---------|-----|------|-------|-------|
 | 0x03 | 79 | 303.5 | 518 | 54 |
-| 0x04 | 81 | 384 | 647 | 48 |
+| 0x04 | 81 | 390.5 | 653 | 108 |
 | 0x05 | 79 | 177 | 275 | 16 |
 
 For 0x03 the volume-only decode path (`oliv3_volOnlyN`: bit 7 of the volume
@@ -163,6 +163,16 @@ costs:
 The `BMI` on the full-record path costs 3 cycles, so the path-weighted mean
 moves 294 -> **303.5** and the worst case 509 -> **518**; the minimum (all
 three channels merely holding their RLE run) stays **79**.
+
+0x04 (`main_pcm_loop.asm`, channels 0/1 only - channel 2 is PCM and untouched)
+uses the same per-channel path: full **155**, volume-only **89**, delta **66**.
+Its enumeration grows from 48 to **108** paths, mean 384 -> **390.5**, worst
+647 -> **653**, minimum 81 unchanged.
+
+0x06 (`main_pcm_loop_fx06.asm`) is not an export target and its `NextRow` is too
+branchy for `--entry` (path explosion, pre-existing), so its two paths are
+priced directly: full **301**, volume-only **159**, delta **142** per channel.
+`oliv3_ProcessTick` is untouched: 216 paths, 311..314 cycles (section 9).
 
 ## 6. 0x04 `main_pcm_loop.asm` - PCM vs wavetable clocks (both 200)
 

@@ -74,13 +74,13 @@ impl Timing {
                 tick_tuning: 1.0, overhead_tuning: 1.0,
             },
             // main_pcm_loop.asm (2ch + 1 PCM): MainLoop (PCM) 200, MainLoopWave 200,
-            // NextRow 81..647 cyc. Both loops measure 200 cycles: the wave loop
+            // NextRow 81..653 cyc. Both loops measure 200 cycles: the wave loop
             // NOP-pads +40 so its channel-2 block matches the PCM one (the asm's
             // "Padding 40 cicli ... C_LOOP = 200").
             Target::Th3V04 => Timing {
                 c_loop: 200.0, overhead: 427.0, tempo_comp: 1.0, use_floor: true,
                 tick_cycles: 200.0, tick_cycles_wave: 200.0,
-                row_overhead_cycles: 384.0, row_overhead_worst_cycles: 647.0,
+                row_overhead_cycles: 390.5, row_overhead_worst_cycles: 653.0,
                 tick_tuning: 1.0, overhead_tuning: 1.0,
             },
             // main_simple.asm (3ch simple): MainLoop 130 cyc, NextRow 79..275 cyc.

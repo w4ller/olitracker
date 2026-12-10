@@ -99,8 +99,8 @@ fn timing_constants_match_measurements() {
     // "align to C_LOOP = 200"). Channel-2 mode still selects via `tick_cycles_for`.
     assert_eq!(v04.tick_cycles_for(true), TICK_V04_PCM);
     assert_eq!(v04.tick_cycles_for(false), TICK_V04_WAVE);
-    assert_eq!(v04.row_overhead_cycles, 384.0); // NextRow mean, 48 paths
-    assert_eq!(v04.row_overhead_worst_cycles, 647.0);
+    assert_eq!(v04.row_overhead_cycles, 390.5); // NextRow mean, 108 paths (fade BMI splits)
+    assert_eq!(v04.row_overhead_worst_cycles, 653.0);
 
     let v05 = Timing::for_target(Target::Th3V05);
     assert_eq!(v05.tick_cycles, TICK_V05);
@@ -157,11 +157,11 @@ fn effective_player_bpm_from_bin_spr() {
     // exact samples-per-row stored in the bin. At a requested 120 BPM the FROZEN
     // formula yields:
     //   0x03: spr 775, tick 160, over 303.5 -> 120.67 BPM
-    //   0x04: spr 622, tick 200, over 384 -> 120.21 BPM
+    //   0x04: spr 622, tick 200, over 390.5 -> 120.20 BPM
     //   0x05: spr 938, tick 130, over 177 -> 122.83 BPM
     let cases = [
         (Target::Th3V03, 120.6724),
-        (Target::Th3V04, 120.2077),
+        (Target::Th3V04, 120.2015),
         (Target::Th3V05, 122.8332),
     ];
     for (target, expected) in cases {
