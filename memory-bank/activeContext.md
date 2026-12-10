@@ -807,3 +807,31 @@ The machine has rustc/cargo **1.75.0** (no rustup); both crates declare
   idea is dropped.
 
 
+
+## TH3 0x03 volume-only flag (frozen 2026-10-12)
+
+Root 2 (asm) and root 3 (furnace) were touched for this feature on explicit
+user instruction; the "read-only" note above is the default mode, not a
+blanket rule.
+
+- **Rule:** bit 7 of the 4-byte record's `volIdx` byte = volume-only. The
+  player re-points `volBase` only, keeping wavetable/frequency/phase. The
+  exporter sets it on fade rows (volume, no note/instrument) and carries it
+  across the following hold rows so the fade + hold is one RLE run. An explicit
+  note (even the same one) clears it and retriggers.
+- **No variant bump:** `volIdx` is 4 bits; songs without fade rows are
+  byte-identical and every existing fixture still round-trips.
+- **Where:** `core/src/th3.rs` (emit), `core/src/import_th3.rs` (decode: import
+  the volume with no note/instrument, count it in `infos`, and keep an explicit
+  volume cell on a flagged record even when the level is unchanged so the
+  record boundary survives a re-export), `core/src/engine.rs` (already correct:
+  phase resets only on a note cell). Tests: `core/tests/volume_only.rs`;
+  fixtures in `core/tests/fixtures/` (copy of `olitracker3v_asm/tests/fixtures`).
+- **Measured cycles:** 0x03 `oliv3_NextRow` min 79 / mean 303.5 / worst 518
+  (54 paths); per channel full 155 / fade 89 / delta 66. 0x04 min 81 / mean
+  390.5 / worst 653 (108 paths). 0x06 full 301 / fade 159 per channel;
+  `oliv3_ProcessTick` unchanged at 311..314.
+- **Tempo:** the overhead recalibration moves a 120 BPM row by +9.5 cycles =
+  +76 ppm (Legacy anchors stay frozen at 775/622/938). The earlier "Exact mode
+  ~3 % low" note was wrong: Exact is ~0.045 % low at 120 BPM from integer
+  `spr` rounding.
