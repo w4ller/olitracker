@@ -76,23 +76,28 @@ pub struct VariantCycles {{
     pub row_overhead_worst_cycles: f64,
 }}
 
+// Per-variant measured constants. Order and names match `VARIANTS` below.
+{variant_consts}
+
 impl VariantCycles {{
     pub fn for_target(target: Target) -> Self {{
         match target {{
-{variants}
+            Target::Th3V03 => V03,
+            Target::Th3V04 => V04,
+            Target::Th3V05 => V05,
         }}
     }}
 }}
 '''
 
-VARIANT_TMPL = '''            // {lst}: {pcm} {tick} cyc, {wave} {wave_tick} cyc, \
-NextRow mean {mean} worst {worst} cyc.
-            Target::{target} => VariantCycles {{
-                tick_cycles: {tick}.0,
-                tick_cycles_wave: {wave_tick}.0,
-                row_overhead_cycles: {mean},
-                row_overhead_worst_cycles: {worst}.0,
-            }},'''
+VARIANT_TMPL = '''/// Measured cycles for {target} ({lst}: {pcm} {tick} cyc, {wave} {wave_tick} cyc,
+/// NextRow mean {mean} worst {worst} cyc).
+pub const {cname}: VariantCycles = VariantCycles {{
+    tick_cycles: {tick}.0,
+    tick_cycles_wave: {wave_tick}.0,
+    row_overhead_cycles: {mean},
+    row_overhead_worst_cycles: {worst}.0,
+}};'''
 
 
 def _run(lst, *args):
@@ -155,15 +160,15 @@ def measure_variant(v):
 
 def generate():
     commit = asm_commit()
-    arms = []
+    blocks = []
     for v in VARIANTS:
         tick, wave_tick, mean, worst = measure_variant(v)
-        arms.append(VARIANT_TMPL.format(
+        blocks.append(VARIANT_TMPL.format(
             lst=v["lst"], pcm=v["pcm"], tick=tick, wave=v["wave"],
             wave_tick=wave_tick, mean="%.1f" % mean, worst=worst,
-            target=v["target"],
+            target=v["target"], cname="V" + v["vid"][2:],
         ))
-    return HEADER.format(commit=commit, variants="\n".join(arms))
+    return HEADER.format(commit=commit, variant_consts="\n\n".join(blocks))
 
 
 def main():

@@ -71,40 +71,16 @@ impl Target {
     /// mirrors [`Target::channel_count`] today; a future 2-/4-channel variant
     /// would carry its own profile without changing the model shape.
     pub fn profile(self) -> TargetProfile {
-        let allowed_effects: &'static [u8] = &[EFFECT_BREAK, EFFECT_BPM];
-        match self {
-            // 0x03: 3 wavetable channels + volume + per-cell instruments.
-            Target::Th3V03 => TargetProfile {
-                channels: 3,
-                dac_bits: 6,
-                per_channel_max: WAVE_MAX,
-                supports_volume: true,
-                supports_instrument: true,
-                supports_effects: true,
-                allowed_effects,
-            },
-            // 0x04: 2 wavetable + 1 PCM channel; volume + per-cell instruments.
-            Target::Th3V04 => TargetProfile {
-                channels: 3,
-                dac_bits: 6,
-                per_channel_max: WAVE_MAX,
-                supports_volume: true,
-                supports_instrument: true,
-                supports_effects: true,
-                allowed_effects,
-            },
-            // 0x05: 3 wavetable channels, no volume column, one fixed instrument
-            // per channel (not selectable per cell). Break/BPM are still honored
-            // via the shared tempo table.
-            Target::Th3V05 => TargetProfile {
-                channels: 3,
-                dac_bits: 6,
-                per_channel_max: WAVE_MAX,
-                supports_volume: false,
-                supports_instrument: false,
-                supports_effects: true,
-                allowed_effects,
-            },
+        let vp = crate::variant::for_variant(self.variant_id())
+            .expect("every Target has a registered VariantProfile");
+        TargetProfile {
+            channels: vp.channels,
+            dac_bits: vp.dac_bits,
+            per_channel_max: vp.per_channel_max,
+            supports_volume: vp.supports_volume,
+            supports_instrument: vp.supports_instrument,
+            supports_effects: vp.supports_effects,
+            allowed_effects: vp.allowed_effects,
         }
     }
 }

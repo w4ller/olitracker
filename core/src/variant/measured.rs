@@ -30,30 +30,40 @@ pub struct VariantCycles {
     pub row_overhead_worst_cycles: f64,
 }
 
+// Per-variant measured constants. Order and names match `VARIANTS` below.
+/// Measured cycles for Th3V03 (main.lst: oliv3_MainLoop 160 cyc, oliv3_MainLoop 160 cyc,
+/// NextRow mean 303.5 worst 518 cyc).
+pub const V03: VariantCycles = VariantCycles {
+    tick_cycles: 160.0,
+    tick_cycles_wave: 160.0,
+    row_overhead_cycles: 303.5,
+    row_overhead_worst_cycles: 518.0,
+};
+
+/// Measured cycles for Th3V04 (main_pcm_loop.lst: oliv3_MainLoop 200 cyc, oliv3_MainLoopWave 200 cyc,
+/// NextRow mean 390.5 worst 653 cyc).
+pub const V04: VariantCycles = VariantCycles {
+    tick_cycles: 200.0,
+    tick_cycles_wave: 200.0,
+    row_overhead_cycles: 390.5,
+    row_overhead_worst_cycles: 653.0,
+};
+
+/// Measured cycles for Th3V05 (main_simple.lst: oliv3_MainLoop 130 cyc, oliv3_MainLoop 130 cyc,
+/// NextRow mean 177.0 worst 275 cyc).
+pub const V05: VariantCycles = VariantCycles {
+    tick_cycles: 130.0,
+    tick_cycles_wave: 130.0,
+    row_overhead_cycles: 177.0,
+    row_overhead_worst_cycles: 275.0,
+};
+
 impl VariantCycles {
     pub fn for_target(target: Target) -> Self {
         match target {
-            // main.lst: oliv3_MainLoop 160 cyc, oliv3_MainLoop 160 cyc, NextRow mean 303.5 worst 518 cyc.
-            Target::Th3V03 => VariantCycles {
-                tick_cycles: 160.0,
-                tick_cycles_wave: 160.0,
-                row_overhead_cycles: 303.5,
-                row_overhead_worst_cycles: 518.0,
-            },
-            // main_pcm_loop.lst: oliv3_MainLoop 200 cyc, oliv3_MainLoopWave 200 cyc, NextRow mean 390.5 worst 653 cyc.
-            Target::Th3V04 => VariantCycles {
-                tick_cycles: 200.0,
-                tick_cycles_wave: 200.0,
-                row_overhead_cycles: 390.5,
-                row_overhead_worst_cycles: 653.0,
-            },
-            // main_simple.lst: oliv3_MainLoop 130 cyc, oliv3_MainLoop 130 cyc, NextRow mean 177.0 worst 275 cyc.
-            Target::Th3V05 => VariantCycles {
-                tick_cycles: 130.0,
-                tick_cycles_wave: 130.0,
-                row_overhead_cycles: 177.0,
-                row_overhead_worst_cycles: 275.0,
-            },
+            Target::Th3V03 => V03,
+            Target::Th3V04 => V04,
+            Target::Th3V05 => V05,
         }
     }
 }

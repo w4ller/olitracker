@@ -5,7 +5,94 @@
 //! The FROZEN exporter inputs (`c_loop`, `overhead`, `tempo_comp`, `use_floor`)
 //! are deliberately kept hand-written in `engine.rs::Timing::for_target` so the
 //! exported TH3 bytes stay identical.
+//!
+//! [`VariantProfile`] is the single source of truth for a variant: its
+//! capabilities (channels, DAC bits, which columns/effects it supports) plus the
+//! measured [`VariantCycles`]. The public [`crate::song::TargetProfile`] is a
+//! derived view over it, so adding a variant only means adding a registry entry
+//! here (and its measured constants in `measured.rs`).
 
 mod measured;
 
 pub use measured::{VariantCycles, ASM_COMMIT};
+
+use crate::song::{EFFECT_BREAK, EFFECT_BPM};
+
+/// Full description of a TH3 variant: capability flags plus measured cycles.
+///
+/// This is the authoritative data source. [`crate::song::Target::profile`]
+/// derives its public [`crate::song::TargetProfile`] from this struct so the
+/// editor/exporter API is unchanged. All fields are `Copy`; the whole registry
+/// is a `const`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VariantProfile {
+    /// Total DAC channels (wavetable + PCM).
+    pub channels: usize,
+    /// DAC resolution in bits (6 for the Thomson DAC).
+    pub dac_bits: u8,
+    /// Maximum amplitude step per channel ([`crate::song::WAVE_MAX`] = 21).
+    pub per_channel_max: u8,
+    /// Whether a per-cell volume column can be set.
+    pub supports_volume: bool,
+    /// Whether an instrument can be selected per cell (0x05 fixes one per
+    /// channel instead).
+    pub supports_instrument: bool,
+    /// Whether effect columns are honored at all (break / BPM).
+    pub supports_effects: bool,
+    /// Effect IDs the exporter understands for this target.
+    pub allowed_effects: &'static [u8],
+    /// Measured cycle constants (tick clock, wave clock, NextRow cost).
+    pub cycles: VariantCycles,
+}
+
+/// All known variant profiles, indexed by variant ID (0x03, 0x04, 0x05).
+///
+/// Add a new variant here plus its constants in `measured.rs` (regenerate with
+/// `tools/gen_profiles.py`); nothing else needs to change to expose it.
+pub const VARIANTS_PROFILE: [VariantProfile; 3] = [
+    // 0x03: 3 wavetable channels + volume + per-cell instruments.
+    VariantProfile {
+        channels: 3,
+        dac_bits: 6,
+        per_channel_max: crate::song::WAVE_MAX,
+        supports_volume: true,
+        supports_instrument: true,
+        supports_effects: true,
+        allowed_effects: &[EFFECT_BREAK, EFFECT_BPM],
+        cycles: measured::V03,
+    },
+    // 0x04: 2 wavetable + 1 PCM channel; volume + per-cell instruments.
+    VariantProfile {
+        channels: 3,
+        dac_bits: 6,
+        per_channel_max: crate::song::WAVE_MAX,
+        supports_volume: true,
+        supports_instrument: true,
+        supports_effects: true,
+        allowed_effects: &[EFFECT_BREAK, EFFECT_BPM],
+        cycles: measured::V04,
+    },
+    // 0x05: 3 wavetable channels, no volume column, one fixed instrument per
+    // channel (not selectable per cell). Break/BPM are still honored via the
+    // shared tempo table.
+    VariantProfile {
+        channels: 3,
+        dac_bits: 6,
+        per_channel_max: crate::song::WAVE_MAX,
+        supports_volume: false,
+        supports_instrument: false,
+        supports_effects: true,
+        allowed_effects: &[EFFECT_BREAK, EFFECT_BPM],
+        cycles: measured::V05,
+    },
+];
+
+/// Look up the [`VariantProfile`] for a variant ID, if it is known.
+pub fn for_variant(variant: u8) -> Option<&'static VariantProfile> {
+    match variant {
+        0x03 => Some(&VARIANTS_PROFILE[0]),
+        0x04 => Some(&VARIANTS_PROFILE[1]),
+        0x05 => Some(&VARIANTS_PROFILE[2]),
+        _ => None,
+    }
+}
