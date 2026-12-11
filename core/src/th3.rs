@@ -607,6 +607,7 @@ fn encode_pattern_v04(
     let mut cur_ins: usize = 0;
     let mut cur_sample: usize = 0;
     let mut cur_vol: u8 = 15;
+    let mut prev_volume_only: bool = false;   // carry the volume-only flag across hold rows
     let note_pos = |n: u8| used_notes.iter().position(|&x| x == n).unwrap_or(0);
     let vol_pos = |v: u8| used_volumes.iter().position(|&x| x == v).unwrap_or(0);
 
@@ -632,9 +633,26 @@ fn encode_pattern_v04(
             if let Some(v) = cell.volume {
                 cur_vol = v.min(15);
             }
+
+            // A volume change without note/instrument on a sounding note is a
+            // "fade" row: OR bit 7 into the volume index so the player
+            // re-points the volume table base without retriggering. The flag
+            // is carried on following hold rows so the whole fade merges into
+            // one volume-only record. An explicit note (even the same one)
+            // always clears it. Channel 2 (PCM) is never flagged.
+            let explicit_note = cell.note.is_some();
+            let explicit_ins = cell.instrument.is_some();
+            let has_volume = cell.volume.is_some();
+            let note_active = cur_note != NOTE_PAUSE;
+            let volume_only = note_active
+                && !explicit_note
+                && !explicit_ins
+                && (has_volume || prev_volume_only);
+            prev_volume_only = volume_only;
+
             pd.rows[base] = note_pos(cur_note) as u8;
             pd.rows[base + 1] = cur_ins as u8;
-            pd.rows[base + 2] = vol_pos(cur_vol) as u8;
+            pd.rows[base + 2] = vol_pos(cur_vol) as u8 | if volume_only { 0x80 } else { 0 };
             pd.rows[base + 3] = 0;
         } else {
             // Channel 2 (PCM/wavetable). Note byte is per row (no note inheritance).
