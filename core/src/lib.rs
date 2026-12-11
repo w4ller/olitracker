@@ -21,5 +21,6 @@ pub mod sample_edit;
 pub mod save;
 pub mod song;
 pub mod th3;
+pub mod variant;
 pub mod volume;
 pub mod wav;

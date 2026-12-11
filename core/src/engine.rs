@@ -13,6 +13,7 @@ use crate::freq;
 use crate::song::{
     quantize_wavetable, resolved_sample_data, Song, Target, TempoMode, NOTE_PAUSE, WAVE_LEN,
 };
+use crate::variant::VariantCycles;
 use crate::volume::VOLUME_TABLE;
 
 /// Per-variant timing profile. Two independent cycle numbers live here and must
@@ -65,31 +66,26 @@ pub struct Timing {
 
 impl Timing {
     pub fn for_target(target: Target) -> Self {
-        match target {
-            // main.asm (3ch full): MainLoop 160 cyc, NextRow 79..518 cyc.
-            Target::Th3V03 => Timing {
-                c_loop: 127.0, overhead: 382.0, tempo_comp: 0.79, use_floor: false,
-                tick_cycles: 160.0, tick_cycles_wave: 160.0,
-                row_overhead_cycles: 303.5, row_overhead_worst_cycles: 518.0,
-                tick_tuning: 1.0, overhead_tuning: 1.0,
-            },
-            // main_pcm_loop.asm (2ch + 1 PCM): MainLoop (PCM) 200, MainLoopWave 200,
-            // NextRow 81..653 cyc. Both loops measure 200 cycles: the wave loop
-            // NOP-pads +40 so its channel-2 block matches the PCM one (the asm's
-            // "Padding 40 cicli ... C_LOOP = 200").
-            Target::Th3V04 => Timing {
-                c_loop: 200.0, overhead: 427.0, tempo_comp: 1.0, use_floor: true,
-                tick_cycles: 200.0, tick_cycles_wave: 200.0,
-                row_overhead_cycles: 390.5, row_overhead_worst_cycles: 653.0,
-                tick_tuning: 1.0, overhead_tuning: 1.0,
-            },
-            // main_simple.asm (3ch simple): MainLoop 130 cyc, NextRow 79..275 cyc.
-            Target::Th3V05 => Timing {
-                c_loop: 105.0, overhead: 300.0, tempo_comp: 0.79, use_floor: false,
-                tick_cycles: 130.0, tick_cycles_wave: 130.0,
-                row_overhead_cycles: 177.0, row_overhead_worst_cycles: 275.0,
-                tick_tuning: 1.0, overhead_tuning: 1.0,
-            },
+        // Measured constants (tick clock + NextRow cost) come from the generated
+        // `variant::measured` module. Regenerate with `tools/gen_profiles.py`;
+        // `--check` fails CI when the asm listings drift.
+        let m = VariantCycles::for_target(target);
+
+        // FROZEN exporter inputs, hand-written on purpose so the TH3 export
+        // bytes stay identical. Never derive these from the measured values.
+        let (c_loop, overhead, tempo_comp, use_floor) = match target {
+            Target::Th3V03 => (127.0, 382.0, 0.79, false),
+            Target::Th3V04 => (200.0, 427.0, 1.0, true),
+            Target::Th3V05 => (105.0, 300.0, 0.79, false),
+        };
+
+        Timing {
+            c_loop, overhead, tempo_comp, use_floor,
+            tick_cycles: m.tick_cycles,
+            tick_cycles_wave: m.tick_cycles_wave,
+            row_overhead_cycles: m.row_overhead_cycles,
+            row_overhead_worst_cycles: m.row_overhead_worst_cycles,
+            tick_tuning: 1.0, overhead_tuning: 1.0,
         }
     }
 
