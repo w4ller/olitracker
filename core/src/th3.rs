@@ -24,6 +24,13 @@ use crate::song::{
 use crate::variant::VariantProfile;
 use crate::volume::VOLUME_TABLE;
 
+/// Bit 7 of the 0x04 channel-2 sample byte: set means the byte is a wavetable
+/// instrument index (`WAVETABLE_MARKER | instrumentIndex`), clear means a PCM
+/// sample index. This lives in the *sample* byte and is a different concept from
+/// [`VariantProfile::volume_only_flag`] (the `0x80` bit of the *volume* byte),
+/// even though both are `0x80`; do not conflate them.
+const WAVETABLE_MARKER: u8 = 0x80;
+
 pub fn export(song: &Song) -> Result<Vec<u8>, String> {
     export_bytes(song)
 }
@@ -535,7 +542,7 @@ pub fn export_v03(song: &Song) -> Result<Vec<u8>, String> {
 
 /// Scan phase of the 0x04 exporter. Differences from the 0x03 [`scan`]:
 /// - Wavetable instruments are collected for all three channels (they can also
-///   be referenced from channel 2 via the `sampleIdx | 0x80` bit).
+///   be referenced from channel 2 via the `sampleIdx | WAVETABLE_MARKER` bit).
 /// - `Sample` instruments are collected only when used on channel 2 (the PCM
 ///   channel); every instrument carrying [`crate::song::InstrumentSource::Sample`] is a PCM
 ///   sample in this model.
@@ -592,7 +599,7 @@ fn scan_v04(song: &Song) -> (Vec<u8>, Vec<u8>, Vec<usize>, Vec<usize>) {
 
 /// Mirrors the encodePattern lambda of thomsonBin2ch1pcm.cpp. Channels 0/1 use
 /// the same `(noteIdx, insIdx, volIdx, repeat)` record as 0x03; channel 2 uses
-/// `(noteByte, sampleIdx | 0x80, volIdx, repeat)`:
+/// `(noteByte, sampleIdx | WAVETABLE_MARKER, volIdx, repeat)`:
 /// - `noteByte`: [`VariantProfile::ch2_pcm_note_off`] = OFF,
 ///   [`VariantProfile::ch2_pcm_note_inherit`] = inherit (RLE-able), else note index.
 /// - bit 7 of the sample byte set: the entry is a wavetable (index into the
@@ -691,7 +698,7 @@ fn encode_pattern_v04(
                 let i = i as usize;
                 if song.is_wavetable_instrument(i) {
                     if let Some(pos) = used_instruments.iter().position(|&x| x == i) {
-                        cur_sample = 0x80 | pos;
+                        cur_sample = WAVETABLE_MARKER as usize | pos;
                     }
                 } else if song.is_sample_instrument(i) {
                     if let Some(pos) = used_samples.iter().position(|&x| x == i) {
@@ -875,16 +882,18 @@ fn encode_pattern_v05(
     ch: usize,
     pidx: usize,
     used_notes: &[u8],
+    vp: &VariantProfile,
 ) -> PatternData {
     let pat = &song.patterns[ch][pidx];
     let len = song.pattern_length;
+    let stride = vp.record_stride;
     let mut pd = PatternData {
-        rows: vec![0; len * 2],
+        rows: vec![0; len * stride],
         break_flags: vec![false; len],
         explicit_rows: vec![false; len],
         physical_length: 0,
         new_id: 0,
-        stride: 2,
+        stride,
     };
     let mut cur_note: u8 = NOTE_PAUSE;
     let note_pos = |n: u8| used_notes.iter().position(|&x| x == n).unwrap_or(0);
@@ -900,7 +909,7 @@ fn encode_pattern_v05(
                 cur_note = n;
             }
         }
-        let base = row * 2;
+        let base = row * stride;
         pd.rows[base] = note_pos(cur_note) as u8;
         pd.rows[base + 1] = 0;
     }
@@ -914,10 +923,12 @@ pub fn export_v05(song: &Song) -> Result<Vec<u8>, String> {
         return Err("song target is not Th3V05".into());
     }
     let profile = song.target.profile();
+    let vp = crate::variant::for_variant(song.target.variant_id())
+        .expect("Th3V05 has a registered VariantProfile");
     let (notes, channel_ins) = scan_v05(song);
     let tempo = build_tempo_table(song);
     let bp = build_patterns(song, |ch, pidx| {
-        encode_pattern_v05(song, ch, pidx, &notes)
+        encode_pattern_v05(song, ch, pidx, &notes, vp)
     });
 
     let mut out: Vec<u8> = Vec::new();
@@ -930,6 +941,7 @@ pub fn export_v05(song: &Song) -> Result<Vec<u8>, String> {
     out.push(bp.pattern_count[2] as u8);
     out.push(notes.len() as u8);
     write16be(&mut out, tempo.len() as u16);
+    debug_assert_eq!(out.len(), vp.header_len, "0x05 header length mismatch");
 
     // Tempo table.
     for e in &tempo {
