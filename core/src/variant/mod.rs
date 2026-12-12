@@ -45,6 +45,32 @@ pub struct VariantProfile {
     pub supports_effects: bool,
     /// Effect IDs the exporter understands for this target.
     pub allowed_effects: &'static [u8],
+    /// Record width in bytes: 4 for 0x03/0x04 (note/sample/vol/repeat), 2 for
+    /// 0x05 (note/repeat).
+    pub record_stride: usize,
+    /// Fixed header length in bytes (0x03 = 14, 0x04 = 15, 0x05 = 12); the
+    /// tempo table starts right after it.
+    pub header_len: usize,
+    /// Bitmask of channels that OR [`VariantProfile::volume_only_flag`] into the
+    /// volume index on a note-less fade row (bit `i` set => channel `i`). 0x03:
+    /// all three channels; 0x04: the two wavetable channels only; 0x05: none.
+    pub volume_only_channels: u8,
+    /// Whether the note byte may be [`VariantProfile::note_inherit_sentinel`]
+    /// (`0xFF`) to inherit the running note (0x04 PCM channel). 0x03/0x05
+    /// inherit implicitly through RLE repeats instead.
+    pub note_inherit: bool,
+    /// Note-OFF sentinel byte (`0x60`, note index 96) written on a PCM/instrument
+    /// channel when the cell holds an explicit pause/off.
+    pub note_off_sentinel: u8,
+    /// Note-inherit sentinel byte (`0xFF`) used when
+    /// [`VariantProfile::note_inherit`] is set.
+    pub note_inherit_sentinel: u8,
+    /// Sample-directory loop-start sentinel (`0xFFFF`) meaning "one-shot / no
+    /// loop".
+    pub one_shot_sentinel: u16,
+    /// Bit OR'd into the volume index to mark a volume-only (no-retrigger) record
+    /// (`0x80`); see [`VariantProfile::volume_only_channels`].
+    pub volume_only_flag: u8,
     /// Measured cycle constants (tick clock, wave clock, NextRow cost).
     pub cycles: VariantCycles,
 }
@@ -65,6 +91,14 @@ pub const VARIANTS_PROFILE: [VariantProfile; 3] = [
         supports_instrument: true,
         supports_effects: true,
         allowed_effects: &[EFFECT_BREAK, EFFECT_BPM],
+        record_stride: 4,
+        header_len: 14,
+        volume_only_channels: 0b111,
+        note_inherit: false,
+        note_off_sentinel: 0x60,
+        note_inherit_sentinel: 0xFF,
+        one_shot_sentinel: 0xFFFF,
+        volume_only_flag: 0x80,
         cycles: measured::V03,
     },
     // 0x04: 2 wavetable + 1 PCM channel; volume + per-cell instruments.
@@ -78,6 +112,14 @@ pub const VARIANTS_PROFILE: [VariantProfile; 3] = [
         supports_instrument: true,
         supports_effects: true,
         allowed_effects: &[EFFECT_BREAK, EFFECT_BPM],
+        record_stride: 4,
+        header_len: 15,
+        volume_only_channels: 0b011,
+        note_inherit: true,
+        note_off_sentinel: 0x60,
+        note_inherit_sentinel: 0xFF,
+        one_shot_sentinel: 0xFFFF,
+        volume_only_flag: 0x80,
         cycles: measured::V04,
     },
     // 0x05: 3 wavetable channels, no volume column, one fixed instrument per
@@ -93,6 +135,14 @@ pub const VARIANTS_PROFILE: [VariantProfile; 3] = [
         supports_instrument: false,
         supports_effects: true,
         allowed_effects: &[EFFECT_BREAK, EFFECT_BPM],
+        record_stride: 2,
+        header_len: 12,
+        volume_only_channels: 0,
+        note_inherit: false,
+        note_off_sentinel: 0x60,
+        note_inherit_sentinel: 0xFF,
+        one_shot_sentinel: 0xFFFF,
+        volume_only_flag: 0x80,
         cycles: measured::V05,
     },
 ];

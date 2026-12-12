@@ -21,6 +21,7 @@ use crate::song::{
     quantize_wavetable, resolved_sample_data, Song, Target, EFFECT_BREAK, EFFECT_BPM,
     MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_MAX,
 };
+use crate::variant::VariantProfile;
 use crate::volume::VOLUME_TABLE;
 
 const RECORD_STRIDE: usize = 4;
@@ -244,6 +245,11 @@ struct PatternData {
 }
 
 /// Mirrors the encodePattern lambda of thomsonBin3ch.cpp.
+///
+/// `vp` supplies this variant's byte-layout facts (`record_stride`, the
+/// volume-only flag and the channels allowed to carry it). For 0x03 these equal
+/// the historical `RECORD_STRIDE` / `0x80` / all-channels values, so the emitted
+/// bytes are unchanged.
 fn encode_pattern(
     song: &Song,
     ch: usize,
@@ -251,16 +257,18 @@ fn encode_pattern(
     used_notes: &[u8],
     used_volumes: &[u8],
     used_instruments: &[usize],
+    vp: &VariantProfile,
 ) -> PatternData {
     let pat = &song.patterns[ch][pidx];
     let len = song.pattern_length;
+    let stride = vp.record_stride;
     let mut pd = PatternData {
-        rows: vec![0; len * RECORD_STRIDE],
+        rows: vec![0; len * stride],
         break_flags: vec![false; len],
         explicit_rows: vec![false; len],
         physical_length: 0,
         new_id: 0,
-        stride: RECORD_STRIDE,
+        stride,
     };
     let mut cur_note: u8 = NOTE_PAUSE;
     let mut cur_ins: usize = 0;
@@ -269,6 +277,8 @@ fn encode_pattern(
     // every following hold row so the whole fade merges into one flagged record;
     // an explicit note or instrument resets it.
     let mut prev_volume_only = false;
+    // Whether this channel may carry the volume-only flag (0x03: all channels).
+    let volume_only_ch = vp.volume_only_channels & (1 << ch) != 0;
     let note_pos = |n: u8| used_notes.iter().position(|&x| x == n).unwrap_or(0);
     let vol_pos = |v: u8| used_volumes.iter().position(|&x| x == v).unwrap_or(0);
 
@@ -297,7 +307,8 @@ fn encode_pattern(
         // following hold rows so the RLE run is not split into a retriggering
         // full record. Only a sounding note (not the pause) can fade.
         let note_active = cur_note != NOTE_PAUSE;
-        let volume_only = note_active
+        let volume_only = volume_only_ch
+            && note_active
             && !explicit_note
             && !explicit_ins
             && (has_volume || prev_volume_only);
@@ -305,10 +316,11 @@ fn encode_pattern(
         if cell.primary_effect().map(|e| e.kind) == Some(EFFECT_BREAK) {
             pd.break_flags[row] = true;
         }
-        let base = row * RECORD_STRIDE;
+        let base = row * stride;
         pd.rows[base] = note_pos(cur_note) as u8;
         pd.rows[base + 1] = cur_ins as u8;
-        pd.rows[base + 2] = vol_pos(cur_vol) as u8 | if volume_only { 0x80 } else { 0 };
+        pd.rows[base + 2] = vol_pos(cur_vol) as u8
+            | if volume_only { vp.volume_only_flag } else { 0 };
         pd.rows[base + 3] = 0;
     }
     pd
@@ -441,10 +453,12 @@ pub fn export_v03(song: &Song) -> Result<Vec<u8>, String> {
         return Err("song target is not Th3V03".into());
     }
     let profile = song.target.profile();
+    let vp = crate::variant::for_variant(song.target.variant_id())
+        .expect("Th3V03 has a registered VariantProfile");
     let (notes, volumes, instruments) = scan(song);
     let tempo = build_tempo_table(song);
     let bp = build_patterns(song, |ch, pidx| {
-        encode_pattern(song, ch, pidx, &notes, &volumes, &instruments)
+        encode_pattern(song, ch, pidx, &notes, &volumes, &instruments, vp)
     });
 
     let mut out: Vec<u8> = Vec::new();
@@ -459,6 +473,7 @@ pub fn export_v03(song: &Song) -> Result<Vec<u8>, String> {
     out.push(volumes.len() as u8);
     out.push(instruments.len() as u8);
     write16be(&mut out, tempo.len() as u16);
+    debug_assert_eq!(out.len(), vp.header_len, "0x03 header length mismatch");
 
     // Tempo table.
     for e in &tempo {
