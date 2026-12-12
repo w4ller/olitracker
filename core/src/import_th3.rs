@@ -83,12 +83,6 @@ use crate::volume::{VOLUME_TABLE, WAVE_VALUES};
 fn profile(variant: u8) -> &'static VariantProfile {
     for_variant(variant).expect("parse() rejects unknown TH3 variants")
 }
-/// `0xFF` in a 0x04 channel-2 record means "no note" (inherit / RLE-able).
-const NOTE_INHERIT: u8 = 0xFF;
-/// `0x60` in a 0x04 channel-2 record means note off (pause).
-const NOTE_OFF_CH2: u8 = 0x60;
-/// Directory sentinel for "one-shot sample, no loop".
-const NO_LOOP: u16 = 0xFFFF;
 /// Hard cap on the imported pattern length. `playLength` is a u8 (<= 255) and
 /// `repeat` bytes can cover far more rows than that in a corrupt file, so the
 /// reconstruction stops here instead of allocating an unbounded pattern.
@@ -597,7 +591,7 @@ fn parse(bin: &[u8]) -> Result<Raw, String> {
 
     // ---- 7. 0x04 PCM increment table (regenerated on export) ----
     let mut pcm_incs: Vec<u32> = Vec::new();
-    if variant == 0x04 {
+    if vp.ch2_pcm_flags {
         let region = cur.pos;
         for _ in 0..note_count {
             let lo = cur.u16be("PCM increment table")? as u32;
@@ -621,7 +615,7 @@ fn parse(bin: &[u8]) -> Result<Raw, String> {
     // ---- 9. 0x04 sample directory + data block ----
     let mut samples = Vec::new();
     let trailing;
-    if variant == 0x04 && sample_count > 0 {
+    if vp.ch2_pcm_flags && sample_count > 0 {
         let region = cur.pos;
         let mut entries = Vec::with_capacity(sample_count);
         for _ in 0..sample_count {
@@ -645,7 +639,7 @@ fn parse(bin: &[u8]) -> Result<Raw, String> {
             used_end = used_end.max(end);
             samples.push(RawSample {
                 data: block[offset..end].to_vec(),
-                loop_start: if loop_start == NO_LOOP {
+                loop_start: if loop_start == vp.one_shot_sentinel {
                     None
                 } else {
                     Some(loop_start)
@@ -678,7 +672,7 @@ fn parse(bin: &[u8]) -> Result<Raw, String> {
 /// Per-section decoders: map a stored byte back to a model value, warning once
 /// per out-of-range index.
 struct Decode {
-    variant: u8,
+    vp: &'static VariantProfile,
     /// Note value per used-notes index.
     notes: Vec<u8>,
     /// Volume level per used-volumes index.
@@ -737,7 +731,7 @@ impl Decode {
         if self.wave_count + self.sample_count == 0 {
             return None;
         }
-        let ch2 = self.variant == 0x04 && ch == 2;
+        let ch2 = self.vp.ch2_pcm_flags && ch == 2;
         let from_sample = ch2 && byte & 0x80 == 0;
         let pos = if ch2 && !from_sample {
             (byte & 0x7F) as usize
@@ -754,7 +748,7 @@ impl Decode {
         if self.warned_instruments.insert(byte) {
             w.push(format!(
                 "TH3 0x{:02X} channel {ch}: instrument byte 0x{byte:02X} is out of range ({} wavetable(s), {} sample(s)); the cell is left empty",
-                self.variant, self.wave_count, self.sample_count
+                self.vp.variant_id, self.wave_count, self.sample_count
             ));
         }
         None
@@ -806,7 +800,7 @@ fn build(
 
     // -- byte -> model value tables -----------------------------------------
     let mut dec = Decode {
-        variant,
+        vp,
         notes: Vec::new(),
         volumes: Vec::new(),
         wave_count: raw.wave_blocks.len(),
@@ -903,13 +897,14 @@ fn build(
                     let (note, instrument) = if rec.vol_only {
                         (None, None)
                     } else {
-                        let note = match (variant, ch) {
-                            (0x04, 2) => match rec.note {
-                                NOTE_INHERIT => None,
-                                NOTE_OFF_CH2 => Some(NOTE_PAUSE),
+                        let note = if vp.ch2_pcm_flags && ch == 2 {
+                            match rec.note {
+                                b if b == vp.ch2_pcm_note_inherit => None,
+                                b if b == vp.ch2_pcm_note_off => Some(NOTE_PAUSE),
                                 idx => dec.note(idx, warnings),
-                            },
-                            _ => dec.note(rec.note, warnings),
+                            }
+                        } else {
+                            dec.note(rec.note, warnings)
                         };
                         let instrument = if variant == 0x05 {
                             None
@@ -937,7 +932,7 @@ fn build(
                 }
                 row = row.saturating_add(span);
             }
-            if ch == 2 && variant == 0x04 {
+            if ch == 2 && vp.ch2_pcm_flags {
                 ch2_bytes.push(triples);
             }
             let played = raw
@@ -1008,7 +1003,7 @@ fn build(
     let mut volume_only = 0usize;
     if vp.supports_volume {
         for ch in 0..3 {
-            if variant == 0x04 && ch == 2 {
+            if vp.ch2_pcm_flags && ch == 2 {
                 continue;
             }
             for rp in &raw.patterns[ch] {
@@ -1087,13 +1082,13 @@ fn build(
     // "inherit" (no cell), so a boundary the note rule cannot explain can only
     // exist because that cell carried an effect, i.e. a break. Rebuilding it keeps
     // the record layout byte-identical.
-    if variant == 0x04 {
+    if vp.ch2_pcm_flags {
         for (pi, triples) in ch2_bytes.iter().enumerate() {
             let starts = &record_starts[2][pi];
             let mut run = 0usize;
             for r in 1..triples.len() {
                 let same = triples[r] == triples[run];
-                let explained = !same || triples[r].0 != NOTE_INHERIT;
+                let explained = !same || triples[r].0 != vp.ch2_pcm_note_inherit;
                 if explained {
                     run = r;
                 } else if starts.binary_search(&r).is_ok() {
@@ -1688,6 +1683,7 @@ fn csv(vals: &[u8]) -> String {
 /// a false loss.
 fn check_references(raw: &Raw, dec: &Decode, warnings: &mut Vec<String>) {
     let variant = raw.variant;
+    let vp = profile(variant);
     let banner = format!("TH3 0x{variant:02X}");
     let mut notes: BTreeSet<u8> = BTreeSet::new();
     let mut volumes: BTreeSet<u8> = BTreeSet::new();
@@ -1697,16 +1693,17 @@ fn check_references(raw: &Raw, dec: &Decode, warnings: &mut Vec<String>) {
     for (ch, pats) in raw.patterns.iter().enumerate() {
         for rp in pats {
             for rec in &rp.records {
-                let note_idx = match (variant, ch) {
-                    (0x04, 2) => match rec.note {
-                        NOTE_INHERIT => continue,
-                        NOTE_OFF_CH2 => {
+                let note_idx = if vp.ch2_pcm_flags && ch == 2 {
+                    match rec.note {
+                        b if b == vp.ch2_pcm_note_inherit => continue,
+                        b if b == vp.ch2_pcm_note_off => {
                             notes.insert(NOTE_PAUSE);
                             continue;
                         }
                         idx => idx,
-                    },
-                    _ => rec.note,
+                    }
+                } else {
+                    rec.note
                 };
                 if let Some(&n) = dec.notes.get(note_idx as usize) {
                     notes.insert(n);
@@ -1717,10 +1714,10 @@ fn check_references(raw: &Raw, dec: &Decode, warnings: &mut Vec<String>) {
                 if let Some(&v) = dec.volumes.get(rec.vol as usize) {
                     volumes.insert(v);
                 }
-                if variant == 0x04 && ch == 2 && rec.ins & 0x80 == 0 {
+                if vp.ch2_pcm_flags && ch == 2 && rec.ins & 0x80 == 0 {
                     samples.insert(rec.ins);
                 } else {
-                    let pos = if variant == 0x04 && ch == 2 {
+                    let pos = if vp.ch2_pcm_flags && ch == 2 {
                         rec.ins & 0x7F
                     } else {
                         rec.ins
