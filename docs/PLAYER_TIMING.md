@@ -169,7 +169,8 @@ uses the same per-channel path: full **155**, volume-only **89**, delta **66**.
 Its enumeration grows from 48 to **108** paths, mean 384 -> **390.5**, worst
 647 -> **653**, minimum 81 unchanged.
 
-0x06 (`main_pcm_loop_fx06.asm`) is not an export target and its `NextRow` is too
+0x06 (`main_pcm_loop_fx06.asm`, experimental — see `docs/TH3_FORMAT.md`) is not
+an export target and its `NextRow` is too
 branchy for `--entry` (path explosion, pre-existing), so its two paths are
 priced directly: full **301**, volume-only **159**, delta **142** per channel.
 `oliv3_ProcessTick` is untouched: 216 paths, 311..314 cycles (section 9).

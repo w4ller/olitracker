@@ -87,7 +87,7 @@ Sections, in order:
 
 1. Tempo table: `tempoEventCount * 4` bytes.
 2. Order table: `orderCount * 4` bytes.
-3. Pattern directory: `(patCount0+1+2) * 3` bytes.
+3. Pattern directory: `(patCount0 + patCount1 + patCount2) * 3` bytes.
 4. Pattern data: 4-byte records `(noteIdx, insIdx, volIdx, repeat)`.
    - `noteIdx`/`volIdx` are indices into the used-notes/used-volumes lists
      (state-based encoding: a record repeats the running note/instrument/
@@ -194,7 +194,8 @@ Sections, in order:
 
 1. Tempo table: `tempoEventCount * 4`.
 2. Order table: `orderCount * 4`.
-3. Pattern directory: `(patCount0+1+2) * 3` (same 3-byte entries).
+3. Pattern directory: `(patCount0 + patCount1 + patCount2) * 3` (same 3-byte
+   entries).
 4. Pattern data: **2-byte records** `(noteIdx, repeat)` — no instrument, no
    volume.
 5. Wavetables: exactly `3 * 256` bytes, one per channel in channel order,
@@ -204,6 +205,161 @@ Sections, in order:
 
 One fixed instrument per channel: the first wavetable instrument used on that
 channel. No volume table (the player has no volume handling).
+
+---
+
+## Variant 0x06 — 2 wavetable channels + 1 PCM/wavetable channel, per-channel FX (*experimental*)
+
+> **Status: experimental, not an export target.** Player:
+> `main_pcm_loop_fx06.asm` (asm branch `th3-06-fx`); exporter counterpart
+> `thomsonBin2ch1pcmFx.cpp` on the same branch. olitracker implements **no**
+> 0x06 support — no importer, no exporter, no `VariantProfile` — and
+> `docs/EXPORT_MATRIX.md` keeps 0x03/0x04/0x05 as the only targets. The layout
+> is documented here so the ID stays assigned (CoCo takes 0x07 and later) and a
+> future implementation has ground truth.
+>
+> Everything below is transcribed from the player's own decode code. Where the
+> player only *reads* a table the format does not constrain (frequency values,
+> increments, volume rows, sample bytes), the field is marked **undefined**
+> instead of being copied from an exporter, which would make this section a
+> second, drifting source of truth.
+
+Header (15 bytes):
+
+| Offset | Field |
+|--------|-------|
+| 0..2   | `'T' 'H' '3'` |
+| 3      | `0x06` |
+| 4..5   | orderCount (BE16) |
+| 6      | patCount0 |
+| 7      | patCount1 |
+| 8      | patCount2 |
+| 9      | N = frequency-table entry count, **fixed 97** (notes 0..=95 + pause) |
+| 10     | V = volume-row count |
+| 11     | I = wavetable-instrument count |
+| 12     | S = sample count |
+| 13..14 | tempoEventCount (BE16) |
+
+Sections, in order (the same order as 0x04):
+
+1. Tempo table: `tempoEventCount * 4` bytes, `(absoluteRow BE16,
+   samplesPerRow BE16)` — identical to 0x03/0x04.
+2. Order table: `orderCount * 4` bytes,
+   `(patId0, patId1, patId2, playLength)`.
+3. Pattern directory: `(patCount0 + patCount1 + patCount2) * 3` bytes, entry
+   `(dataOffset BE16, physicalLength u8)`. `dataOffset` is file-absolute (the
+   player patches it with `+= SONGDATA`, i.e. the load address of the file) and
+   `physicalLength` counts **6-byte** records, so a pattern holds at most 255
+   records.
+4. Pattern data: `physicalLength * 6` bytes per pattern; channel order and
+   compact pattern IDs exactly as 0x03..0x05.
+5. Wavetable block: `I * 256` bytes of raw wave data, one block per instrument
+   (`waveBase = wavePtr + insIdx*256`). Limit: `I <= 16` (the player's address
+   table is 32 bytes).
+6. Frequency table: `N * 2` bytes BE16, **always 97 entries** (`N` is fixed
+   here, it is not a used-notes count as in 0x03..0x05). Indexed by the raw
+   note number; slot 96 is the pause slot and the player expects it to hold 0.
+   - **Undefined by the player:** the reference counter the values are computed
+     from. The `0x0569` reference of the 0x03 section is *not* guaranteed here;
+     whatever the exporter writes is what the player plays.
+7. PCM increment table: `N * 4` bytes, `(incLo BE16, incHi BE16)` per note, 16.16
+   fixed point — the same shape as 0x04, but with 97 entries.
+   - **Undefined by the player:** the increment formula and reference note (the
+     decode path only adds `note*4` to `pcmFreqPtr`).
+8. Volume table: `V * 22` bytes, 22-byte rows; `volIdx` addresses a row
+   (`volBase = volPtr + volIdx*22`). The volume-only path masks `volIdx` to 4
+   bits (see below), so in practice `V <= 16`.
+   - **Undefined by the player:** the 22 levels inside a row.
+9. Sample directory: `S * 6` bytes, `(dataOffset BE16, length BE16,
+   loopStart BE16)` per entry. `dataOffset` is relative to the sample data
+   block; `loopStart = 0xFFFF` means one-shot (forward loop only).
+10. Sample data block: the bytes the PCM channel streams out.
+    - **Undefined by the player:** the value range / normalization of those
+      bytes; the player feeds them to the DAC as-is.
+
+### Pattern records (6 bytes)
+
+`(noteIdx, insIdx, volIdx, fxType, fxParam, repeat)`; `repeat` is read **last**
+(`runLength - 1`, as in every variant). `oliv3_NextRow` reads the volume byte
+`(offset 2)` before anything else on channels 0/1 to test its bit 7.
+
+Channels 0/1, and channel 2 when `insIdx` bit 7 is set (shared wavetable):
+
+| Offset | Field | Meaning |
+|--------|-------|---------|
+| 0 | `noteIdx` | 0..=95 semitones; 96 = pause (ch0/ch1 only, freq 0 in the table); `0xFE` = **keep** |
+| 1 | `insIdx` | wavetable index (on ch2 bit 7 = "wavetable, not sample") |
+| 2 | `volIdx` | volume-row index; **bit 7 = volume-only flag** (ch0/ch1) |
+| 3 | `fxType` | effect id, see below |
+| 4 | `fxParam` | effect parameter |
+| 5 | `repeat` | RLE hold count, read last |
+
+- **Keep (`0xFE`)**: no new note — the frequency is not reloaded and neither the
+  waveform phase nor the arpeggio phase is reset; the record's `fxType`/
+  `fxParam`, `volIdx` and `insIdx` are applied as usual. Channel 2 also accepts
+  the legacy `0xFF` keep that pre-0x06 exports emit.
+- **Channel 2 extra sentinel**: on ch2's wavetable path `0x60` is OFF and is
+  tested *before* the pause note, so note 96 is only reachable on channels 0/1.
+- **Volume-only flag (ch0/ch1 only)**: bit 7 of `volIdx` re-points the volume
+  base and nothing else — no note, instrument or phase change; the fx bytes are
+  still applied. The player masks the byte with `0x0F` on that path, so a
+  flagged record addresses volume rows 0..15. Same semantics as 0x03/0x04; ch2
+  has no such branch.
+
+Channel 2 sample records (`insIdx` bit 7 clear):
+
+| `noteIdx` | Meaning |
+|-----------|---------|
+| `0xFF` | continue: keep pitch and sample |
+| `0x60` | note off (silence) |
+| 0..=95 | trigger `freq2 = pcmFreqPtr[note]`, sample `insIdx & 0x7F` |
+
+`fxType`/`fxParam` are still stored for those records but the player forces the
+wavetable FX state to `0x03` (`FX_NONE`) on the sample path, so the bytes have
+no audible effect: ch2 sample rows cannot carry effects in this player version.
+
+### Record effects (`fxType` / `fxParam`)
+
+Applied on channels 0/1 always and on channel 2 only in wavetable mode:
+
+| `fxType` | Effect | `fxParam` |
+|----------|--------|-----------|
+| `0x00` | arpeggio | `0xXY`: X semitones on tick 1, Y on tick 2, base note on tick 0 |
+| `0x01` | slide up | 8-bit unsigned delta added to the phase increment every tick |
+| `0x02` | slide down | same delta subtracted |
+| `0x03` | no effect (reserved) | the player rewrites `(0x00, 0x00)` to this pair |
+| other | no effect | — |
+
+Slides are **raw linear deltas on the 16-bit increment**, not semitone-quantized.
+A `(0x00, 0x00)` pair is rewritten to `0x03` so the arpeggio stage never runs
+with a zero offset. Pitch is read from a 6144-byte fine-pitch table (32 steps
+per semitone) that the player builds at startup in the banked window at
+`$8000..$97FF`; it is **not** part of the file.
+
+### Timing
+
+`TICKS_PER_ROW = 6`: a row is divided into 6 ticks and `oliv3_ProcessTick` runs
+once per tick boundary, never inside the sample loop (which keeps its constant
+cycle count). Each tick costs 311 cycles on every path (isochronous; checked by
+the asm side's `tools/check_cycles_fx06.js`), so a row costs `6 * 311` plus the
+boundary/NextRow tail. Tempo events still carry `samplesPerRow` and the player
+splits each one into 6 tick lengths.
+
+The asm header prices a row at `C_ROW = 2439` and itself flags it
+**provisional** (the `NextRow` term is a placeholder and `ComputeTicks` has a
+sample-count-dependent cost). It is not a calibration source.
+
+### Differences from 0x04
+
+- 6-byte records with an fx pair; `repeat` stays the last byte.
+- `N` is fixed at 97, so `noteIdx` is a raw semitone instead of an index into a
+  used-notes list, and `volIdx` indexes the `V` volume rows directly.
+- `0xFE` keep on wavetable records (plus the legacy `0xFF` on ch2), `0x60` OFF
+  on ch2's wavetable path.
+- Effects vocabulary `0x00`/`0x01`/`0x02` with `0x03` reserved.
+- 6 ticks per row instead of one DAC-paced row.
+- Sample-byte range, increment formula and volume-row contents are left to the
+  exporter and are **undefined** here.
 
 ---
 

@@ -10,7 +10,9 @@ It mirrors the olitracker3v players (6809 assembly) and Furnace exporters.
   use `$A7CD`/`$A7CF`). All timing math in the project assumes 1 cycle = 1 µs.
 - **Tandy Colour Computer**: also 6-bit DAC audio; the synthesis core is
   identical, only the hardware addresses and player differ. CoCo is a planned
-  target: new player + new target preset, no changes to the core engine.
+  target: new player + new target preset, no changes to the core engine. Its
+  variant ID will be `0x07` or later — `0x06` is already the experimental
+  Thomson fx player (see [EXPORT_MATRIX.md](EXPORT_MATRIX.md)).
 
 ## The MainLoop tick
 

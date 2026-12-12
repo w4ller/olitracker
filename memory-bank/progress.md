@@ -24,7 +24,10 @@
         tests green, warning-free. Audio not smoke-tested in CI (desktop only).
 - [x] `docs/EXPORT_MATRIX.md`: authoritative variant → player → machine table
       (0x03/`main.asm`, 0x04/`main_pcm_loop.asm`, 0x05/`main_simple.asm`, all
-      MO6/TO8), frozen-variant rule, CoCo = future 0x06+.
+      MO6/TO8), frozen-variant rule, CoCo = future variant ID. *(The matrix then
+      said 0x06+; superseded — 0x06 is the experimental Thomson fx player, CoCo
+      moves to 0x07+ — see the "variant 0x06 documented as experimental" entry
+      below.)*
 - [x] Stage B — timing diagnostics (player, TH3 layout and root 2 untouched):
       - `core::metronome`: ideal row clock on the CPU-cycle timebase with a
         fractional accumulator; boundaries land on `ideal_row_cycles` exactly,
@@ -705,6 +708,37 @@
         integration + 129 UI) and `cargo build --workspace --all-targets
         --locked` (0 warnings). `core/tests/songs_conformance.rs` self-skips
         without the sibling `songs/`; documented in the workflow.
+- [x] Variant 0x06 documented as **experimental**; ID assignment closed
+      (**fx = 0x06, CoCo = 0x07+**), no 0x06 code in this crate:
+      - `docs/TH3_FORMAT.md`: new "Variant 0x06 — 2 wavetable channels + 1
+        PCM/wavetable channel, per-channel FX (**experimental**)" section,
+        transcribed from `main_pcm_loop_fx06.asm`'s own decode code. The section
+        order was checked against the 0x04 section: 15-byte header (N **fixed
+        97**, V, I, S, tempoEventCount at 13..14) → tempo → order → directory →
+        6-byte records → wavetables → freq → PCM increment → volume → sample
+        directory → sample data. Records: `(noteIdx, insIdx, volIdx, fxType,
+        fxParam, repeat)`, `repeat` read last; ch0/ch1 `0xFE` keep and bit 7
+        volume-only on `volIdx`; ch2 wavetable `0xFE`/legacy `0xFF` keep and
+        `0x60` OFF (tested before the pause note, so 96 is ch0/ch1 only), ins
+        bit 7 = wavetable; ch2 sample `0xFF` continue / `0x60` off / 0..95
+        trigger, with fx forced to `0x03` (no effects on sample records). fx
+        vocabulary arp / slide up / slide down / `0x03` reserved, slides are raw
+        deltas on the 16.16 increment, pitch comes from a 6 KiB fine-pitch table
+        built at startup (not in the file). 6 ticks per row, `ProcessTick` = 311
+        cycles on every path. Fields only the exporter defines (freq reference,
+        increment formula, 22-level volume rows, sample-byte range, the
+        provisional `C_ROW = 2439`) are marked **undefined by the player**
+        instead of being copied from an exporter.
+      - Fixed the pattern-directory formula in the 0x03 and 0x05 sections:
+        `(patCount0+1+2) * 3` → `(patCount0 + patCount1 + patCount2) * 3`.
+      - `docs/EXPORT_MATRIX.md`: new "Variant IDs beyond 0x05" section (0x06
+        claimed and experimental, neither frozen nor an export target; next free
+        = `0x07`) and the CoCo example now says `0x07` and up.
+        `docs/THOMSON_DAC.md` machine list and `docs/PLAYER_TIMING.md` updated
+        to match; `memory-bank/activeContext.md` turns the 0x06 conflict into a
+        resolved decision.
+      - No Rust 0x06 profile: `variant::for_variant(0x06)` stays `None`, still
+        asserted by `core/tests/variant_profile.rs`; the docs say so explicitly.
 
 ## In progress
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
@@ -771,7 +805,8 @@
       release — predictable and cheap; "resume" needs per-voice ducking state.
       Side note: 0x05 has no instrument/volume columns, so per-channel takeover
       there is purely frequency based.
-- [ ] CoCo target preset (needs CoCo player addresses first; new variant 0x06+).
+- [ ] CoCo target preset (needs CoCo player addresses first; new variant `0x07`
+      or later — `0x06` is the experimental Thomson fx player).
 - [ ] Toolchain: move to rustc >= 1.85 (removes the pinned dependencies and
       allows eframe 0.29+ with `DragValue::range`).
 

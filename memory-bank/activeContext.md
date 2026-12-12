@@ -38,17 +38,19 @@ Deviations from the original brief, for the record:
 - The ASM root holds fx/experimental players in addition to the three
   released ones.
 
-## OPEN CONFLICT: variant 0x06 (report, change neither)
+## RESOLVED: variant 0x06 (fx = 0x06, CoCo = 0x07+)
 
 - Ground truth A (`main_pcm_loop_fx06.asm`): variant 0x06 exists, EXPERIMENTAL,
   with a 6-byte pattern record layout and an fx vocabulary (arp 0x00, slide
-  up 0x01, slide down 0x02).
-- Ground truth B (`docs/TH3_FORMAT.md`): only 0x03/0x04/0x05 are documented;
-  0x06 is absent, so its layout is unratified.
-- Consequence: `docs/EXPORT_MATRIX.md` currently says "CoCo = future 0x06+",
-  which is now wrong or at least ambiguous — 0x06 is already claimed by the
-  Thomson fx player. Assigning IDs (does fx get 0x06 and CoCo 0x07?) is a user
-  decision; until then the matrix keeps its text and no variant is implemented.
+  up 0x01, slide down 0x02, 0x03 reserved).
+- Ground truth B (`docs/TH3_FORMAT.md`): 0x06 is now documented, explicitly as
+  **experimental / not an export target**, transcribed from that player's decode
+  code; exporter-only fields are marked "undefined by the player".
+- Decision recorded in `docs/EXPORT_MATRIX.md` ("Variant IDs beyond 0x05") and
+  `docs/THOMSON_DAC.md`: **0x06 stays the Thomson fx player, CoCo takes 0x07 and
+  up**. Nothing about 0x06 is frozen; it has no importer, exporter or
+  `VariantProfile` in this crate (`variant::for_variant(0x06)` is `None`, and
+  `core/tests/variant_profile.rs` asserts that).
 
 ## Current state
 
@@ -71,8 +73,8 @@ Milestone 1; the workspace is green:
   persistent stream and Stop only drops the `Engine`.)*
 - `docs/EXPORT_MATRIX.md` (new, authoritative): variant 0x03→`main.asm`,
   0x04→`main_pcm_loop.asm`, 0x05→`main_simple.asm`, all MO6/TO8; frozen-variant
-  rule; CoCo = future 0x06+ with a new exporter + new 6809 player reusing the
-  Rust synthesis core.
+  rule; CoCo = future 0x07+ (0x06 is the experimental Thomson fx player) with a
+  new exporter + new 6809 player reusing the Rust synthesis core.
 - docs/THOMSON_DAC.md and docs/TH3_FORMAT.md (authoritative references).
 - `.clinerules/` (00-project.md = hard constraints, 01-conventions.md =
   git/workflow/style) + memory bank.

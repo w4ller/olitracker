@@ -31,13 +31,23 @@ inspector already depend on that pairing. Therefore:
 - Raising/lowering the numbers in [TH3_FORMAT.md](TH3_FORMAT.md) is never
   allowed as a "cleanup".
 
+## Variant IDs beyond 0x05
+
+`0x06` is **already claimed**: the experimental Thomson fx player
+`main_pcm_loop_fx06.asm` (exporter counterpart `thomsonBin2ch1pcmFx.cpp`, asm
+branch `th3-06-fx`) uses it. Its layout is documented as *experimental* in
+[TH3_FORMAT.md](TH3_FORMAT.md). It is neither frozen nor an export target:
+olitracker implements **no** 0x06 path (no importer, no exporter, no
+`VariantProfile`). The next free ID is therefore `0x07`.
+
 ## Adding a machine (example: Tandy Colour Computer)
 
 The CoCo also has a 6-bit DAC and could run olitracker songs, but it has a
 different memory map, a 6809 with different I/O for the DAC latch, and its own
 DOS conventions. It therefore gets:
 
-- a **new variant ID** (first free slot: `0x06` and up),
+- a **new variant ID** (next free slot: `0x07` and up — `0x06` is the
+  experimental Thomson fx player, see above),
 - a **new 6809 player** (addresses and DAC writes differ from the Thomson
   gate array),
 - the **same Rust synthesis core** — `core::engine` and the `freq`/`volume`
