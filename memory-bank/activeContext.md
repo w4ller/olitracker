@@ -835,3 +835,55 @@ blanket rule.
   +76 ppm (Legacy anchors stay frozen at 775/622/938). The earlier "Exact mode
   ~3 % low" note was wrong: Exact is ~0.045 % low at 120 BPM from integer
   `spr` rounding.
+
+
+## Cross-repo song suite + Step 5 conformance (done)
+
+Root 2 is user-owned (read-only here), so the asm-side change ships as a
+three-commit patch series, validated on a copy of the working tree and delivered
+in `~/projects/personal/retro/olitracker3v_asm_songs_patch/` (`APPLY.md` +
+`0001..0003-*.patch`). Applied with `git apply` it reproduces the validated tree
+byte for byte; `git am` also works once the user's work-in-progress is committed.
+
+- **Root 1 (`olitracker`).** `core/examples/export_olt.rs` loads a `.olt`,
+  exports it, writes `<stem>.bin`, then imports those bytes and exits non-zero
+  unless the re-export is identical. `core/tests/songs_conformance.rs` is Step 5:
+  it finds `songs/` via `OLITRACKER_SONGS_DIR` (else the sibling checkout),
+  returns silently when neither exists, and for every `round_trip identical`
+  manifest block asserts the variant byte, the declared size,
+  `RoundTrip::Identical`, a byte-identical `th3::export`, the existence of the
+  `.olt` source, the player's `INCLUDEBIN "songs/<file>"` line, and that each
+  importer warning matches one of the block's `allow_warning` lines. It also
+  checks that exactly one song per supported variant is round-tripped and that
+  `songs/*.bin` and the manifest agree. A block may only say
+  `round_trip unchecked` when `variant::for_variant(id)` is `None` (today: 0x06).
+- **SHA-256 stays in root 2** (`tests/run_tests.py`, `hashlib`): adding a hashing
+  crate to `core` for a test would break the std-only rule.
+- **Root 2.** `songs/{test_v03,test_v04,test_v05}.bin` authored from
+  `songs/src/*.olt` (canonical text: load -> save is a fixed point) and
+  `songs/test_v06_fx.bin` = the user's `updownfxvol06.bin` byte for byte
+  (3829 B, 11 bytes inside `$3100..$3FFF`; `progidi.bin` is 7202 B and never
+  fit). `songs/manifest.txt` + `songs/README.md` carry the contract and the
+  story; `tests/run_tests.py` gained `test_songs_manifest` (magic, variant, size,
+  SHA-256, source, `INCLUDEBIN` target, no stray `.bin`) and
+  `test_players_assemble` (asm6809 builds all four and each image *ends* with its
+  song). The four `INCLUDEBIN` sites now read
+  `IF LOCAL_SONG / INCLUDEBIN "songs_local/<player>.bin" / ELSE / INCLUDEBIN
+  "songs/test_vNN.bin" / ENDIF`, with `songs_local/` git-ignored: asm6809 treats
+  the undefined symbol as 0 so a plain build is reproducible, `-d LOCAL_SONG=1`
+  embeds a personal song, and lwasm needs `-DLOCAL_SONG=0` (it errors on an
+  undefined `IF` symbol).
+- **Songs (inspector-verified):** v03 = square melody with a 15->0 fade (13 FULL
+  + 15 VOLONLY), saw bass, triangle pad stepped 15/12/8/5; v04 = the same melody
+  fading on ch0 plus a bass fade on ch1 (the only two channels 0x04 flags) and a
+  PCM ch2 with a one-shot *and* a looped sample (`loopStart = 0`) then a
+  note-off; v05 = square/saw/triangle, one fixed instrument per channel, three
+  distinct wave blocks.
+- **Known preview gap:** `Engine` still has `TODO(loop)` for PCM, so the looped
+  v04 sample sustains on the player but plays only its first pass in the preview
+  (documented in `songs/README.md`; the bytes are unaffected).
+- **Follow-ups:** the user applies the patch series; the inspector's over-broad
+  ch2 fx warning is a separate commit; the players still have no guard for a song
+  that overflows its window (only the fx06 stack has one) - an
+  `IF SONG_END>$4000 / FATAL_... / ENDIF` after `SONGDATA` would have caught
+  `progidi.bin`.

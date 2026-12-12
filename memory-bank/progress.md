@@ -652,6 +652,32 @@
         1/2/3 effect columns and that muting moves nothing (verified to fail on a
         1.5 px drift). Build warning-free, `tools/calibrate.py` unchanged
         (775/622/938 @120). `docs/UI_SPEC.md` + memory bank updated.
+- [x] Cross-repo song suite (`olitracker3v_asm/songs/`) + Step 5 conformance:
+      - `core/examples/export_olt.rs`: `.olt` -> TH3 `.bin` (std-only, `--out`),
+        then imports what it wrote and **fails** (exit 1) unless the re-export is
+        byte-identical, so a non-round-trippable song cannot be committed.
+      - Root 2 now commits one listenable song per variant: `test_v03/v04/v05.bin`
+        authored from `songs/src/*.olt`, plus `test_v06_fx.bin` (the fx player's
+        own 3829-byte song; the old target `progidi.bin` was 7202 B and did not
+        fit `$3100..$3FFF`). `songs/manifest.txt` is the contract (variant,
+        player, source, size, SHA-256, round-trip verdict, allowed warnings) and
+        `songs/README.md` explains each song. All four `INCLUDEBIN` sites became
+        `IF LOCAL_SONG / songs_local/<player>.bin / ELSE / songs/test_vNN.bin`,
+        with `songs_local/` git-ignored; without the define (asm6809 treats an
+        undefined symbol as 0) a plain build uses the committed song, and lwasm
+        needs `-DLOCAL_SONG=0`. A clean clone now assembles all four players.
+      - Content measured in the inspector: v03 = 3 channels, ch0 13 FULL + 15
+        VOLONLY (vol 14 -> 0), ch2 1 FULL + 3 VOLONLY (12 -> 5); v04 = fades on
+        ch0 *and* ch1 plus 5 PCM records (one-shot + looped sample + note-off);
+        v05 = 16/8/16 records, 3 distinct wave blocks, one instrument each.
+      - `core/tests/songs_conformance.rs` (Step 5): reads `OLITRACKER_SONGS_DIR`
+        or the sibling checkout and skips cleanly without it; asserts
+        `RoundTrip::Identical`, a byte-identical `th3::export`, the declared
+        size/variant, the `.olt` source, the player's `INCLUDEBIN` line and that
+        every warning is inside the block's `allow_warning` list. SHA-256 stays
+        on the asm side (`tests/run_tests.py`, `hashlib`): `core` has no hashing
+        dependency. Variant 0x06 must be `round_trip unchecked` (no 0x06
+        importer), asserted against the variant registry.
 
 ## In progress
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
