@@ -74,17 +74,15 @@ use crate::song::{
     Effect, Instrument, InstrumentSource, Pattern, Sample, Song, Target, TempoMode, Wavetable,
     EFFECT_BPM, EFFECT_BREAK, MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_LEN, WAVE_MAX,
 };
+use crate::variant::{for_variant, VariantProfile};
 use crate::volume::{VOLUME_TABLE, WAVE_VALUES};
 
-/// Record width of a 0x03/0x04 pattern record (`note`, `ins`/`sample`, `vol`,
-/// `repeat`).
-const STRIDE_4: usize = 4;
-/// Record width of a 0x05 pattern record (`note`, `repeat`).
-const STRIDE_2: usize = 2;
-/// Header length per variant.
-const HEADER_V03: usize = 14;
-const HEADER_V04: usize = 15;
-const HEADER_V05: usize = 12;
+/// The [`VariantProfile`] for a variant byte that [`parse`] has already
+/// accepted. `parse` rejects unknown bytes before any later stage runs, so the
+/// lookup cannot fail here.
+fn profile(variant: u8) -> &'static VariantProfile {
+    for_variant(variant).expect("parse() rejects unknown TH3 variants")
+}
 /// `0xFF` in a 0x04 channel-2 record means "no note" (inherit / RLE-able).
 const NOTE_INHERIT: u8 = 0xFF;
 /// `0x60` in a 0x04 channel-2 record means note off (pause).
@@ -467,16 +465,15 @@ fn parse(bin: &[u8]) -> Result<Raw, String> {
         ));
     }
     let variant = bin[3];
-    let (header, stride) = match variant {
-        0x03 => (HEADER_V03, STRIDE_4),
-        0x04 => (HEADER_V04, STRIDE_4),
-        0x05 => (HEADER_V05, STRIDE_2),
-        other => {
+    let vp = match for_variant(variant) {
+        Some(vp) => vp,
+        None => {
             return Err(format!(
-                "TH3 0x{other:02X} is not supported by the importer (only 0x03/0x04/0x05)"
+                "TH3 0x{variant:02X} is not supported by the importer (only 0x03/0x04/0x05)"
             ))
         }
     };
+    let (header, stride) = (vp.header_len, vp.record_stride);
     if bin.len() < header {
         return Err(format!(
             "TH3 0x{variant:02X}: header is truncated (need {header} byte(s), file is {} byte(s))",
@@ -487,28 +484,17 @@ fn parse(bin: &[u8]) -> Result<Raw, String> {
     // ---- Header ----
     let order_count = u16::from_be_bytes([bin[4], bin[5]]) as usize;
     let pat_counts = [bin[6] as usize, bin[7] as usize, bin[8] as usize];
-    let (note_count, vol_count, ins_count, sample_count, tempo_count) = match variant {
+    let tempo_count =
+        u16::from_be_bytes([bin[vp.tempo_count_off], bin[vp.tempo_count_off + 1]]) as usize;
+    let (note_count, vol_count, ins_count, sample_count) = match variant {
         0x04 => (
             bin[9] as usize,
             bin[10] as usize,
             bin[11] as usize,
             bin[12] as usize,
-            u16::from_be_bytes([bin[13], bin[14]]) as usize,
         ),
-        0x05 => (
-            bin[9] as usize,
-            0,
-            0,
-            0,
-            u16::from_be_bytes([bin[10], bin[11]]) as usize,
-        ),
-        _ => (
-            bin[9] as usize,
-            bin[10] as usize,
-            bin[11] as usize,
-            0,
-            u16::from_be_bytes([bin[12], bin[13]]) as usize,
-        ),
+        0x05 => (bin[9] as usize, 0, 0, 0),
+        _ => (bin[9] as usize, bin[10] as usize, bin[11] as usize, 0),
     };
 
     let mut layout = Layout::new();
@@ -568,10 +554,14 @@ fn parse(bin: &[u8]) -> Result<Raw, String> {
             let mut records = Vec::with_capacity(phys);
             for i in 0..phys {
                 let base = offset + i * stride;
-                let raw_vol = if stride == STRIDE_4 { bin[base + 2] } else { 0 };
+                let raw_vol = if vp.supports_volume { bin[base + 2] } else { 0 };
                 records.push(Record {
                     note: bin[base],
-                    ins: if stride == STRIDE_4 { bin[base + 1] } else { 0 },
+                    ins: if vp.supports_instrument {
+                        bin[base + 1]
+                    } else {
+                        0
+                    },
                     // volIdx is 0..15, so bit 7 is free for the volume-only flag.
                     vol: raw_vol & 0x7F,
                     vol_only: raw_vol & 0x80 != 0,
@@ -781,6 +771,7 @@ fn build(
     infos: &mut Vec<String>,
 ) -> Result<(Song, Summary), String> {
     let variant = raw.variant;
+    let vp = profile(variant);
     let target = match variant {
         0x03 => Target::Th3V03,
         0x04 => Target::Th3V04,
@@ -1015,7 +1006,7 @@ fn build(
     // note is retriggered" are the same bytes; those players *do* retrigger, so
     // the note is written back and the count is reported.
     let mut volume_only = 0usize;
-    if variant != 0x05 {
+    if vp.supports_volume {
         for ch in 0..3 {
             if variant == 0x04 && ch == 2 {
                 continue;

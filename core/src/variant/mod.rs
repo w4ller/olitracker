@@ -51,6 +51,12 @@ pub struct VariantProfile {
     /// Fixed header length in bytes (0x03 = 14, 0x04 = 15, 0x05 = 12); the
     /// tempo table starts right after it.
     pub header_len: usize,
+    /// Offset of the big-endian tempo-event count inside the header, i.e.
+    /// `header_len - 2` (0x03 = 12, 0x04 = 13, 0x05 = 10).
+    pub tempo_count_off: usize,
+    /// Offset where the tempo table begins, i.e. `header_len` (0x03 = 14,
+    /// 0x04 = 15, 0x05 = 12); the table follows the header immediately.
+    pub tempo_table_off: usize,
     /// Bitmask of channels that OR [`VariantProfile::volume_only_flag`] into the
     /// volume index on a note-less fade row (bit `i` set => channel `i`). 0x03:
     /// all three channels; 0x04: the two wavetable channels only; 0x05: none.
@@ -95,6 +101,8 @@ pub const VARIANTS_PROFILE: [VariantProfile; 3] = [
         allowed_effects: &[EFFECT_BREAK, EFFECT_BPM],
         record_stride: 4,
         header_len: 14,
+        tempo_count_off: 12,
+        tempo_table_off: 14,
         volume_only_channels: 0b111,
         ch2_pcm_flags: false,
         ch2_pcm_note_off: 0x60,
@@ -116,6 +124,8 @@ pub const VARIANTS_PROFILE: [VariantProfile; 3] = [
         allowed_effects: &[EFFECT_BREAK, EFFECT_BPM],
         record_stride: 4,
         header_len: 15,
+        tempo_count_off: 13,
+        tempo_table_off: 15,
         volume_only_channels: 0b011,
         ch2_pcm_flags: true,
         ch2_pcm_note_off: 0x60,
@@ -139,6 +149,8 @@ pub const VARIANTS_PROFILE: [VariantProfile; 3] = [
         allowed_effects: &[EFFECT_BREAK, EFFECT_BPM],
         record_stride: 2,
         header_len: 12,
+        tempo_count_off: 10,
+        tempo_table_off: 12,
         volume_only_channels: 0,
         ch2_pcm_flags: false,
         ch2_pcm_note_off: 0x60,

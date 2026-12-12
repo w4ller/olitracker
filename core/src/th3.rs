@@ -105,18 +105,18 @@ fn patch16be(out: &mut [u8], pos: usize, v: u16) {
 /// ([`crate::engine::Timing::effective_bpm`]). Returns `None` on a malformed or
 /// empty file / before the first event.
 ///
-/// Variant-aware: the tempo-event count and the table start move with the header
-/// length (0x03 = 14 B, 0x04 = 15 B, 0x05 = 12 B). The variant byte is at offset 3.
+/// Variant-aware: the tempo-event count offset and the table start come from the
+/// variant's [`VariantProfile`] (`tempo_count_off` / `tempo_table_off`), so a new
+/// variant only needs a registry entry. The variant byte is at offset 3; an
+/// unknown ID falls back to the 0x03 layout, exactly like before.
 pub fn tempo_samples_per_row(bin: &[u8], row: u16) -> Option<u16> {
     if bin.len() < 4 {
         return None;
     }
-    let (count_off, table_off) = match bin[3] {
-        0x04 => (13usize, 15usize),
-        0x05 => (10usize, 12usize),
-        // 0x03 and any unknown variant fall back to the 14-byte 0x03 header.
-        _ => (12usize, 14usize),
-    };
+    let vp = crate::variant::for_variant(bin[3])
+        .or_else(|| crate::variant::for_variant(0x03))
+        .expect("the 0x03 profile is always registered");
+    let (count_off, table_off) = (vp.tempo_count_off, vp.tempo_table_off);
     if bin.len() < table_off {
         return None;
     }
