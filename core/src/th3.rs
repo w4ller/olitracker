@@ -24,8 +24,6 @@ use crate::song::{
 use crate::variant::VariantProfile;
 use crate::volume::VOLUME_TABLE;
 
-const RECORD_STRIDE: usize = 4;
-
 pub fn export(song: &Song) -> Result<Vec<u8>, String> {
     export_bytes(song)
 }
@@ -248,7 +246,7 @@ struct PatternData {
 ///
 /// `vp` supplies this variant's byte-layout facts (`record_stride`, the
 /// volume-only flag and the channels allowed to carry it). For 0x03 these equal
-/// the historical `RECORD_STRIDE` / `0x80` / all-channels values, so the emitted
+/// the historical 4-wide / `0x80` / all-channels values, so the emitted
 /// bytes are unchanged.
 fn encode_pattern(
     song: &Song,
@@ -595,7 +593,8 @@ fn scan_v04(song: &Song) -> (Vec<u8>, Vec<u8>, Vec<usize>, Vec<usize>) {
 /// Mirrors the encodePattern lambda of thomsonBin2ch1pcm.cpp. Channels 0/1 use
 /// the same `(noteIdx, insIdx, volIdx, repeat)` record as 0x03; channel 2 uses
 /// `(noteByte, sampleIdx | 0x80, volIdx, repeat)`:
-/// - `noteByte`: `0x60` = note OFF, `0xFF` = inherit (RLE-able), else note index.
+/// - `noteByte`: [`VariantProfile::ch2_pcm_note_off`] = OFF,
+///   [`VariantProfile::ch2_pcm_note_inherit`] = inherit (RLE-able), else note index.
 /// - bit 7 of the sample byte set: the entry is a wavetable (index into the
 ///   used-instruments list); clear: a PCM sample (index into the used-samples
 ///   list). The sample byte keeps the running value across rows.
@@ -607,22 +606,27 @@ fn encode_pattern_v04(
     used_volumes: &[u8],
     used_instruments: &[usize],
     used_samples: &[usize],
+    vp: &VariantProfile,
 ) -> PatternData {
     let pat = &song.patterns[ch][pidx];
     let len = song.pattern_length;
+    let stride = vp.record_stride;
     let mut pd = PatternData {
-        rows: vec![0; len * RECORD_STRIDE],
+        rows: vec![0; len * stride],
         break_flags: vec![false; len],
         explicit_rows: vec![false; len],
         physical_length: 0,
         new_id: 0,
-        stride: RECORD_STRIDE,
+        stride,
     };
     let mut cur_note: u8 = NOTE_PAUSE;
     let mut cur_ins: usize = 0;
     let mut cur_sample: usize = 0;
     let mut cur_vol: u8 = 15;
     let mut prev_volume_only: bool = false;   // carry the volume-only flag across hold rows
+    // Whether this channel may carry the volume-only flag: 0x04 masks it to the
+    // two wavetable channels (0b011), so the PCM channel 2 is never flagged.
+    let volume_only_ch = vp.volume_only_channels & (1 << ch) != 0;
     let note_pos = |n: u8| used_notes.iter().position(|&x| x == n).unwrap_or(0);
     let vol_pos = |v: u8| used_volumes.iter().position(|&x| x == v).unwrap_or(0);
 
@@ -632,7 +636,7 @@ fn encode_pattern_v04(
         if cell.primary_effect().map(|e| e.kind) == Some(EFFECT_BREAK) {
             pd.break_flags[row] = true;
         }
-        let base = row * RECORD_STRIDE;
+        let base = row * stride;
 
         if ch < 2 {
             if let Some(n) = cell.note {
@@ -659,7 +663,8 @@ fn encode_pattern_v04(
             let explicit_ins = cell.instrument.is_some();
             let has_volume = cell.volume.is_some();
             let note_active = cur_note != NOTE_PAUSE;
-            let volume_only = note_active
+            let volume_only = volume_only_ch
+                && note_active
                 && !explicit_note
                 && !explicit_ins
                 && (has_volume || prev_volume_only);
@@ -667,14 +672,20 @@ fn encode_pattern_v04(
 
             pd.rows[base] = note_pos(cur_note) as u8;
             pd.rows[base + 1] = cur_ins as u8;
-            pd.rows[base + 2] = vol_pos(cur_vol) as u8 | if volume_only { 0x80 } else { 0 };
+            pd.rows[base + 2] =
+                vol_pos(cur_vol) as u8 | if volume_only { vp.volume_only_flag } else { 0 };
             pd.rows[base + 3] = 0;
         } else {
-            // Channel 2 (PCM/wavetable). Note byte is per row (no note inheritance).
+            // Channel 2 (PCM). Note byte is per row; the variant must declare the
+            // PCM sentinel encoding for this branch to be reached.
+            debug_assert!(
+                vp.ch2_pcm_flags,
+                "channel 2 encoded as PCM requires ch2_pcm_flags"
+            );
             let note_byte = match cell.note {
                 Some(n) if n <= 95 => note_pos(n) as u8,
-                Some(_) => 0x60, // note 96 (OFF) -> 0x60
-                None => 0xFF,    // inherit / RLE-able
+                Some(_) => vp.ch2_pcm_note_off,  // note 96 (OFF)
+                None => vp.ch2_pcm_note_inherit, // inherit / RLE-able
             };
             if let Some(i) = cell.instrument {
                 let i = i as usize;
@@ -707,10 +718,12 @@ pub fn export_v04(song: &Song) -> Result<Vec<u8>, String> {
         return Err("song target is not Th3V04".into());
     }
     let profile = song.target.profile();
+    let vp = crate::variant::for_variant(song.target.variant_id())
+        .expect("Th3V04 has a registered VariantProfile");
     let (notes, volumes, instruments, samples) = scan_v04(song);
     let tempo = build_tempo_table(song);
     let bp = build_patterns(song, |ch, pidx| {
-        encode_pattern_v04(song, ch, pidx, &notes, &volumes, &instruments, &samples)
+        encode_pattern_v04(song, ch, pidx, &notes, &volumes, &instruments, &samples, vp)
     });
 
     let mut out: Vec<u8> = Vec::new();
@@ -727,6 +740,7 @@ pub fn export_v04(song: &Song) -> Result<Vec<u8>, String> {
     out.push(instruments.len() as u8);
     out.push(samples.len() as u8);
     write16be(&mut out, tempo.len() as u16);
+    debug_assert_eq!(out.len(), vp.header_len, "0x04 header length mismatch");
 
     // Tempo table.
     for e in &tempo {
@@ -800,7 +814,7 @@ pub fn export_v04(song: &Song) -> Result<Vec<u8>, String> {
             let resolved = resolved_sample_data(s, &profile, pcm_rate);
             let len = resolved.len().min(MAX_SAMPLE_LEN);
             let offset = sample_data.len();
-            let loop_start = s.loop_start.unwrap_or(0xFFFF);
+            let loop_start = s.loop_start.unwrap_or(vp.one_shot_sentinel);
             sample_dir.push((offset as u16, len as u16, loop_start));
             sample_data.extend_from_slice(&resolved[..len]);
         }

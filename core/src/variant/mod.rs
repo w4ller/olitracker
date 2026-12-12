@@ -55,16 +55,18 @@ pub struct VariantProfile {
     /// volume index on a note-less fade row (bit `i` set => channel `i`). 0x03:
     /// all three channels; 0x04: the two wavetable channels only; 0x05: none.
     pub volume_only_channels: u8,
-    /// Whether the note byte may be [`VariantProfile::note_inherit_sentinel`]
-    /// (`0xFF`) to inherit the running note (0x04 PCM channel). 0x03/0x05
-    /// inherit implicitly through RLE repeats instead.
-    pub note_inherit: bool,
-    /// Note-OFF sentinel byte (`0x60`, note index 96) written on a PCM/instrument
-    /// channel when the cell holds an explicit pause/off.
-    pub note_off_sentinel: u8,
-    /// Note-inherit sentinel byte (`0xFF`) used when
-    /// [`VariantProfile::note_inherit`] is set.
-    pub note_inherit_sentinel: u8,
+    /// Whether channel 2 is a PCM channel whose note byte is encoded with
+    /// explicit sentinels ([`VariantProfile::ch2_pcm_note_off`] /
+    /// [`VariantProfile::ch2_pcm_note_inherit`]) instead of RLE note
+    /// inheritance. 0x04: true; 0x03/0x05: false (all channels wavetable).
+    pub ch2_pcm_flags: bool,
+    /// Channel-2 PCM note-OFF sentinel (`0x60`, note index 96) written when the
+    /// cell holds an explicit pause/off; only meaningful when
+    /// [`VariantProfile::ch2_pcm_flags`] is set.
+    pub ch2_pcm_note_off: u8,
+    /// Channel-2 PCM note-inherit sentinel (`0xFF`, RLE-able); paired with
+    /// [`VariantProfile::ch2_pcm_flags`].
+    pub ch2_pcm_note_inherit: u8,
     /// Sample-directory loop-start sentinel (`0xFFFF`) meaning "one-shot / no
     /// loop".
     pub one_shot_sentinel: u16,
@@ -94,9 +96,9 @@ pub const VARIANTS_PROFILE: [VariantProfile; 3] = [
         record_stride: 4,
         header_len: 14,
         volume_only_channels: 0b111,
-        note_inherit: false,
-        note_off_sentinel: 0x60,
-        note_inherit_sentinel: 0xFF,
+        ch2_pcm_flags: false,
+        ch2_pcm_note_off: 0x60,
+        ch2_pcm_note_inherit: 0xFF,
         one_shot_sentinel: 0xFFFF,
         volume_only_flag: 0x80,
         cycles: measured::V03,
@@ -115,9 +117,9 @@ pub const VARIANTS_PROFILE: [VariantProfile; 3] = [
         record_stride: 4,
         header_len: 15,
         volume_only_channels: 0b011,
-        note_inherit: true,
-        note_off_sentinel: 0x60,
-        note_inherit_sentinel: 0xFF,
+        ch2_pcm_flags: true,
+        ch2_pcm_note_off: 0x60,
+        ch2_pcm_note_inherit: 0xFF,
         one_shot_sentinel: 0xFFFF,
         volume_only_flag: 0x80,
         cycles: measured::V04,
@@ -138,9 +140,9 @@ pub const VARIANTS_PROFILE: [VariantProfile; 3] = [
         record_stride: 2,
         header_len: 12,
         volume_only_channels: 0,
-        note_inherit: false,
-        note_off_sentinel: 0x60,
-        note_inherit_sentinel: 0xFF,
+        ch2_pcm_flags: false,
+        ch2_pcm_note_off: 0x60,
+        ch2_pcm_note_inherit: 0xFF,
         one_shot_sentinel: 0xFFFF,
         volume_only_flag: 0x80,
         cycles: measured::V05,
