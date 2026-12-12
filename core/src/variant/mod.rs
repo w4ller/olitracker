@@ -26,6 +26,10 @@ use crate::song::{EFFECT_BREAK, EFFECT_BPM};
 /// is a `const`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VariantProfile {
+    /// TH3 variant byte this profile describes (0x03, 0x04, 0x05).
+    pub variant_id: u8,
+    /// Stable human-readable name (matches [`crate::song::Target::name`]).
+    pub name: &'static str,
     /// Total DAC channels (wavetable + PCM).
     pub channels: usize,
     /// DAC resolution in bits (6 for the Thomson DAC).
@@ -52,6 +56,8 @@ pub struct VariantProfile {
 pub const VARIANTS_PROFILE: [VariantProfile; 3] = [
     // 0x03: 3 wavetable channels + volume + per-cell instruments.
     VariantProfile {
+        variant_id: 0x03,
+        name: "Th3V03",
         channels: 3,
         dac_bits: 6,
         per_channel_max: crate::song::WAVE_MAX,
@@ -63,6 +69,8 @@ pub const VARIANTS_PROFILE: [VariantProfile; 3] = [
     },
     // 0x04: 2 wavetable + 1 PCM channel; volume + per-cell instruments.
     VariantProfile {
+        variant_id: 0x04,
+        name: "Th3V04",
         channels: 3,
         dac_bits: 6,
         per_channel_max: crate::song::WAVE_MAX,
@@ -76,6 +84,8 @@ pub const VARIANTS_PROFILE: [VariantProfile; 3] = [
     // channel (not selectable per cell). Break/BPM are still honored via the
     // shared tempo table.
     VariantProfile {
+        variant_id: 0x05,
+        name: "Th3V05",
         channels: 3,
         dac_bits: 6,
         per_channel_max: crate::song::WAVE_MAX,
@@ -88,11 +98,9 @@ pub const VARIANTS_PROFILE: [VariantProfile; 3] = [
 ];
 
 /// Look up the [`VariantProfile`] for a variant ID, if it is known.
+///
+/// Searches [`VARIANTS_PROFILE`] by [`VariantProfile::variant_id`] so the
+/// registry order is irrelevant; unknown IDs return `None`.
 pub fn for_variant(variant: u8) -> Option<&'static VariantProfile> {
-    match variant {
-        0x03 => Some(&VARIANTS_PROFILE[0]),
-        0x04 => Some(&VARIANTS_PROFILE[1]),
-        0x05 => Some(&VARIANTS_PROFILE[2]),
-        _ => None,
-    }
+    VARIANTS_PROFILE.iter().find(|p| p.variant_id == variant)
 }
