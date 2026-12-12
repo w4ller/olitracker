@@ -569,8 +569,13 @@ fn parse(bin: &[u8]) -> Result<Raw, String> {
     }
     let mut cur = Cursor::new(bin, data_end, variant);
 
-    // ---- 5. Wavetables (one per used instrument; always 3 for 0x05) ----
-    let wave_count = if variant == 0x05 { 3 } else { ins_count };
+    // ---- 5. Wavetables (one per used instrument; one per channel when the
+    // variant fixes the instrument per channel, as 0x05 does) ----
+    let wave_count = if vp.supports_instrument {
+        ins_count
+    } else {
+        vp.channels
+    };
     let region = cur.pos;
     let mut wave_blocks = Vec::with_capacity(wave_count);
     for _ in 0..wave_count {
@@ -906,17 +911,17 @@ fn build(
                         } else {
                             dec.note(rec.note, warnings)
                         };
-                        let instrument = if variant == 0x05 {
-                            None
-                        } else {
+                        let instrument = if vp.supports_instrument {
                             dec.instrument(ch, rec.ins, warnings)
+                        } else {
+                            None
                         };
                         (note, instrument)
                     };
-                    let volume = if variant == 0x05 {
-                        None
-                    } else {
+                    let volume = if vp.supports_volume {
                         dec.volume(rec.vol, warnings)
+                    } else {
+                        None
                     };
                     if let Some(cell) = pat.rows.get_mut(row) {
                         cell.note = note;
@@ -1354,12 +1359,12 @@ fn build(
         ));
     }
 
-    // 0x05 has no per-cell instrument: a channel plays the instrument of its
-    // first wavetable cell, falling back to the fixed 0/21 square when it has
-    // none. Point each channel at its own waveform unless it already holds the
-    // fallback, and do it on the first cell scanned for that channel (order 0,
-    // row 0) so the exporter resolves the same block.
-    if variant == 0x05 {
+    // 0x05 has no per-cell instrument (supports_instrument is false): a channel
+    // plays the instrument of its first wavetable cell, falling back to the
+    // fixed 0/21 square when it has none. Point each channel at its own waveform
+    // unless it already holds the fallback, and do it on the first cell scanned
+    // for that channel (order 0, row 0) so the exporter resolves the same block.
+    if !vp.supports_instrument {
         let fallback: Vec<u8> = (0..WAVE_LEN)
             .map(|j| if j < WAVE_LEN / 2 { WAVE_MAX } else { 0 })
             .collect();
@@ -1708,7 +1713,7 @@ fn check_references(raw: &Raw, dec: &Decode, warnings: &mut Vec<String>) {
                 if let Some(&n) = dec.notes.get(note_idx as usize) {
                     notes.insert(n);
                 }
-                if variant == 0x05 {
+                if !vp.supports_instrument {
                     continue;
                 }
                 if let Some(&v) = dec.volumes.get(rec.vol as usize) {
@@ -1730,7 +1735,7 @@ fn check_references(raw: &Raw, dec: &Decode, warnings: &mut Vec<String>) {
 
     // Entries the exporter always emits.
     notes.insert(NOTE_PAUSE);
-    if variant != 0x05 {
+    if vp.supports_volume {
         // Every variant with a volume table stores level 15, referenced or not
         // (see `th3::scan`), so a table without it re-exports with one more block.
         volumes.insert(15);
@@ -1750,14 +1755,14 @@ fn check_references(raw: &Raw, dec: &Decode, warnings: &mut Vec<String>) {
         ));
     }
     let added: Vec<u8> = notes.difference(&stored_notes).copied().collect();
-    if !added.is_empty() && variant != 0x05 {
+    if !added.is_empty() && vp.supports_volume {
         warnings.push(format!(
             "{banner}: the note list does not store {} although the exporter always emits it",
             csv(&added)
         ));
     }
 
-    if variant != 0x05 {
+    if vp.supports_volume {
         let stored_vols: BTreeSet<u8> = dec.volumes.iter().copied().collect();
         let unused: Vec<u8> = stored_vols.difference(&volumes).copied().collect();
         if !unused.is_empty() {
