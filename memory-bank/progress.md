@@ -678,6 +678,33 @@
         on the asm side (`tests/run_tests.py`, `hashlib`): `core` has no hashing
         dependency. Variant 0x06 must be `round_trip unchecked` (no 0x06
         importer), asserted against the variant registry.
+- [x] CI + vendored asm listings (offline drift gate for `measured.rs`):
+      - `tools/gen_profiles.py` gained `--source {auto,sibling,vendor}` (auto =
+        the sibling checkout when it has the three `.lst`, else the vendored
+        copies) and `--vendor` (copy the live sibling `.lst` + pin `COMMIT`).
+      - `tools/vendor/asm/{main,main_pcm_loop,main_simple}.lst` are the asm6809
+        2.17 listings of commit `3bc4819`, built from a clean checkout with
+        zero-filled placeholders in place of the players' `INCLUDEBIN` test
+        songs. The payload sits after all code and labels, so every address and
+        instruction is unchanged: verified against a build with the real
+        `provafade.bin` (only the `INCLUDEBIN` line differs, same numbers), and
+        no personal song bytes reach the repository (payload region is all
+        zeros; a needle from the real song is absent). `tools/vendor/README.md`
+        records the provenance and the refresh recipe.
+      - `measured.rs` now also carries `ASM_LST_SHA256`: SHA-256 over the *code
+        region* of the three listings (every line before the `SONGDATA:`
+        label). `--check` compares that hash and the measured numbers — and
+        takes `ASM_COMMIT` from the committed file — so an unrelated asm commit
+        (HEAD moved, listings identical) or a different song payload no longer
+        fails, while a changed instruction byte does. All four cases verified.
+        `ASM_COMMIT` is informational only.
+      - `.github/workflows/ci.yml`: `ubuntu-latest`, checkout this repo only,
+        `setup-python`, `gen_profiles.py --check --source vendor`,
+        `dtolnay/rust-toolchain@1.75.0`, apt alsa/x11/gl/wayland, then
+        `cargo test --workspace --locked` (green here: 70 core unit + 89
+        integration + 129 UI) and `cargo build --workspace --all-targets
+        --locked` (0 warnings). `core/tests/songs_conformance.rs` self-skips
+        without the sibling `songs/`; documented in the workflow.
 
 ## In progress
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.

@@ -1,0 +1,52 @@
+name: CI
+
+# CI is self-contained: it measures the *vendored* asm6809 listings in
+# tools/vendor/asm (see tools/vendor/README.md), so it never checks out the
+# sibling olitracker3v_asm repository and never needs asm6809.
+#
+# Refresh the vendored listings deliberately, on a machine with that checkout:
+#   python3 tools/gen_profiles.py --vendor && python3 tools/gen_profiles.py
+#
+# core/tests/songs_conformance.rs (Step 5) needs the sibling `songs/` directory
+# and skips itself when it is absent, so the song contract stays a local gate.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: profiles + workspace tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Python (tools/gen_profiles.py is stdlib only)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: measured.rs matches the vendored listings
+        run: python3 tools/gen_profiles.py --check --source vendor
+
+      - name: Rust toolchain (workspace rust-version)
+        uses: dtolnay/rust-toolchain@1.75.0
+
+      - name: System libraries (cpal/alsa, eframe/x11+gl+wayland)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libxi-dev libxcursor-dev libxrandr-dev \
+            libgl1-mesa-dev libwayland-dev
+
+      - name: cargo test --workspace
+        run: cargo test --workspace --locked
+
+      - name: cargo build --workspace --all-targets (warning gate)
+        run: cargo build --workspace --all-targets --locked

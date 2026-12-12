@@ -1,0 +1,893 @@
+3000                          ORG     $3000
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; Player per Exporter A (TH3 v0x05):
+                      ; 3 canali wavetable, niente volume, uno strumento fisso per canale.
+                      ; Record pattern da 2 byte: (noteIdx, repeat).
+                      ; Derivato da main.asm (v0x03) eliminando volume e indirezione strumenti.
+                      ;
+                      ; Header del binario (12 byte):
+                      ;   0..3   TH3 + versione (0x05)
+                      ;   4..5   orderCount
+                      ;   6      patCount0
+                      ;   7      patCount1
+                      ;   8      patCount2
+                      ;   9      N
+                      ;   10..11 tempoEventCount
+                      ; ---------------------------------------------------------------------------
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; Hardware constants
+                      ; ---------------------------------------------------------------------------
+A7CF                  DAC_CTRL        EQU     $A7CF
+A7CD                  DAC_DATA        EQU     $A7CD
+                      
+000C                  HEADER_SIZE     EQU     12
+0002                  ROW_SIZE        EQU     2
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; START
+                      ; ---------------------------------------------------------------------------
+3000                  oliv3_START:
+3000 1A50                     ORCC    #$50
+                      
+3002 8640                     LDA     #$40
+3004 1F8B                     TFR     A,DP
+                      
+3006 BD3268                   JSR     oliv3_InitDAC
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; 1. Parsing header
+                      ; ---------------------------------------------------------------------------
+3009 8E6000                   LDX     #SONGDATA
+300C 3004                     LEAX    4,X
+                      
+                              ; orderCount
+300E EC84                     LDD     ,X
+3010 DD24                     STD     <oliv3_orderCount
+3012 3002                     LEAX    2,X
+                      
+                              ; pattern count for each channel
+3014 A680                     LDA     ,X+
+3016 9736                     STA     <oliv3_patCount0
+                      
+3018 A680                     LDA     ,X+
+301A 9737                     STA     <oliv3_patCount1
+                      
+301C A680                     LDA     ,X+
+301E 9738                     STA     <oliv3_patCount2
+                      
+                              ; N
+3020 A680                     LDA     ,X+
+3022 9735                     STA     <oliv3_N
+                      
+                              ; number of tempo events
+3024 EC84                     LDD     ,X
+3026 DD2D                     STD     <oliv3_tempoEventCount
+3028 3002                     LEAX    2,X
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; 2. Calculating pointers
+                      ; ---------------------------------------------------------------------------
+                      
+                              ; tempoPtr = SONGDATA + HEADER_SIZE
+302A CC600C                   LDD     #SONGDATA+HEADER_SIZE
+302D DD2B                     STD     <oliv3_tempoPtr
+                      
+                              ; orderPtr = tempoPtr + tempoEventCount * 4
+302F DC2D                     LDD     <oliv3_tempoEventCount
+3031 58                       LSLB
+3032 49                       ROLA
+3033 58                       LSLB
+3034 49                       ROLA
+                      
+3035 D32B                     ADDD    <oliv3_tempoPtr
+3037 DD1E                     STD     <oliv3_orderPtr
+3039 DD20                     STD     <oliv3_orderStart
+                      
+                              ; orderEnd = orderPtr + orderCount * 4
+303B DC24                     LDD     <oliv3_orderCount
+303D 58                       LSLB
+303E 49                       ROLA
+303F 58                       LSLB
+3040 49                       ROLA
+                      
+3041 D31E                     ADDD    <oliv3_orderPtr
+3043 DD22                     STD     <oliv3_orderEnd
+                      
+                              ; dirPtr = orderEnd
+3045 DC22                     LDD     <oliv3_orderEnd
+3047 DD3D                     STD     <oliv3_dirPtr
+                      
+                              ; patternDataBase =
+                              ; dirPtr + (patCount0 + patCount1 + patCount2) * 3
+3049 9636                     LDA     <oliv3_patCount0
+304B 9B37                     ADDA    <oliv3_patCount1
+304D 9B38                     ADDA    <oliv3_patCount2
+                      
+304F C603                     LDB     #3
+3051 3D                       MUL
+                      
+3052 D33D                     ADDD    <oliv3_dirPtr
+3054 DD1A                     STD     <oliv3_patternDataBase
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; 3. Relocating directory and calculating pattern size
+                      ; ---------------------------------------------------------------------------
+3056 109E3D                   LDY     <oliv3_dirPtr
+                      
+3059 CC0000                   LDD     #0
+305C DD1C                     STD     <oliv3_totalPatSize
+                      
+                              ; Channel 0
+305E D636                     LDB     <oliv3_patCount0
+3060 BD30F9                   JSR     oliv3_relocChannel
+                      
+                              ; Channel 1
+3063 D637                     LDB     <oliv3_patCount1
+3065 BD30F9                   JSR     oliv3_relocChannel
+                      
+                              ; Channel 2
+3068 D638                     LDB     <oliv3_patCount2
+306A BD30F9                   JSR     oliv3_relocChannel
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; 4. Wavetable (fisse per canale) e tabella frequenze
+                      ;
+                      ; waveBase0 = patternDataBase + totalPatSize
+                      ; waveBase1 = waveBase0 + 256
+                      ; waveBase2 = waveBase1 + 256
+                      ; freqPtr   = waveBase2 + 256
+                      ; ---------------------------------------------------------------------------
+306D DC1A                     LDD     <oliv3_patternDataBase
+306F D31C                     ADDD    <oliv3_totalPatSize
+3071 DD04                     STD     <oliv3_waveBase0
+                      
+3073 C30100                   ADDD    #256
+3076 DD0C                     STD     <oliv3_waveBase1
+                      
+3078 C30100                   ADDD    #256
+307B DD14                     STD     <oliv3_waveBase2
+                      
+307D C30100                   ADDD    #256
+3080 DD18                     STD     <oliv3_freqPtr
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; 5. Initialize repeat counters and first order
+                      ; ---------------------------------------------------------------------------
+3082 0F40                     CLR     <oliv3_repeatCnt0
+3084 0F41                     CLR     <oliv3_repeatCnt1
+3086 0F42                     CLR     <oliv3_repeatCnt2
+                      
+3088 9E1E                     LDX     <oliv3_orderPtr
+308A BD3112                   JSR     oliv3_LoadOrderFromX
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; 6. Initialize tempo
+                      ; ---------------------------------------------------------------------------
+308D BD318A                   JSR     oliv3_InitTempo
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; 7. Reset phases
+                      ; ---------------------------------------------------------------------------
+3090 0F00                     CLR     <oliv3_phase0
+3092 0F01                     CLR     <oliv3_phase0+1
+                      
+3094 0F08                     CLR     <oliv3_phase1
+3096 0F09                     CLR     <oliv3_phase1+1
+                      
+3098 0F10                     CLR     <oliv3_phase2
+309A 0F11                     CLR     <oliv3_phase2+1
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; 8. Load first row
+                      ; ---------------------------------------------------------------------------
+309C BD31F2                   JSR     oliv3_NextRow
+                      
+309F DE27                     LDU     <oliv3_samplesPerRow
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; 9. MainLoop
+                      ;
+                      ; Conteggio cicli grezzo per iterazione (senza volume):
+                      ;   canale 0   37   (LDD 5, ADDD 6, STD 6, LDX 5, LDB 4, ABX 3, LDA 4, STA 4)
+                      ;   canale 1   41   (come sopra + ADDA 4 + STA 4)
+                      ;   canale 2   37   (senza STA finale, accumula in A)
+                      ;   STA DAC     5
+                      ;   contatore  15   (LEAU 8, CMPU 4, BNE 3)
+                      ;   totale   ~135 cicli grezzi
+                      ; ---------------------------------------------------------------------------
+30A1                  oliv3_MainLoop:
+                      
+                              ; ---- Channel 0 ----
+30A1 DC00                     LDD     <oliv3_phase0
+30A3 D302                     ADDD    <oliv3_freq0
+30A5 DD00                     STD     <oliv3_phase0
+                      
+30A7 9E04                     LDX     <oliv3_waveBase0
+30A9 D600                     LDB     <oliv3_phase0
+30AB 3A                       ABX
+30AC A684                     LDA     ,X
+                      
+30AE 973C                     STA     <oliv3_sum
+                      
+                      
+                              ; ---- Channel 1 ----
+30B0 DC08                     LDD     <oliv3_phase1
+30B2 D30A                     ADDD    <oliv3_freq1
+30B4 DD08                     STD     <oliv3_phase1
+                      
+30B6 9E0C                     LDX     <oliv3_waveBase1
+30B8 D608                     LDB     <oliv3_phase1
+30BA 3A                       ABX
+30BB A684                     LDA     ,X
+                      
+30BD 9B3C                     ADDA    <oliv3_sum
+30BF 973C                     STA     <oliv3_sum
+                      
+                      
+                              ; ---- Channel 2 ----
+30C1 DC10                     LDD     <oliv3_phase2
+30C3 D312                     ADDD    <oliv3_freq2
+30C5 DD10                     STD     <oliv3_phase2
+                      
+30C7 9E14                     LDX     <oliv3_waveBase2
+30C9 D610                     LDB     <oliv3_phase2
+30CB 3A                       ABX
+30CC A684                     LDA     ,X
+                      
+30CE 9B3C                     ADDA    <oliv3_sum
+                      
+                      
+                              ; Send to DAC
+30D0 B7A7CD                   STA     DAC_DATA
+                      
+                      
+                              ; Row sample counter
+30D3 335F                     LEAU    -1,U
+30D5 11830000                 CMPU    #0
+30D9 26C6                     BNE     oliv3_MainLoop
+                      
+                      
+                              ; End of row
+30DB BD31F2                   JSR     oliv3_NextRow
+                      
+30DE 9643                     LDA     <oliv3_songFinished
+30E0 2705                     BEQ     oliv3_noSongRestart
+                      
+30E2 0F43                     CLR     <oliv3_songFinished
+30E4 BD30EC                   JSR     oliv3_ResetTempo
+                      
+30E7                  oliv3_noSongRestart:
+30E7 DE27                     LDU     <oliv3_samplesPerRow
+30E9 7E30A1                   JMP     oliv3_MainLoop
+                      
+                      
+30EC                  oliv3_ResetTempo:
+                              ; playRow = 0
+30EC 0F31                     CLR     <oliv3_currentRow
+30EE 0F32                     CLR     <oliv3_currentRow+1
+                      
+                              ; tempoPtr = first event of tempo table
+30F0 CC600C                   LDD     #SONGDATA+HEADER_SIZE
+30F3 DD2B                     STD     <oliv3_tempoPtr
+                      
+                              ; Reload event 0 and prepare the next one
+30F5 BD318A                   JSR     oliv3_InitTempo
+                      
+30F8 39                       RTS
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; relocChannel
+                      ;
+                      ; Directory entry:
+                      ;   word dataOffset relative to SONGDATA
+                      ;   byte physicalLength (numero di record da 2 byte)
+                      ;
+                      ; Converts dataOffset to absolute address by adding SONGDATA.
+                      ; ---------------------------------------------------------------------------
+30F9                  oliv3_relocChannel:
+30F9 D73F                     STB     <oliv3_patRemaining
+                      
+30FB                  oliv3_relocLoop:
+                              ; dataOffset
+30FB ECA4                     LDD     ,Y
+30FD C36000                   ADDD    #SONGDATA
+3100 EDA4                     STD     ,Y
+                      
+                              ; physicalLength * 2
+3102 E622                     LDB     2,Y
+3104 4F                       CLRA
+                      
+3105 58                       LSLB
+3106 49                       ROLA
+                      
+                              ; totalPatSize += physicalLength * 2
+3107 D31C                     ADDD    <oliv3_totalPatSize
+3109 DD1C                     STD     <oliv3_totalPatSize
+                      
+                              ; next directory entry
+310B 3123                     LEAY    3,Y
+                      
+310D 0A3F                     DEC     <oliv3_patRemaining
+310F 26EA                     BNE     oliv3_relocLoop
+                      
+3111 39                       RTS
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; LoadOrderFromX
+                      ; ---------------------------------------------------------------------------
+3112                  oliv3_LoadOrderFromX:
+                              ; Reset repeat counters
+3112 0F40                     CLR     <oliv3_repeatCnt0
+3114 0F41                     CLR     <oliv3_repeatCnt1
+3116 0F42                     CLR     <oliv3_repeatCnt2
+                      
+                              ; Read order
+3118 A680                     LDA     ,X+
+311A 9739                     STA     <oliv3_patId0
+                      
+311C A680                     LDA     ,X+
+311E 973A                     STA     <oliv3_patId1
+                      
+3120 A680                     LDA     ,X+
+3122 973B                     STA     <oliv3_patId2
+                      
+3124 A680                     LDA     ,X+
+3126 9726                     STA     <oliv3_rowRemain
+                      
+                      
+                              ; patternPtr0 = dirPtr + patId0 * 3
+3128 DC3D                     LDD     <oliv3_dirPtr
+312A 3406                     PSHS    D
+                      
+312C 9639                     LDA     <oliv3_patId0
+312E C603                     LDB     #3
+3130 3D                       MUL
+                      
+3131 E3E1                     ADDD    ,S++
+3133 DD06                     STD     <oliv3_patternPtr0
+                      
+                      
+                              ; patternPtr1 =
+                              ; dirPtr + patCount0*3 + patId1*3
+3135 DC3D                     LDD     <oliv3_dirPtr
+3137 3406                     PSHS    D
+                      
+3139 9636                     LDA     <oliv3_patCount0
+313B C603                     LDB     #3
+313D 3D                       MUL
+                      
+313E E3E1                     ADDD    ,S++
+3140 3406                     PSHS    D
+                      
+3142 963A                     LDA     <oliv3_patId1
+3144 C603                     LDB     #3
+3146 3D                       MUL
+                      
+3147 E3E1                     ADDD    ,S++
+3149 DD0E                     STD     <oliv3_patternPtr1
+                      
+                      
+                              ; patternPtr2 =
+                              ; dirPtr + (patCount0+patCount1)*3 + patId2*3
+314B DC3D                     LDD     <oliv3_dirPtr
+314D 3406                     PSHS    D
+                      
+314F 9636                     LDA     <oliv3_patCount0
+3151 9B37                     ADDA    <oliv3_patCount1
+3153 C603                     LDB     #3
+3155 3D                       MUL
+                      
+3156 E3E1                     ADDD    ,S++
+3158 3406                     PSHS    D
+                      
+315A 963B                     LDA     <oliv3_patId2
+315C C603                     LDB     #3
+315E 3D                       MUL
+                      
+315F E3E1                     ADDD    ,S++
+3161 DD16                     STD     <oliv3_patternPtr2
+                      
+                      
+                              ; Read already relocated addresses
+3163 9E06                     LDX     <oliv3_patternPtr0
+3165 EC84                     LDD     ,X
+3167 DD06                     STD     <oliv3_patternPtr0
+                      
+3169 9E0E                     LDX     <oliv3_patternPtr1
+316B EC84                     LDD     ,X
+316D DD0E                     STD     <oliv3_patternPtr1
+                      
+316F 9E16                     LDX     <oliv3_patternPtr2
+3171 EC84                     LDD     ,X
+3173 DD16                     STD     <oliv3_patternPtr2
+                      
+                      
+                              ; Advance orderPtr
+3175 DC1E                     LDD     <oliv3_orderPtr
+3177 C30004                   ADDD    #4
+317A DD1E                     STD     <oliv3_orderPtr
+                      
+                              ; Wrap order
+317C 109322                   CMPD    <oliv3_orderEnd
+317F 2508                     BLO     oliv3_noOrderWrap
+                      
+                              ; End of song: signal loop
+3181 DC20                     LDD     <oliv3_orderStart
+3183 DD1E                     STD     <oliv3_orderPtr
+                      
+3185 8601                     LDA     #1
+3187 9743                     STA     <oliv3_songFinished
+                      
+3189                  oliv3_noOrderWrap:
+3189 39                       RTS
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; InitTempo
+                      ;
+                      ; tempoPtr points to the first event:
+                      ;
+                      ;   word absoluteRow
+                      ;   word samplesPerRow
+                      ; ---------------------------------------------------------------------------
+318A                  oliv3_InitTempo:
+318A 0F31                     CLR     <oliv3_currentRow
+318C 0F32                     CLR     <oliv3_currentRow+1
+                      
+318E DC2D                     LDD     <oliv3_tempoEventCount
+3190 2724                     BEQ     oliv3_tempoTableInvalid
+                      
+3192 DD2F                     STD     <oliv3_tempoEventsLeft
+                      
+3194 9E2B                     LDX     <oliv3_tempoPtr
+                      
+                              ; Skip absoluteRow of initial event
+3196 3002                     LEAX    2,X
+                      
+                              ; Read initial samplesPerRow
+3198 EC84                     LDD     ,X
+319A DD27                     STD     <oliv3_samplesPerRow
+319C DD29                     STD     <oliv3_rowCounter
+319E 3002                     LEAX    2,X
+                      
+                              ; Remaining eventCount - 1 events
+31A0 DC2F                     LDD     <oliv3_tempoEventsLeft
+31A2 830001                   SUBD    #1
+31A5 DD2F                     STD     <oliv3_tempoEventsLeft
+                      
+                              ; X points to next event
+31A7 9F2B                     STX     <oliv3_tempoPtr
+                      
+31A9 2705                     BEQ     oliv3_noMoreTempoEvents
+                      
+                              ; Preload the row of the next event
+31AB EC84                     LDD     ,X
+31AD DD33                     STD     <oliv3_nextTempoRow
+                      
+31AF 39                       RTS
+                      
+31B0                  oliv3_noMoreTempoEvents:
+31B0 CCFFFF                   LDD     #$FFFF
+31B3 DD33                     STD     <oliv3_nextTempoRow
+                      
+31B5 39                       RTS
+                      
+31B6                  oliv3_tempoTableInvalid:
+31B6 CC0001                   LDD     #1
+31B9 DD27                     STD     <oliv3_samplesPerRow
+31BB DD29                     STD     <oliv3_rowCounter
+                      
+31BD 0F2F                     CLR     <oliv3_tempoEventsLeft
+                      
+31BF CCFFFF                   LDD     #$FFFF
+31C2 DD33                     STD     <oliv3_nextTempoRow
+                      
+31C4 39                       RTS
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; CheckTempo
+                      ;
+                      ; currentRow = row about to be loaded
+                      ; tempoPtr points to the next unapplied event
+                      ; ---------------------------------------------------------------------------
+31C5                  oliv3_CheckTempo:
+31C5 DC2F                     LDD     <oliv3_tempoEventsLeft
+31C7 2728                     BEQ     oliv3_checkTempoDone
+                      
+31C9 DC31                     LDD     <oliv3_currentRow
+31CB 109333                   CMPD    <oliv3_nextTempoRow
+31CE 2621                     BNE     oliv3_checkTempoDone
+                      
+                              ; tempoPtr points to:
+                              ; word absoluteRow
+                              ; word samplesPerRow
+31D0 9E2B                     LDX     <oliv3_tempoPtr
+                      
+                              ; Skip absoluteRow
+31D2 3002                     LEAX    2,X
+                      
+                              ; Load samplesPerRow
+31D4 EC84                     LDD     ,X
+31D6 DD27                     STD     <oliv3_samplesPerRow
+                      
+                              ; Next event
+31D8 3002                     LEAX    2,X
+31DA 9F2B                     STX     <oliv3_tempoPtr
+                      
+                              ; Consume event
+31DC DC2F                     LDD     <oliv3_tempoEventsLeft
+31DE 830001                   SUBD    #1
+31E1 DD2F                     STD     <oliv3_tempoEventsLeft
+                      
+31E3 2707                     BEQ     oliv3_tempoFinished
+                      
+                              ; Preload next absoluteRow
+31E5 9E2B                     LDX     <oliv3_tempoPtr
+31E7 EC84                     LDD     ,X
+31E9 DD33                     STD     <oliv3_nextTempoRow
+                      
+31EB 39                       RTS
+                      
+31EC                  oliv3_tempoFinished:
+31EC CCFFFF                   LDD     #$FFFF
+31EF DD33                     STD     <oliv3_nextTempoRow
+                      
+31F1                  oliv3_checkTempoDone:
+31F1 39                       RTS
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; NextRow
+                      ;
+                      ; Record da 2 byte: (noteIdx, repeat). Niente strumento, niente volume.
+                      ; ---------------------------------------------------------------------------
+31F2                  oliv3_NextRow:
+                              ; Apply tempo for the row about to be loaded
+31F2 BD31C5                   JSR     oliv3_CheckTempo
+                      
+                      
+                              ; ---- Channel 0 ----
+31F5 9640                     LDA     <oliv3_repeatCnt0
+31F7 261A                     BNE     oliv3_skipRead0
+                      
+31F9 9E06                     LDX     <oliv3_patternPtr0
+                      
+31FB A680                     LDA     ,X+                 ; noteIdx
+31FD E680                     LDB     ,X+                 ; repeat
+31FF D740                     STB     <oliv3_repeatCnt0
+                      
+3201 9F06                     STX     <oliv3_patternPtr0
+                      
+                              ; Frequency
+3203 9E18                     LDX     <oliv3_freqPtr
+3205 1F89                     TFR     A,B
+3207 58                       LSLB
+3208 3A                       ABX
+3209 EC84                     LDD     ,X
+320B DD02                     STD     <oliv3_freq0
+                      
+                              ; New record: reset phase
+320D 0F00                     CLR     <oliv3_phase0
+320F 0F01                     CLR     <oliv3_phase0+1
+                      
+3211 2002                     BRA     oliv3_doneCh0
+                      
+3213                  oliv3_skipRead0:
+3213 0A40                     DEC     <oliv3_repeatCnt0
+                      
+3215                  oliv3_doneCh0:
+                      
+                      
+                              ; ---- Channel 1 ----
+3215 9641                     LDA     <oliv3_repeatCnt1
+3217 261A                     BNE     oliv3_skipRead1
+                      
+3219 9E0E                     LDX     <oliv3_patternPtr1
+                      
+321B A680                     LDA     ,X+
+321D E680                     LDB     ,X+
+321F D741                     STB     <oliv3_repeatCnt1
+                      
+3221 9F0E                     STX     <oliv3_patternPtr1
+                      
+3223 9E18                     LDX     <oliv3_freqPtr
+3225 1F89                     TFR     A,B
+3227 58                       LSLB
+3228 3A                       ABX
+3229 EC84                     LDD     ,X
+322B DD0A                     STD     <oliv3_freq1
+                      
+322D 0F08                     CLR     <oliv3_phase1
+322F 0F09                     CLR     <oliv3_phase1+1
+                      
+3231 2002                     BRA     oliv3_doneCh1
+                      
+3233                  oliv3_skipRead1:
+3233 0A41                     DEC     <oliv3_repeatCnt1
+                      
+3235                  oliv3_doneCh1:
+                      
+                      
+                              ; ---- Channel 2 ----
+3235 9642                     LDA     <oliv3_repeatCnt2
+3237 261A                     BNE     oliv3_skipRead2
+                      
+3239 9E16                     LDX     <oliv3_patternPtr2
+                      
+323B A680                     LDA     ,X+
+323D E680                     LDB     ,X+
+323F D742                     STB     <oliv3_repeatCnt2
+                      
+3241 9F16                     STX     <oliv3_patternPtr2
+                      
+3243 9E18                     LDX     <oliv3_freqPtr
+3245 1F89                     TFR     A,B
+3247 58                       LSLB
+3248 3A                       ABX
+3249 EC84                     LDD     ,X
+324B DD12                     STD     <oliv3_freq2
+                      
+324D 0F10                     CLR     <oliv3_phase2
+324F 0F11                     CLR     <oliv3_phase2+1
+                      
+3251 2002                     BRA     oliv3_doneCh2
+                      
+3253                  oliv3_skipRead2:
+3253 0A42                     DEC     <oliv3_repeatCnt2
+                      
+3255                  oliv3_doneCh2:
+                      
+                      
+                              ; End of order/row
+3255 0A26                     DEC     <oliv3_rowRemain
+3257 9626                     LDA     <oliv3_rowRemain
+3259 2605                     BNE     oliv3_noNewOrder
+                      
+325B 9E1E                     LDX     <oliv3_orderPtr
+325D BD3112                   JSR     oliv3_LoadOrderFromX
+                      
+3260                  oliv3_noNewOrder:
+                              ; Next row
+3260 DC31                     LDD     <oliv3_currentRow
+3262 C30001                   ADDD    #1
+3265 DD31                     STD     <oliv3_currentRow
+                      
+3267 39                       RTS
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; InitDAC
+                      ; ---------------------------------------------------------------------------
+3268                  oliv3_InitDAC:
+3268 B6A7CF                   LDA     DAC_CTRL
+326B 84FB                     ANDA    #$FB
+326D B7A7CF                   STA     DAC_CTRL
+                      
+3270 C63F                     LDB     #$3F
+3272 F7A7CD                   STB     DAC_DATA
+                      
+3275 8A04                     ORA     #$04
+3277 B7A7CF                   STA     DAC_CTRL
+                      
+327A 39                       RTS
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; End of code
+                      ; ---------------------------------------------------------------------------
+327B                  CODE_END       EQU     *
+                      
+                      
+327B                          ORG     CODE_END
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; Direct Page variables
+                      ; ---------------------------------------------------------------------------
+4000                          ORG     $4000
+                      
+4000                  oliv3_phase0:          RMB 2
+4002                  oliv3_freq0:           RMB 2
+4004                  oliv3_waveBase0:       RMB 2
+4006                  oliv3_patternPtr0:     RMB 2
+                      
+4008                  oliv3_phase1:          RMB 2
+400A                  oliv3_freq1:           RMB 2
+400C                  oliv3_waveBase1:       RMB 2
+400E                  oliv3_patternPtr1:     RMB 2
+                      
+4010                  oliv3_phase2:          RMB 2
+4012                  oliv3_freq2:           RMB 2
+4014                  oliv3_waveBase2:       RMB 2
+4016                  oliv3_patternPtr2:     RMB 2
+                      
+4018                  oliv3_freqPtr:         RMB 2
+401A                  oliv3_patternDataBase: RMB 2
+401C                  oliv3_totalPatSize:    RMB 2
+                      
+401E                  oliv3_orderPtr:        RMB 2
+4020                  oliv3_orderStart:      RMB 2
+4022                  oliv3_orderEnd:        RMB 2
+4024                  oliv3_orderCount:      RMB 2
+                      
+4026                  oliv3_rowRemain:       RMB 1
+4027                  oliv3_samplesPerRow:   RMB 2
+4029                  oliv3_rowCounter:      RMB 2
+                      
+402B                  oliv3_tempoPtr:        RMB 2
+402D                  oliv3_tempoEventCount: RMB 2
+402F                  oliv3_tempoEventsLeft: RMB 2
+4031                  oliv3_currentRow:      RMB 2
+4033                  oliv3_nextTempoRow:    RMB 2
+                      
+4035                  oliv3_N:               RMB 1
+                      
+4036                  oliv3_patCount0:       RMB 1
+4037                  oliv3_patCount1:       RMB 1
+4038                  oliv3_patCount2:       RMB 1
+                      
+4039                  oliv3_patId0:          RMB 1
+403A                  oliv3_patId1:          RMB 1
+403B                  oliv3_patId2:          RMB 1
+                      
+403C                  oliv3_sum:             RMB 1
+403D                  oliv3_dirPtr:          RMB 2
+403F                  oliv3_patRemaining:    RMB 1
+                      
+4040                  oliv3_repeatCnt0:      RMB 1
+4041                  oliv3_repeatCnt1:      RMB 1
+4042                  oliv3_repeatCnt2:      RMB 1
+                      
+4043                  oliv3_songFinished:    RMB 1
+                      
+                      
+                      ; ---------------------------------------------------------------------------
+                      ; Data
+                      ; ---------------------------------------------------------------------------
+6000                          ORG     $6000
+6000                  SONGDATA:
+6000 0000000000000000         INCLUDEBIN "thurrican3vsimple.bin"
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+     0000000000000000
+                      
+6400                          END     oliv3_START

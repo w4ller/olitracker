@@ -14,7 +14,7 @@
 
 mod measured;
 
-pub use measured::{VariantCycles, ASM_COMMIT};
+pub use measured::{VariantCycles, ASM_COMMIT, ASM_LST_SHA256};
 
 use crate::song::{EFFECT_BREAK, EFFECT_BPM};
 
