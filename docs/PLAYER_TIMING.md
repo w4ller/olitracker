@@ -276,9 +276,18 @@ walks all **216** paths:
 So under the datasheet timing table the residual spread is **311..314** (<=3
 cycles), not the `min = max = 311` the padding was tuned for: the hand padding
 priced a few prefixed/indexed forms slightly cheaper. This is informational -
-fx06 is **not** an export target (0x04 exports use `main_pcm_loop.lst`) - and it
-also serves as the walker's regression fixture (cf. the asm checkout's own
-`tools/check_cycles_fx06.js`).
+fx06 has no exporter (0x04 exports use `main_pcm_loop.lst`); it is an
+import/preview target - and it also serves as the walker's regression fixture
+(cf. the asm checkout's own `tools/check_cycles_fx06.js`).
+
+For the Rust preview the two loops measure **200 cycles** each
+(`oliv3_MainLoop` and `oliv3_MainLoopWave`, stored as
+`variant::measured::V06`). `TICKS_PER_ROW = 6`; each row's sample count comes
+from the imported file's tempo table (`ComputeTicks`: `spr / 6`, the last tick
+gets the remainder), so 0x06 deliberately has no `Timing`/`samples_per_row`
+formula. The tick stage is priced at 311 cycles (the asm's `--expect` and the
+emulator's isochrony check); the 311..314 spread above is the datasheet
+residual, not a per-path budget.
 
 ```
 python3 tools/cycle6809.py --lst target/asm/main_pcm_loop_fx06.lst --entry oliv3_ProcessTick

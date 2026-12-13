@@ -485,3 +485,52 @@ fn export_of_loaded_song_matches_original_for_demos() {
         );
     }
 }
+
+#[test]
+fn v06_assets_round_trip_through_olt() {
+    let mut song = Song::new(Target::Th3V06);
+    song.name = "v06".into();
+    song.set_pattern_length(4);
+    song.orders = vec![[0, 0, 0]];
+    let mut freq = [0u16; 97];
+    for (i, v) in freq.iter_mut().enumerate() {
+        *v = 100 + i as u16;
+    }
+    freq[96] = 0;
+    let mut inc = [0u32; 97];
+    for (i, v) in inc.iter_mut().enumerate() {
+        *v = 0x0001_0000 + i as u32;
+    }
+    let mut row = [0u8; 22];
+    for (i, v) in row.iter_mut().enumerate() {
+        *v = i as u8;
+    }
+    let rec = olitracker_core::fx::Record {
+        note: 48,
+        ins: 0,
+        vol: 0,
+        fx_type: 2,
+        fx_param: 4,
+        repeat: 3,
+    };
+    let patterns = [vec![vec![rec]], vec![Vec::new()], vec![Vec::new()]];
+    song.th3_v06 = Some(Th3V06Assets {
+        freq,
+        pcm_increments: inc,
+        volume_rows: vec![row],
+        patterns,
+        play_lengths: vec![4],
+        tempo: vec![(0, 60)],
+    });
+
+    let text = save_to_string(&song);
+    assert!(text.contains("[th3_v06]"), "the raw tables must be persisted");
+    let loaded = load_from_str(&text).expect("reload the 0x06 project");
+    assert_eq!(loaded.target, Target::Th3V06);
+    assert_eq!(
+        loaded.th3_v06, song.th3_v06,
+        "imported 0x06 tables must survive Save/Open unchanged"
+    );
+    assert_eq!(save_to_string(&loaded), text, "the saved text is stable");
+}
+

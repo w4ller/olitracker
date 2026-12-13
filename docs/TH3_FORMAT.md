@@ -210,13 +210,16 @@ channel. No volume table (the player has no volume handling).
 
 ## Variant 0x06 — 2 wavetable channels + 1 PCM/wavetable channel, per-channel FX (*experimental*)
 
-> **Status: experimental, not an export target.** Player:
+> **Status: experimental, import/preview only.** Player:
 > `main_pcm_loop_fx06.asm` (asm branch `th3-06-fx`); exporter counterpart
-> `thomsonBin2ch1pcmFx.cpp` on the same branch. olitracker implements **no**
-> 0x06 support — no importer, no exporter, no `VariantProfile` — and
-> `docs/EXPORT_MATRIX.md` keeps 0x03/0x04/0x05 as the only targets. The layout
-> is documented here so the ID stays assigned (CoCo takes 0x07 and later) and a
-> future implementation has ground truth.
+> `thomsonBin2ch1pcmFx.cpp` on the same branch. olitracker implements a
+> **read-only importer and preview**: `Target::Th3V06`, a `VariantProfile` in
+> `core::variant`, the tick simulator in `core::fx`, and the file's raw tables
+> in `Song::th3_v06` (frequency table, PCM increments, volume rows, 6-byte RLE
+> records, play lengths and tempo events, all preserved verbatim).
+> `th3::export(Th3V06)` is deliberately refused — there is no exporter — so
+> 0x03/0x04/0x05 remain the only export targets. The layout below is the ground
+> truth for the importer and the preview engine.
 >
 > Everything below is transcribed from the player's own decode code. Where the
 > player only *reads* a table the format does not constrain (frequency values,

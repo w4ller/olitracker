@@ -37,8 +37,10 @@ inspector already depend on that pairing. Therefore:
 `main_pcm_loop_fx06.asm` (exporter counterpart `thomsonBin2ch1pcmFx.cpp`, asm
 branch `th3-06-fx`) uses it. Its layout is documented as *experimental* in
 [TH3_FORMAT.md](TH3_FORMAT.md). It is neither frozen nor an export target:
-olitracker implements **no** 0x06 path (no importer, no exporter, no
-`VariantProfile`). The next free ID is therefore `0x07`.
+olitracker implements a **read-only importer and preview** (`Target::Th3V06`,
+a `VariantProfile`, the tick simulator in `core::fx`, and the imported tables
+in `Song::th3_v06`) but **no exporter** — `th3::export(Th3V06)` refuses it.
+The next free ID is therefore `0x07`.
 
 ## Adding a machine (example: Tandy Colour Computer)
 
@@ -64,6 +66,7 @@ so nobody "extends" 0x03/0x04/0x05 for it.
 | `0x03`  | implemented            | implemented               | yes (cpal) |
 | `0x04`  | implemented            | implemented               | yes (cpal) |
 | `0x05`  | implemented            | implemented               | yes (cpal) |
+| `0x06`  | refused (experimental) | import/preview only       | yes (imported .bin, experimental) |
 
 All three exporters are implemented and byte-level tested (structure size,
 committed-file snapshots, Legacy/Exact tempo-table-only diff) in

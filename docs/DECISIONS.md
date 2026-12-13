@@ -222,3 +222,20 @@ byte-identical.
 
 17. **WAV import is parsed std-only** (RIFF/WAV), no new dependency (Q7). Other
     audio formats are out of scope until a decoder crate is explicitly approved.
+
+## Experimental 0x06
+
+18. **0x06 is import/preview only, never an export target.** `Target::Th3V06`
+    has a `VariantProfile` (6-byte records, 15-byte header, 97 fixed frequency
+    entries, 6 ticks per row) and a read-only importer. The imported file's
+    97-entry frequency table, 97 PCM increments, 22-byte volume rows, raw
+    6-byte RLE records, play lengths and tempo events are copied verbatim into
+    `Song::th3_v06`; the player treats them as opaque, so they are never
+    re-derived from this crate's canonical tables. `core::fx` reproduces
+    `oliv3_NextRow`/`oliv3_ProcessTick` (verified per tick against
+    `olitracker3v_asm/tools/emulate_fx06.js`), and the engine replays the raw
+    records so `0xFE` keeps and volume-only rows survive. `th3::export(Th3V06)`
+    returns `Err`; `Timing::for_target(Th3V06)` and `freq_table(Th3V06)` are
+    deliberately unusable, so a hand-authored 0x06 song is refused instead of
+    being played with an invented table. `.olt` persists the tables in an
+    optional `[th3_v06]` section.

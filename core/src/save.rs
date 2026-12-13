@@ -43,7 +43,7 @@ use std::path::Path;
 
 use crate::song::{
     Effect, Instrument, InstrumentSource, Pattern, Row, Sample, Song, SourcePcm, Target,
-    TempoMode, Wavetable, NOTE_PAUSE,
+    TempoMode, Th3V06Assets, Wavetable, NOTE_PAUSE,
 };
 
 /// Current file-format version written by [`save_to_string`].
@@ -171,6 +171,55 @@ pub fn save_to_string(song: &Song) -> String {
     out.push_str(&format!("effect_columns {}\n", song.effect_columns));
     out.push_str(&format!("channels {}\n", song.target.channel_count()));
     out.push('\n');
+
+    // Imported 0x06 tables. Only an imported song has them; a hand-authored
+    // 0x06 song has none (and refuses to play), so the section is omitted.
+    if let Some(a) = &song.th3_v06 {
+        out.push_str("[th3_v06]\n");
+        out.push_str("freq");
+        for v in &a.freq {
+            out.push(' ');
+            out.push_str(&v.to_string());
+        }
+        out.push('\n');
+        out.push_str("pcm_increment");
+        for v in &a.pcm_increments {
+            out.push(' ');
+            out.push_str(&v.to_string());
+        }
+        out.push('\n');
+        for row in &a.volume_rows {
+            out.push_str("volume_row");
+            for v in row {
+                out.push(' ');
+                out.push_str(&v.to_string());
+            }
+            out.push('\n');
+        }
+        for (ch, pats) in a.patterns.iter().enumerate() {
+            // Keep empty pattern slots: an order may reference one, and the
+            // record indices must not shift.
+            out.push_str(&format!("pattern_count {ch} {}\n", pats.len()));
+            for (pi, recs) in pats.iter().enumerate() {
+                for r in recs {
+                    out.push_str(&format!(
+                        "record {ch} {pi} {} {} {} {} {} {}\n",
+                        r.note, r.ins, r.vol, r.fx_type, r.fx_param, r.repeat
+                    ));
+                }
+            }
+        }
+        out.push_str("play_length");
+        for p in &a.play_lengths {
+            out.push(' ');
+            out.push_str(&p.to_string());
+        }
+        out.push('\n');
+        for (row, spr) in &a.tempo {
+            out.push_str(&format!("tempo {row} {spr}\n"));
+        }
+        out.push('\n');
+    }
 
     // Wavetables (source resolution: width/height/points, wrapped).
     for wt in &song.wavetables {
@@ -375,6 +424,20 @@ fn parse_num<T: std::str::FromStr>(
         .map_err(|_| SaveError::new(line, format!("invalid {what}: `{t}`")))
 }
 
+/// Parse a whitespace-separated list of decimal values.
+fn parse_list<T: std::str::FromStr>(
+    rest: &str,
+    line: usize,
+    what: &str,
+) -> Result<Vec<T>, SaveError> {
+    rest.split_whitespace()
+        .map(|t| {
+            t.parse::<T>()
+                .map_err(|_| SaveError::new(line, format!("invalid {what} value `{t}`")))
+        })
+        .collect()
+}
+
 /// Parse a hex byte (`0F`, `a`) from `rest`; decimal is not accepted.
 fn parse_hex_u8(rest: &str, line: usize, what: &str) -> Result<u8, SaveError> {
     let t = rest.trim();
@@ -451,6 +514,7 @@ enum Section {
     Instrument,
     Orders,
     Pattern,
+    Th3V06,
 }
 
 #[derive(Default)]
@@ -528,6 +592,32 @@ struct PatternBlock {
     line: usize,
 }
 
+/// Builder for the optional `[th3_v06]` section (raw imported tables).
+#[derive(Default)]
+struct V06Builder {
+    freq: Option<[u16; crate::fx::FREQ_ENTRIES]>,
+    pcm_increments: Option<[u32; crate::fx::FREQ_ENTRIES]>,
+    volume_rows: Vec<[u8; crate::fx::VOLUME_ROW]>,
+    patterns: [Vec<Vec<crate::fx::Record>>; 3],
+    play_lengths: Vec<u8>,
+    tempo: Vec<(u16, u16)>,
+}
+
+impl V06Builder {
+    fn finish(self) -> Th3V06Assets {
+        Th3V06Assets {
+            freq: self.freq.unwrap_or([0; crate::fx::FREQ_ENTRIES]),
+            pcm_increments: self
+                .pcm_increments
+                .unwrap_or([0; crate::fx::FREQ_ENTRIES]),
+            volume_rows: self.volume_rows,
+            patterns: self.patterns,
+            play_lengths: self.play_lengths,
+            tempo: self.tempo,
+        }
+    }
+}
+
 /// Stateful reader; [`load_from_str`] feeds it line by line then calls
 /// [`Parser::finish`].
 #[derive(Default)]
@@ -551,6 +641,7 @@ struct Parser {
     cur_ins: Option<InsBuilder>,
     cur_pattern: Option<PatternBlock>,
     patterns_raw: Vec<PatternBlock>,
+    v06: Option<V06Builder>,
 }
 
 impl Parser {
@@ -589,6 +680,7 @@ impl Parser {
             Section::Instrument => self.instrument_kv(line, line_no),
             Section::Orders => self.order_line(line, line_no),
             Section::Pattern => self.pattern_row(line, line_no),
+            Section::Th3V06 => self.v06_kv(line, line_no),
             Section::None => Ok(()),
         }
     }
@@ -624,6 +716,10 @@ impl Parser {
                 });
             }
             "orders" => self.section = Section::Orders,
+            "th3_v06" => {
+                self.section = Section::Th3V06;
+                self.v06.get_or_insert_with(V06Builder::default);
+            }
             "pattern" => {
                 let ch = it.next().and_then(|s| usize::from_str_radix(s, 16).ok());
                 let idx = it.next().and_then(|s| usize::from_str_radix(s, 16).ok());
@@ -827,6 +923,133 @@ impl Parser {
         Ok(())
     }
 
+    fn v06_kv(&mut self, line: &str, line_no: usize) -> Result<(), SaveError> {
+        let b = self.v06.get_or_insert_with(V06Builder::default);
+        let (key, rest) = split_key(line);
+        match key.as_str() {
+            "freq" => {
+                let vals: Vec<u16> = parse_list(rest, line_no, "freq")?;
+                if vals.len() != crate::fx::FREQ_ENTRIES {
+                    return Err(SaveError::new(
+                        line_no,
+                        format!(
+                            "freq needs exactly {} values, got {}",
+                            crate::fx::FREQ_ENTRIES,
+                            vals.len()
+                        ),
+                    ));
+                }
+                let mut arr = [0u16; crate::fx::FREQ_ENTRIES];
+                arr.copy_from_slice(&vals);
+                b.freq = Some(arr);
+            }
+            "pcm_increment" => {
+                let vals: Vec<u32> = parse_list(rest, line_no, "pcm_increment")?;
+                if vals.len() != crate::fx::FREQ_ENTRIES {
+                    return Err(SaveError::new(
+                        line_no,
+                        format!(
+                            "pcm_increment needs exactly {} values, got {}",
+                            crate::fx::FREQ_ENTRIES,
+                            vals.len()
+                        ),
+                    ));
+                }
+                let mut arr = [0u32; crate::fx::FREQ_ENTRIES];
+                arr.copy_from_slice(&vals);
+                b.pcm_increments = Some(arr);
+            }
+            "volume_row" => {
+                let vals: Vec<u8> = parse_list(rest, line_no, "volume_row")?;
+                if vals.len() != crate::fx::VOLUME_ROW {
+                    return Err(SaveError::new(
+                        line_no,
+                        format!(
+                            "volume_row needs exactly {} values, got {}",
+                            crate::fx::VOLUME_ROW,
+                            vals.len()
+                        ),
+                    ));
+                }
+                let mut row = [0u8; crate::fx::VOLUME_ROW];
+                row.copy_from_slice(&vals);
+                b.volume_rows.push(row);
+            }
+            "pattern_count" => {
+                let vals: Vec<u32> = parse_list(rest, line_no, "pattern_count")?;
+                if vals.len() != 2 {
+                    return Err(SaveError::new(
+                        line_no,
+                        format!("pattern_count needs 2 values (channel, count), got {}", vals.len()),
+                    ));
+                }
+                let ch = vals[0] as usize;
+                let n = vals[1] as usize;
+                if ch >= 3 || n > 256 {
+                    return Err(SaveError::new(
+                        line_no,
+                        format!("pattern_count {ch} {n} is out of range"),
+                    ));
+                }
+                if b.patterns[ch].len() < n {
+                    b.patterns[ch].resize_with(n, Vec::new);
+                }
+            }
+            "record" => {
+                let vals: Vec<u32> = parse_list(rest, line_no, "record")?;
+                if vals.len() != 8 {
+                    return Err(SaveError::new(
+                        line_no,
+                        format!("record needs 8 values (ch, pattern, note, ins, vol, fx, param, repeat), got {}", vals.len()),
+                    ));
+                }
+                let ch = vals[0] as usize;
+                let pat = vals[1] as usize;
+                if ch >= 3 {
+                    return Err(SaveError::new(line_no, format!("record channel {ch} is out of range")));
+                }
+                if pat > 255 {
+                    return Err(SaveError::new(line_no, format!("record pattern {pat} is out of range")));
+                }
+                let byte = |i: usize, what: &str| -> Result<u8, SaveError> {
+                    u8::try_from(vals[i]).map_err(|_| {
+                        SaveError::new(
+                            line_no,
+                            format!("record {what} {} does not fit a byte", vals[i]),
+                        )
+                    })
+                };
+                let rec = crate::fx::Record {
+                    note: byte(2, "note")?,
+                    ins: byte(3, "instrument")?,
+                    vol: byte(4, "volume")?,
+                    fx_type: byte(5, "fx type")?,
+                    fx_param: byte(6, "fx param")?,
+                    repeat: byte(7, "repeat")?,
+                };
+                if b.patterns[ch].len() <= pat {
+                    b.patterns[ch].resize_with(pat + 1, Vec::new);
+                }
+                b.patterns[ch][pat].push(rec);
+            }
+            "play_length" => {
+                b.play_lengths = parse_list(rest, line_no, "play_length")?;
+            }
+            "tempo" => {
+                let vals: Vec<u16> = parse_list(rest, line_no, "tempo")?;
+                if vals.len() != 2 {
+                    return Err(SaveError::new(
+                        line_no,
+                        format!("tempo needs 2 values (row, samples), got {}", vals.len()),
+                    ));
+                }
+                b.tempo.push((vals[0], vals[1]));
+            }
+            _ => {} // unknown key ignored
+        }
+        Ok(())
+    }
+
     fn finish(mut self) -> Result<Song, SaveError> {
         self.flush_current()?;
 
@@ -959,6 +1182,12 @@ impl Parser {
             orders.push([0, 0, 0]);
         }
 
+        let th3_v06 = if target == Target::Th3V06 {
+            self.v06.map(V06Builder::finish)
+        } else {
+            None
+        };
+
         Ok(Song {
             name: self.name.unwrap_or_default(),
             author: self.author.unwrap_or_default(),
@@ -973,7 +1202,7 @@ impl Parser {
             samples: self.samples,
             patterns,
             orders,
-            th3_v06: None,
+            th3_v06,
         })
     }
 }
