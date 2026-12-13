@@ -196,10 +196,25 @@ fn every_committed_song_round_trips() {
         match field(song, "round_trip") {
             "identical" => {}
             "unchecked" => {
-                // No exporter for this variant. The read-only 0x06 importer is
-                // exercised by `import_th3::import` in its own tests; this
-                // contract only records that the file must not claim a round
-                // trip it cannot have.
+                // No exporter for this variant. If the crate can at least
+                // import it, prove the self-check reports that instead of
+                // pretending the file is reproducible.
+                if olitracker_core::variant::for_variant(variant).is_none() {
+                    continue;
+                }
+                let imported = import_th3::import(&bin)
+                    .unwrap_or_else(|e| panic!("{}: import failed: {e}", song.name));
+                assert!(
+                    matches!(imported.report.round_trip, RoundTrip::Unreproducible(_)),
+                    "{}: expected Unreproducible, got {}",
+                    song.name,
+                    imported.report.round_trip.describe()
+                );
+                assert!(
+                    th3::export(&imported.song).is_err(),
+                    "{}: an `unchecked` variant must have no exporter",
+                    song.name
+                );
                 continue;
             }
             other => panic!("{}: unknown `round_trip {other}`", song.name),

@@ -969,3 +969,95 @@ fn the_default_level_is_always_stored() {
     );
 }
 
+
+// ---------------------------------------------------------------------------
+// Variant 0x06: read-only import, raw tables preserved verbatim.
+// ---------------------------------------------------------------------------
+
+/// Minimal valid TH3 0x06 file: one order, one 4-row RLE record per channel,
+/// one wavetable, one 4-byte one-shot sample.
+fn minimal_v06() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"TH3\x06");
+    out.extend_from_slice(&1u16.to_be_bytes()); // order count
+    out.extend_from_slice(&[1u8, 1, 1]); // pattern counts
+    out.push(97); // N (fixed)
+    out.push(1); // V
+    out.push(1); // I
+    out.push(1); // S
+    out.extend_from_slice(&1u16.to_be_bytes()); // tempo events
+    out.extend_from_slice(&0u16.to_be_bytes()); // event row
+    out.extend_from_slice(&60u16.to_be_bytes()); // samples/row
+    out.extend_from_slice(&[0, 0, 0, 4]); // order: patterns + playLength
+    let dir_off = out.len();
+    out.extend_from_slice(&[0u8; 9]); // directory placeholders
+    let recs: [[u8; 6]; 3] = [
+        [48, 0, 0, 0, 0, 3],    // ch0: note 48, hold 4 rows
+        [96, 0, 0, 0, 0, 3],    // ch1: pause
+        [48, 0x80, 0, 0, 0, 3], // ch2: wavetable 0 (bit 7 set)
+    ];
+    for (i, r) in recs.iter().enumerate() {
+        let off = out.len();
+        out[dir_off + i * 3] = (off >> 8) as u8;
+        out[dir_off + i * 3 + 1] = off as u8;
+        out[dir_off + i * 3 + 2] = 1; // one physical record
+        out.extend_from_slice(r);
+    }
+    for j in 0..256u16 {
+        out.push((j % 21) as u8); // one 256-byte wavetable
+    }
+    for k in 0..97u16 {
+        let f = if k == 96 { 0 } else { 0x0100 + k * 0x0101 };
+        out.extend_from_slice(&f.to_be_bytes());
+    }
+    for k in 0..97u32 {
+        let inc = 0x0001_0000u32.wrapping_add(k);
+        out.extend_from_slice(&((inc & 0xFFFF) as u16).to_be_bytes());
+        out.extend_from_slice(&((inc >> 16) as u16).to_be_bytes());
+    }
+    for j in 0..22u8 {
+        out.push(j.min(21)); // one 22-byte volume row
+    }
+    out.extend_from_slice(&0u16.to_be_bytes()); // sample offset
+    out.extend_from_slice(&4u16.to_be_bytes()); // sample length
+    out.extend_from_slice(&0xFFFFu16.to_be_bytes()); // one-shot
+    out.extend_from_slice(&[10, 11, 12, 13]);
+    out
+}
+
+#[test]
+fn v06_imports_tables_verbatim_and_refuses_export() {
+    let bin = minimal_v06();
+    let imported = import_th3::import(&bin).expect("import 0x06");
+    let song = &imported.song;
+    assert_eq!(song.target, Target::Th3V06);
+    assert!(
+        matches!(imported.report.round_trip, RoundTrip::Unreproducible(_)),
+        "there is no 0x06 exporter: {}",
+        imported.report.round_trip.describe()
+    );
+    assert!(th3::export(song).is_err(), "0x06 must never export");
+
+    let assets = song.th3_v06.as_ref().expect("raw 0x06 tables");
+    assert_eq!(assets.freq[48], 0x0100 + 48 * 0x0101);
+    assert_eq!(assets.freq[96], 0, "pause slot");
+    assert_eq!(assets.pcm_increments[48], 0x0001_0000 + 48);
+    assert_eq!(assets.volume_rows.len(), 1);
+    assert_eq!(assets.volume_rows[0][21], 21);
+    assert_eq!(assets.tempo, vec![(0, 60)]);
+    assert_eq!(assets.play_lengths, vec![4]);
+    assert_eq!(assets.patterns[0].len(), 1);
+    assert_eq!(assets.patterns[0][0][0].note, 48);
+    assert_eq!(assets.patterns[2][0][0].ins, 0x80);
+
+    assert_eq!(song.samples.len(), 1);
+    assert_eq!(song.samples[0].data, vec![10, 11, 12, 13]);
+    assert_eq!(song.samples[0].loop_start, None);
+    assert_eq!(song.wavetables.len(), 1);
+    assert_eq!(song.pattern_length, 4);
+    assert_eq!(song.patterns[0][0].rows[0].note, Some(48));
+    assert!(song.patterns[0][0].rows[1].is_empty(), "RLE hold row stays empty");
+    assert_eq!(song.patterns[1][0].rows[0].note, Some(96), "pause");
+    assert_eq!(song.patterns[2][0].rows[0].instrument, Some(0));
+}
+

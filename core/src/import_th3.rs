@@ -71,8 +71,8 @@ use std::path::Path;
 
 use crate::engine::{freq_table, Timing};
 use crate::song::{
-    Effect, Instrument, InstrumentSource, Pattern, Sample, Song, Target, TempoMode, Wavetable,
-    EFFECT_BPM, EFFECT_BREAK, MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_LEN, WAVE_MAX,
+    Effect, Instrument, InstrumentSource, Pattern, Sample, Song, Target, TempoMode, Th3V06Assets,
+    Wavetable, EFFECT_BPM, EFFECT_BREAK, MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_LEN, WAVE_MAX,
 };
 use crate::variant::{for_variant, VariantProfile};
 use crate::volume::{VOLUME_TABLE, WAVE_VALUES};
@@ -223,7 +223,7 @@ impl ImportReport {
     /// Multi-line summary for the import dialog / logs.
     pub fn text(&self) -> String {
         let s = &self.summary;
-        let extra = if s.variant == 0x04 {
+        let extra = if s.variant == 0x04 || s.variant == 0x06 {
             format!(", {} sample(s)", s.used_samples)
         } else {
             String::new()
@@ -285,6 +285,11 @@ pub fn import_file(path: &Path) -> Result<Imported, String> {
 
 /// Shared entry point: parse, decode, build, self-check.
 fn import_named(bin: &[u8], name: Option<&str>) -> Result<Imported, String> {
+    // 0x06 has a different record/table layout and is read-only: its raw tables
+    // are preserved in `Song::th3_v06`, not re-derived.
+    if bin.len() >= 4 && bin[3] == 0x06 {
+        return import_v06(bin, name);
+    }
     let raw = parse(bin)?;
     let layout = raw.layout.clone();
     let mut warnings: Vec<String> = Vec::new();
@@ -1805,5 +1810,363 @@ fn check_references(raw: &Raw, dec: &Decode, warnings: &mut Vec<String>) {
             ));
         }
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Variant 0x06 - read-only importer (experimental fx player)
+// ---------------------------------------------------------------------------
+
+/// Import a TH3 0x06 file. The file's frequency table, PCM increments, volume
+/// rows, raw pattern records and tempo events are preserved verbatim in
+/// [`Song::th3_v06`]; the editor-facing [`Song`] is a best-effort expansion of
+/// the same data. There is no exporter, so the round-trip verdict is
+/// [`RoundTrip::Unreproducible`].
+fn import_v06(bin: &[u8], name: Option<&str>) -> Result<Imported, String> {
+    const HEADER: usize = 15;
+    const BANNER: &str = "TH3 0x06";
+    if bin.len() < HEADER {
+        return Err(format!(
+            "{BANNER}: header is truncated (need {HEADER} byte(s), file is {} byte(s))",
+            bin.len()
+        ));
+    }
+    let order_count = u16::from_be_bytes([bin[4], bin[5]]) as usize;
+    let pat_counts = [bin[6] as usize, bin[7] as usize, bin[8] as usize];
+    let note_count = bin[9] as usize;
+    let volume_count = bin[10] as usize;
+    let ins_count = bin[11] as usize;
+    let sample_count = bin[12] as usize;
+    let tempo_count = u16::from_be_bytes([bin[13], bin[14]]) as usize;
+    if note_count != crate::fx::FREQ_ENTRIES {
+        return Err(format!(
+            "{BANNER}: the format fixes N at {} frequency entries, found {note_count}",
+            crate::fx::FREQ_ENTRIES
+        ));
+    }
+    if ins_count + sample_count > u8::MAX as usize {
+        return Err(format!(
+            "{BANNER}: {} instruments cannot be addressed with a single byte",
+            ins_count + sample_count
+        ));
+    }
+    let mut warnings: Vec<String> = Vec::new();
+    if ins_count > 16 {
+        warnings.push(format!(
+            "{BANNER}: {ins_count} wavetable block(s); the player's address table holds 16"
+        ));
+    }
+    if sample_count > 128 {
+        warnings.push(format!(
+            "{BANNER}: {sample_count} PCM sample(s); bit 7 of the sample byte leaves room for 128"
+        ));
+    }
+    if volume_count > 16 {
+        warnings.push(format!(
+            "{BANNER}: {volume_count} volume row(s); the volume-only path masks to 4 bits (16 rows)"
+        ));
+    }
+
+    let mut cur = Cursor::new(bin, HEADER, 0x06);
+    let mut tempo: Vec<(u16, u16)> = Vec::with_capacity(tempo_count);
+    for _ in 0..tempo_count {
+        let row = cur.u16be("tempo table")?;
+        let spr = cur.u16be("tempo table")?;
+        tempo.push((row, spr));
+    }
+    let mut orders4: Vec<[u8; 4]> = Vec::with_capacity(order_count);
+    for _ in 0..order_count {
+        let p0 = cur.u8("order table")?;
+        let p1 = cur.u8("order table")?;
+        let p2 = cur.u8("order table")?;
+        let play = cur.u8("order table")?;
+        orders4.push([p0, p1, p2, play]);
+    }
+    if orders4.is_empty() {
+        return Err(format!(
+            "{BANNER}: the file has no orders, so there is nothing to import"
+        ));
+    }
+    for (oi, o) in orders4.iter().enumerate() {
+        for ch in 0..3 {
+            let pid = o[ch] as usize;
+            if pid >= pat_counts[ch] {
+                return Err(format!(
+                    "{BANNER}: order {oi} channel {ch} references pattern {pid}, but the channel stores only {} pattern(s)",
+                    pat_counts[ch]
+                ));
+            }
+        }
+    }
+    let mut dir: [Vec<(usize, usize)>; 3] = Default::default();
+    for ch in 0..3 {
+        for _ in 0..pat_counts[ch] {
+            let off = cur.u16be("pattern directory")? as usize;
+            let phys = cur.u8("pattern directory")? as usize;
+            dir[ch].push((off, phys));
+        }
+    }
+    let mut raw_patterns: [Vec<Vec<crate::fx::Record>>; 3] =
+        [Vec::new(), Vec::new(), Vec::new()];
+    let mut data_end = cur.pos;
+    for ch in 0..3 {
+        for (pi, &(off, phys)) in dir[ch].iter().enumerate() {
+            let want = phys * 6;
+            let end = off.checked_add(want).ok_or_else(|| {
+                format!("{BANNER}: channel {ch} pattern {pi} offset {off} overflows")
+            })?;
+            if end > bin.len() {
+                return Err(format!(
+                    "{BANNER}: channel {ch} pattern {pi} is truncated (needs {want} byte(s) at offset {off}, file is {} byte(s))",
+                    bin.len()
+                ));
+            }
+            let mut recs = Vec::with_capacity(phys);
+            for k in 0..phys {
+                recs.push(crate::fx::Record::parse(&bin[off + k * 6..off + k * 6 + 6]));
+            }
+            raw_patterns[ch].push(recs);
+            data_end = data_end.max(end);
+        }
+    }
+
+
+    let mut cur = Cursor::new(bin, data_end, 0x06);
+    let mut wavetables = Vec::with_capacity(ins_count);
+    let mut clamped = 0usize;
+    for i in 0..ins_count {
+        let bytes = cur.bytes(WAVE_LEN, "wavetable blocks")?;
+        let mut points = Vec::with_capacity(WAVE_LEN);
+        for &b in bytes {
+            if b > WAVE_MAX {
+                clamped += 1;
+            }
+            points.push(b.min(WAVE_MAX) as u16);
+        }
+        wavetables.push(
+            Wavetable::new(format!("wave {i}"), WAVE_LEN, Wavetable::STANDARD_HEIGHT, points)
+                .map_err(|e| format!("{BANNER}: {e}"))?,
+        );
+    }
+    if clamped > 0 {
+        warnings.push(format!(
+            "{BANNER}: {clamped} waveform value(s) above the 6-bit DAC maximum {WAVE_MAX} were clamped"
+        ));
+    }
+    let mut freq = [0u16; crate::fx::FREQ_ENTRIES];
+    for slot in freq.iter_mut() {
+        *slot = cur.u16be("frequency table")?;
+    }
+    let mut pcm_increments = [0u32; crate::fx::FREQ_ENTRIES];
+    for slot in pcm_increments.iter_mut() {
+        let lo = cur.u16be("PCM increment table")? as u32;
+        let hi = cur.u16be("PCM increment table")? as u32;
+        *slot = (hi << 16) | lo;
+    }
+    let mut volume_rows: Vec<[u8; crate::fx::VOLUME_ROW]> = Vec::with_capacity(volume_count);
+    for _ in 0..volume_count {
+        let bytes = cur.bytes(crate::fx::VOLUME_ROW, "volume table")?;
+        let mut row = [0u8; crate::fx::VOLUME_ROW];
+        row.copy_from_slice(bytes);
+        volume_rows.push(row);
+    }
+
+
+    let mut samples: Vec<Sample> = Vec::with_capacity(sample_count);
+    if sample_count > 0 {
+        let mut entries = Vec::with_capacity(sample_count);
+        for _ in 0..sample_count {
+            let off = cur.u16be("sample directory")? as usize;
+            let len = cur.u16be("sample directory")? as usize;
+            let loop_start = cur.u16be("sample directory")?;
+            entries.push((off, len, loop_start));
+        }
+        let data = cur.rest();
+        let mut used_end = 0usize;
+        for (si, &(off, len, ls)) in entries.iter().enumerate() {
+            let end = off.checked_add(len).unwrap_or(usize::MAX);
+            if end > data.len() {
+                return Err(format!(
+                    "{BANNER}: sample {si} is truncated (offset {off} + {len} byte(s) > {} byte(s) of sample data)",
+                    data.len()
+                ));
+            }
+            used_end = used_end.max(end);
+            let loop_start = if ls == 0xFFFF {
+                None
+            } else if len >= 2 && (ls as usize) < len {
+                Some(ls)
+            } else {
+                warnings.push(format!(
+                    "{BANNER}: sample {si} has loop start {ls} outside its {len} byte(s); imported as one-shot"
+                ));
+                None
+            };
+            if len > MAX_SAMPLE_LEN {
+                warnings.push(format!(
+                    "{BANNER}: sample {si} is {len} byte(s), more than the {MAX_SAMPLE_LEN}-byte export limit; the tail is truncated on export"
+                ));
+            }
+            samples.push(Sample {
+                name: format!("sample {si}"),
+                data: data[off..end].to_vec(),
+                source: None,
+                loop_start,
+            });
+        }
+        if data.len() > used_end {
+            warnings.push(format!(
+                "{BANNER}: {} byte(s) after the last sample were ignored",
+                data.len() - used_end
+            ));
+        }
+    } else if cur.pos < bin.len() {
+        warnings.push(format!(
+            "{BANNER}: {} byte(s) after the last known section were ignored",
+            bin.len() - cur.pos
+        ));
+    }
+
+    let play_lengths: Vec<u8> = orders4.iter().map(|o| o[3]).collect();
+    let mut pattern_length = play_lengths.iter().copied().max().unwrap_or(1) as usize;
+    for ch in 0..3 {
+        for recs in &raw_patterns[ch] {
+            let logical: usize = recs.iter().map(|r| r.repeat as usize + 1).sum();
+            pattern_length = pattern_length.max(logical);
+        }
+    }
+    if pattern_length > MAX_IMPORT_ROWS {
+        warnings.push(format!(
+            "{BANNER}: the pattern data covers {pattern_length} row(s); only the first {MAX_IMPORT_ROWS} rows are imported"
+        ));
+        pattern_length = MAX_IMPORT_ROWS;
+    }
+    let pattern_length = pattern_length.max(1);
+
+    let mut patterns: [Vec<Pattern>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for ch in 0..3 {
+        for recs in &raw_patterns[ch] {
+            let mut pat = Pattern::new(pattern_length);
+            let mut row = 0usize;
+            for rec in recs {
+                if row >= pattern_length {
+                    break;
+                }
+                let keep = rec.note == crate::fx::NOTE_KEEP
+                    || (ch == 2 && rec.note == crate::fx::LEGACY_KEEP);
+                let off = ch == 2 && rec.note == crate::fx::CH2_NOTE_OFF;
+                let vol_only = rec.is_volume_only();
+                if let Some(cell) = pat.rows.get_mut(row) {
+                    if !vol_only {
+                        cell.note = if keep {
+                            None
+                        } else if off || rec.note >= NOTE_PAUSE {
+                            Some(NOTE_PAUSE)
+                        } else {
+                            Some(rec.note)
+                        };
+                        if !keep && !off {
+                            if ch == 2 && rec.ins & 0x80 == 0 {
+                                let si = (rec.ins & 0x7F) as usize;
+                                if si < samples.len() {
+                                    cell.instrument = Some((ins_count + si) as u8);
+                                }
+                            } else {
+                                let wi = if ch == 2 { rec.ins & 0x7F } else { rec.ins } as usize;
+                                if wi < wavetables.len() {
+                                    cell.instrument = Some(wi as u8);
+                                }
+                            }
+                        }
+                    }
+                    cell.volume = Some(rec.volume_index().min(15));
+                    let (ft, fp) = rec.normalized_fx();
+                    if !(ft == crate::fx::FX_NONE && fp == 0) {
+                        cell.set_effect(0, Some(Effect { kind: ft, param: fp }));
+                    }
+                }
+                row = row.saturating_add(rec.repeat as usize + 1);
+            }
+            patterns[ch].push(pat);
+        }
+    }
+    let mut instruments: Vec<Instrument> = (0..wavetables.len())
+        .map(|i| Instrument {
+            name: format!("ins {i}"),
+            source: InstrumentSource::Wavetable(i),
+            volume: 15,
+        })
+        .collect();
+    for (si, _) in samples.iter().enumerate() {
+        instruments.push(Instrument {
+            name: format!("sample {si}"),
+            source: InstrumentSource::Sample(si),
+            volume: 15,
+        });
+    }
+
+
+    if !samples.is_empty() {
+        warnings.push(format!(
+            "{BANNER}: the header stores no sample rate, so the {} PCM sample(s) are imported as DAC data (`source: None`)",
+            samples.len()
+        ));
+    }
+    warnings.push(format!(
+        "{BANNER}: the song name, author, rows per beat (4) and per-instrument default volume (15) are not stored in the file and were defaulted"
+    ));
+    warnings.push(format!(
+        "{BANNER}: the exact tempo is kept in the imported tempo table; the editor BPM (120) is only a label"
+    ));
+
+    let mut song = Song::new(Target::Th3V06);
+    song.name = match name {
+        Some(n) => n.to_string(),
+        None => "imported 0x06".into(),
+    };
+    song.author.clear();
+    song.bpm = 120;
+    song.rows_per_beat = 4;
+    song.tempo_mode = TempoMode::Legacy;
+    song.pattern_length = pattern_length;
+    song.effect_columns = 1;
+    song.instruments = instruments;
+    song.wavetables = wavetables;
+    song.samples = samples;
+    song.patterns = patterns.into_iter().collect();
+    song.orders = orders4.iter().map(|o| [o[0], o[1], o[2]]).collect();
+    song.th3_v06 = Some(Th3V06Assets {
+        freq,
+        pcm_increments,
+        volume_rows,
+        patterns: raw_patterns,
+        play_lengths: play_lengths.clone(),
+        tempo: tempo.clone(),
+    });
+
+    let summary = Summary {
+        variant: 0x06,
+        order_count: orders4.len(),
+        pattern_count: pat_counts,
+        used_notes: note_count,
+        used_volumes: volume_count,
+        wavetable_blocks: ins_count,
+        used_samples: sample_count,
+        tempo_events: tempo.len(),
+        pattern_length,
+        play_lengths: play_lengths.iter().map(|&p| p as usize).collect(),
+        file_size: bin.len(),
+    };
+    Ok(Imported {
+        song,
+        report: ImportReport {
+            summary,
+            warnings,
+            infos: Vec::new(),
+            round_trip: RoundTrip::Unreproducible(
+                "Th3V06 is import/preview-only; there is no exporter".into(),
+            ),
+        },
+    })
 }
 
