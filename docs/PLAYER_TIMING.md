@@ -346,9 +346,10 @@ For `test_v06_fx.bin` (`spr = 591`) that model predicts
 `2487.3 + 207.30 * 591 = 125002` cycles/row = **120.00 BPM**, while the Rust
 preview runs the file at `591 * 200 = 118200` cycles/row = **126.90 BPM**
 (`cargo test -p olitracker-core --test fx06_duration -- --nocapture`). The
-6,802-cycle gap (5.4%) is the row overhead the engine does not charge yet; steps
-1/2 of the timing work close it once the hardware number below fixes which side
-is right.
+6,802-cycle gap (5.4%) is the row overhead the engine does not charge yet. Step 1
+of the timing work (the listing-driven model below) now charges it for reporting:
+**122.31 BPM**; wiring it into the audio tick clock is step 2, and the residual
+to the hardware capture is an open item.
 
 ### Protocol (DCmoto)
 
@@ -399,9 +400,56 @@ Measure one file, once, with a cycle counter. No metronome, no tap test.
 | hold   | 591 |  |  |  |  |
 | decode | 591 |  |  |  |  |
 
-The numbers go into `variant::measured::V06` / the step-1 timing model as the
-measured `tick_cycles`, `row_overhead_*` pair - never into the frozen exporter
-formula, which stays tuned independently so the exported bytes do not move.
+The numbers go into the step-1 timing model (`core/src/engine.rs`, not into the
+frozen exporter formula, which stays tuned independently so the exported bytes do
+not move).
+
+### Modelled row timing (step 1, landed)
+
+`core/src/engine.rs` carries this model and reports every 0x06 row through
+`Engine::v06_row_cycles` / `Engine::v06_effective_bpm` (the audio tick clock still
+runs at `spr * 200` until step 2 wires the overhead into the host clock):
+
+```
+rowCycles = spr * 200 + V06_ROW_FIXED_CYCLES + oliv3_NextRow(row)
+```
+
+- `V06_ROW_FIXED_CYCLES = 4172` = ComputeTicks 1906 + 6 * ProcessTick (311)
+  + 5 * 47 tick-boundary tails + 45 row-end tail + 6 * 20 dispatches, measured
+  from `main_pcm_loop_fx06.lst` with `tools/cycle6809.py` and the 6809
+  interpreter (`olitracker3v_asm/tools/emulate_fx06.js`).
+- `oliv3_NextRow(row)` is charged per decoding channel from the four measured
+  row classes: all-hold `98`, `+148` channel 0, `+177` channel 1, `+279`
+  channel 2 PCM.
+
+For `test_v06_fx.bin` (`spr = 591`) this reproduces the measured classes
+exactly: common keep+slide `122618`, row 0 (triple decode) `123074` (`+456`),
+row 58 (all-hold) `122470` (`-148`), rows 60-63 (ch2 PCM) `122897` (`+279`).
+Mean over the 64-row order = **122640.25 cycles/row = 122.31 BPM** (zero-overhead
+preview = 126.90 BPM). `core/tests/fx06_row_timing.rs` pins these structural rows
+and the modelled mean BPM.
+
+The constants live in `engine.rs`, not `variant::measured::V06`, because
+`cycle6809.py` cannot enumerate `oliv3_NextRow` for 0x06 (path budget), so
+`gen_profiles.py` keeps that struct's `row_overhead_*` fields at `0.0`.
+
+### Open item: measured residual (NOT modelled, NOT tuned)
+
+The model is structural; it does **not** reproduce the DCmoto capture exactly and
+must not be bent to it. Against the 20 DCmoto `NextRow -> NextRow` deltas:
+
+- the **base** sits `+529.5` cyc/row above the model (median 123147.5 vs
+  modelled 122618, `+0.43%`; mean `+822` cyc/row, `+0.67%`). Closing it would take
+  the model from 122.31 toward the ~121.5 measured BPM.
+- three `~+2100`-cycle spikes sit at capture positions **6, 13, 14** and map to
+  no record kind (the model's largest step is `+456`), so they are a separate,
+  still-unidentified component - a per-row `NextRow` effect it is not.
+- the per-channel NextRow split only covers the four classes in this file; a
+  channel-2 wavetable decode reuses channel 1's `+177` (not measured on its own).
+
+Treat these as open. Re-run the **Protocol (DCmoto)** above to fill the result
+table, then decide whether the residual is a clock/`ComputeTicks` correction or a
+capture artefact - never by adding a fudge term to `V06_ROW_FIXED_CYCLES`.
 
 ## 12. Reproduce
 
@@ -413,4 +461,6 @@ python3 tools/cycle6809.py --lst target/asm/main_pcm_loop.lst   --loop oliv3_Mai
 python3 tools/cycle6809.py --lst target/asm/main.lst --entry oliv3_NextRow
 cd core && cargo test --test player_timing
 cargo test -p olitracker-core --test fx06_duration -- --nocapture   # 0x06 row clock (10 s @ 48 kHz + manifest sha)
+cargo test -p olitracker-core --test fx06_row_timing -- --nocapture # 0x06 per-row model (structural rows + mean BPM)
+python3 tools/gen_profiles.py --source vendor --check              # measured.rs is regenerated, not hand-edited
 ```

@@ -268,6 +268,50 @@ impl Default for V06Channel {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 0x06 measured row-timing model (docs/PLAYER_TIMING.md §9, §11).
+//
+// A 0x06 row is `spr` DAC writes (`spr * 200` cycles, the MainLoop) plus a CPU
+// overhead that no DAC write covers: `oliv3_ComputeTicks`, the six
+// `oliv3_ProcessTick` stages, the tick-boundary compares, the row-end tail and
+// `oliv3_NextRow`. Those paths were measured from
+// `target/asm/main_pcm_loop_fx06.lst` with `tools/cycle6809.py` and the
+// cycle-accurate 6809 interpreter (`olitracker3v_asm/tools/emulate_fx06.js`).
+//
+// These constants live here, not in `variant::measured::V06`, because
+// `cycle6809.py` cannot enumerate `oliv3_NextRow` for 0x06 (its path count
+// exceeds the walker's step budget), so `gen_profiles.py` keeps that struct's
+// `row_overhead_*` fields at 0.0. They are *measured*, never tuned to a capture
+// (see the residual open item in docs/PLAYER_TIMING.md §11).
+const V06_TICK_CYCLES: u32 = 200;
+
+/// `oliv3_ComputeTicks` for the whole row (`spr / 6` = 99 iterations at 591).
+const V06_ROW_COMPUTE_TICKS: u32 = 1906;
+/// Six `oliv3_ProcessTick` stages, one per tick boundary.
+const V06_ROW_PROCESS_TICKS: u32 = 6 * crate::fx::PROCESS_TICK_CYCLES;
+/// Five ordinary tick boundaries, i.e. the compare/branch beyond `ProcessTick`.
+const V06_ROW_TICK_BOUNDARY: u32 = 5 * 47;
+/// Row-end tail (the sixth boundary run up to the `NextRow` call).
+const V06_ROW_END_TAIL: u32 = 45;
+/// Six tick dispatches (`JSR` to `ProcessTick` / branch, one per tick).
+const V06_ROW_DISPATCH: u32 = 6 * 20;
+
+/// Fixed per-row overhead, independent of the row's records.
+const V06_ROW_FIXED_CYCLES: u32 = V06_ROW_COMPUTE_TICKS
+    + V06_ROW_PROCESS_TICKS
+    + V06_ROW_TICK_BOUNDARY
+    + V06_ROW_END_TAIL
+    + V06_ROW_DISPATCH;
+
+/// `oliv3_NextRow` cost when every channel holds (no record decoded this row).
+const V06_NEXTROW_HOLD_ALL: u32 = 98;
+/// Extra `oliv3_NextRow` cost when channel 0 applies a wavetable record.
+const V06_NEXTROW_DECODE_CH0: u32 = 148;
+/// Extra `oliv3_NextRow` cost when channel 1 applies a wavetable note record.
+const V06_NEXTROW_DECODE_CH1: u32 = 177;
+/// Extra `oliv3_NextRow` cost when channel 2 applies a PCM sample record.
+const V06_NEXTROW_DECODE_CH2_PCM: u32 = 279;
+
 /// Playback state of the experimental 0x06 player.
 ///
 /// It owns a copy of the imported [`Th3V06Assets`] and replays the raw 6-byte
@@ -298,6 +342,9 @@ struct V06Playback {
     started: bool,
     cur_order: usize,
     cur_row: usize,
+    /// Modelled DAC cycles this row occupies on the 6809 (`spr * 200` plus the
+    /// measured per-row overhead and this row's `NextRow` cost). Set on load.
+    row_cycles: u32,
 }
 
 impl V06Playback {
@@ -345,6 +392,7 @@ impl V06Playback {
             started: false,
             cur_order: order,
             cur_row: row,
+            row_cycles: 0,
         };
         p.ch[0].wavetable = true;
         p.ch[1].wavetable = true;
@@ -414,7 +462,9 @@ impl V06Playback {
     }
 
 
-    fn decode_channel(&mut self, ch: usize, pidx: usize) {
+    /// Apply the next record on `ch`. Returns `true` when a record was decoded
+    /// (and therefore charged its `NextRow` decode cost this row).
+    fn decode_channel(&mut self, ch: usize, pidx: usize) -> bool {
         let rec = match self
             .assets
             .patterns
@@ -423,19 +473,21 @@ impl V06Playback {
             .and_then(|r| r.get(self.record_idx[ch]))
         {
             Some(r) => *r,
-            None => return,
+            None => return false,
         };
         self.record_idx[ch] += 1;
         self.repeat_left[ch] = rec.repeat;
         self.apply_record(ch, &rec);
+        true
     }
 
     /// Seed a channel from the record covering `target_row`, for a play-from-
     /// cursor start. Sets the record cursor and the remaining hold count.
-    fn seed_channel(&mut self, ch: usize, pidx: usize, target_row: usize) {
+    /// Returns `true` when a covering record was applied (a decode this row).
+    fn seed_channel(&mut self, ch: usize, pidx: usize, target_row: usize) -> bool {
         let (covering, total) = {
             let Some(recs) = self.assets.patterns.get(ch).and_then(|p| p.get(pidx)) else {
-                return;
+                return false;
             };
             let mut covering: Option<(usize, u8, crate::fx::Record)> = None;
             let mut row = 0usize;
@@ -454,12 +506,42 @@ impl V06Playback {
                 self.record_idx[ch] = idx;
                 self.repeat_left[ch] = left;
                 self.apply_record(ch, &rec);
+                true
             }
             None => {
                 self.record_idx[ch] = total;
                 self.repeat_left[ch] = 0;
+                false
             }
         }
+    }
+
+    /// Modelled CPU cycles this row occupies on the 6809: `spr` DAC writes (each
+    /// a 200-cycle `MainLoop`) plus the measured per-row overhead no DAC write
+    /// covers (docs/PLAYER_TIMING.md §9/§11). The fixed tick/ComputeTicks/row-end
+    /// cost is constant; `oliv3_NextRow` is cheaper for a held channel and dearer
+    /// for one that decodes a record, so it is charged per decoding channel.
+    ///
+    /// `decoded[ch]` says whether `ch` decoded a record this row. Channel 2 is a
+    /// PCM sample unless its live record carried the wavetable marker; a
+    /// channel-2 wavetable decode reuses channel 1's wavetable-decode increment
+    /// (it was not measured separately - see the residual note in the docs).
+    fn row_cycles_for(&self, decoded: [bool; 3]) -> u32 {
+        let mut next_row = V06_NEXTROW_HOLD_ALL;
+        if decoded[0] {
+            next_row += V06_NEXTROW_DECODE_CH0;
+        }
+        if decoded[1] {
+            next_row += V06_NEXTROW_DECODE_CH1;
+        }
+        if decoded[2] {
+            next_row += if self.ch[2].wavetable {
+                V06_NEXTROW_DECODE_CH1
+            } else {
+                V06_NEXTROW_DECODE_CH2_PCM
+            };
+        }
+        self.spr as u32 * V06_TICK_CYCLES + V06_ROW_FIXED_CYCLES + next_row
     }
 
     /// Load the current row, run tick 0, and advance to the next row. Returns
@@ -490,17 +572,19 @@ impl V06Playback {
 
         let order = orders[self.order];
         let play_len = self.play_len(self.order);
+        let mut decoded = [false; 3];
         for ch in 0..3 {
             let pidx = order[ch] as usize;
             if self.pending_seed {
-                self.seed_channel(ch, pidx, self.row);
+                decoded[ch] = self.seed_channel(ch, pidx, self.row);
             } else if self.repeat_left[ch] > 0 {
                 self.repeat_left[ch] -= 1;
             } else {
-                self.decode_channel(ch, pidx);
+                decoded[ch] = self.decode_channel(ch, pidx);
             }
         }
         self.pending_seed = false;
+        self.row_cycles = self.row_cycles_for(decoded);
         // Tick 0 of the new row.
         self.tick = 0;
         self.fx.tick(0);
@@ -731,6 +815,21 @@ impl Engine {
     /// playhead highlight. Before the first tick this is `(0, 0)`.
     pub fn position(&self) -> (usize, usize) {
         (self.cur_order, self.cur_row)
+    }
+
+    /// Modelled DAC cycles of the 0x06 row currently sounding: `spr * 200` plus
+    /// the measured per-row overhead and this row's `oliv3_NextRow` cost
+    /// (docs/PLAYER_TIMING.md §11). `None` for every other target, which is
+    /// timed by the exporter's `Timing` model instead.
+    pub fn v06_row_cycles(&self) -> Option<u32> {
+        self.v06.as_ref().map(|v| v.row_cycles)
+    }
+
+    /// Modelled tempo (BPM) of the 0x06 row currently sounding: four rows per
+    /// beat at 1 MHz, `60 * 1e6 / (cycles * 4)`. `None` for every other target.
+    pub fn v06_effective_bpm(&self) -> Option<f64> {
+        self.v06_row_cycles()
+            .map(|cycles| 60.0 * 1_000_000.0 / (cycles as f64 * 4.0))
     }
 
     /// Mute (`true`) or unmute (`false`) one channel's **output**. `ch` is
