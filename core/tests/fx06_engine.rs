@@ -5,9 +5,11 @@
 //! (both panic by design). A hand-authored 0x06 song, which has no tables, is
 //! refused explicitly instead of played with an invented frequency table.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use olitracker_core::engine::{dac_to_sample, freq_table, try_freq_table, Engine, Timing};
+use olitracker_core::import_th3;
 use olitracker_core::fx::Record;
 use olitracker_core::song::*;
 use olitracker_core::th3;
@@ -151,4 +153,36 @@ fn export_refuses_v06() {
     let song = v06_song();
     assert!(th3::export(&song).is_err());
     assert!(th3::export_with_report(&song).is_err());
+}
+
+/// The real experimental song, played through the engine. Skipped when the
+/// sibling `songs/` checkout is absent (CI without the asm repository).
+#[test]
+fn real_test_v06_fx_bin_is_playable() {
+    let dir = std::env::var_os("OLITRACKER_SONGS_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let songs = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(Path::parent)
+                .map(|both| both.join("olitracker3v_asm").join("songs"))?;
+            songs.is_dir().then_some(songs)
+        });
+    let Some(dir) = dir else {
+        eprintln!("real 0x06 song: no sibling songs/ checkout, skipped");
+        return;
+    };
+    let path = dir.join("test_v06_fx.bin");
+    let imported = import_th3::import_file(&path)
+        .unwrap_or_else(|e| panic!("import {}: {e}", path.display()));
+    assert_eq!(imported.song.target, Target::Th3V06);
+    let mut engine = Engine::new(Arc::new(imported.song), 48_000, true);
+    assert!(engine.unavailable().is_none());
+    let out = engine.render(48_000);
+    assert!(
+        out.iter().any(|&s| s > dac_to_sample(0)),
+        "the imported 0x06 song is audible"
+    );
+    let (order, row) = engine.position();
+    assert!(order > 0 || row > 0, "playback advanced: {order}:{row}");
 }
