@@ -14,6 +14,7 @@
 
 pub mod engine;
 pub mod freq;
+pub mod fx;
 pub mod import_th3;
 pub mod metronome;
 pub mod preview;
