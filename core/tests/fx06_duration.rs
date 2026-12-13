@@ -69,6 +69,11 @@ fn bins() -> Vec<PathBuf> {
 struct Measurement {
     /// The file's first tempo event (`samples/row`).
     spr: u16,
+    /// The importer's file label and SHA-256 of the bytes that were played: the
+    /// digest must equal the `sha256` line of the file's manifest block, which is
+    /// what proves a Rust preview and a DCmoto run use one file.
+    file_name: String,
+    file_sha256: String,
     /// DAC samples from row 0 load to the first row boundary.
     first_row_ticks: u64,
     /// DAC samples for `rows` row boundaries.
@@ -144,6 +149,8 @@ fn measure(path: &Path) -> Measurement {
 
     Measurement {
         spr,
+        file_name: imported.report.file_name.clone(),
+        file_sha256: imported.report.file_sha256.clone(),
         first_row_ticks,
         rows_ticks: ticks,
         rows: ROWS,
@@ -151,6 +158,26 @@ fn measure(path: &Path) -> Measurement {
         host_first,
         host_last,
     }
+}
+
+/// The `sha256` value of `bin`'s own `[song <file>]` block in the sibling
+/// `manifest.txt`, if the file sits next to one.
+fn manifest_sha(bin: &Path) -> Option<String> {
+    let dir = bin.parent()?;
+    let name = bin.file_name()?.to_str()?;
+    let text = std::fs::read_to_string(dir.join("manifest.txt")).ok()?;
+    let mut in_block = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(song) = line.strip_prefix("[song ") {
+            in_block = song.trim_end_matches(']') == name;
+        } else if in_block {
+            if let Some(hex) = line.strip_prefix("sha256 ") {
+                return Some(hex.trim().to_owned());
+            }
+        }
+    }
+    None
 }
 
 #[test]
@@ -175,6 +202,15 @@ fn report_measured_duration_and_bpm() {
         let model_bpm = 60.0 * DAC_HZ as f64 / (m.spr as f64 * 4.0);
 
         eprintln!("--- {} ({size} B, first spr={}) ---", path.display(), m.spr);
+        eprintln!("file:    {} sha256 {}", m.file_name, m.file_sha256);
+        if let Some(expected) = manifest_sha(&path) {
+            assert_eq!(
+                m.file_sha256, expected,
+                "the bytes played must be the manifest's {}",
+                path.display()
+            );
+            eprintln!("manifest sha256: matches (same file Rust and DCmoto run)");
+        }
         eprintln!(
             "row 0:   {} DAC samples = {row_seconds:.6} s = {cycles_per_row:.0} cycles/row = {bpm:.2} BPM",
             m.first_row_ticks

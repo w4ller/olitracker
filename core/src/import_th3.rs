@@ -70,6 +70,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::engine::{freq_table, Timing};
+use crate::sha256;
 use crate::song::{
     Effect, Instrument, InstrumentSource, Pattern, Sample, Song, Target, TempoMode, Th3V06Assets,
     Wavetable, EFFECT_BPM, EFFECT_BREAK, MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_LEN, WAVE_MAX,
@@ -119,6 +120,11 @@ pub struct Summary {
     pub used_samples: usize,
     /// Tempo-table events.
     pub tempo_events: usize,
+    /// `samples/row` of the first tempo event (the one that governs row 0), i.e.
+    /// the length of a row in DAC samples. `None` when the file has no tempo
+    /// table. This is the number to compare when proving that two programs play
+    /// the same file at the same tempo (a 0x06 row is `spr` DAC writes long).
+    pub samples_per_row: Option<u16>,
     /// Rows per pattern after the import (the longest `playLength`).
     pub pattern_length: usize,
     /// `playLength` of every order, in order.
@@ -197,6 +203,13 @@ impl Default for RoundTrip {
 /// represented faithfully.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImportReport {
+    /// File the report describes: the `.bin` name when imported from disk,
+    /// otherwise the song stem, otherwise `"(in-memory)"`. Shown so a Rust
+    /// preview and a DCmoto run are labelled with the same file.
+    pub file_name: String,
+    /// Lower-case hex SHA-256 of the imported bytes, the same digest
+    /// `songs/manifest.txt` (`sha256 <hex>`) and `sha256sum` print.
+    pub file_sha256: String,
     pub summary: Summary,
     /// Human-readable, ordered list of lossy mappings and dropped data. Empty
     /// for a binary produced by this program from a project that only used what
@@ -221,6 +234,10 @@ impl ImportReport {
     }
 
     /// Multi-line summary for the import dialog / logs.
+    ///
+    /// The first three lines identify the file (name, SHA-256, and the row 0
+    /// `samples/row`) so the report can be matched against the `sha256` line in
+    /// the asm repository's manifest and against a DCmoto hardware run.
     pub fn text(&self) -> String {
         let s = &self.summary;
         let extra = if s.variant == 0x04 || s.variant == 0x06 {
@@ -229,6 +246,13 @@ impl ImportReport {
             String::new()
         };
         let mut out = format!(
+            "File: {}\nSHA-256: {}\n",
+            self.file_name, self.file_sha256
+        );
+        if let Some(spr) = s.samples_per_row {
+            out.push_str(&format!("samples/row: {spr}\n"));
+        }
+        out.push_str(&format!(
             "TH3 0x{:02X}: {} order(s), {} pattern(s) ({}/{}/{}), {} note(s), {} volume(s), {} wavetable(s){}, {} tempo event(s), {} row(s)\n",
             s.variant,
             s.order_count,
@@ -242,7 +266,7 @@ impl ImportReport {
             extra,
             s.tempo_events,
             s.pattern_length,
-        );
+        ));
         out.push_str(&format!("Self-check: {}\n", self.round_trip.describe()));
         if !self.infos.is_empty() {
             out.push_str(&format!("{} info(s):\n", self.infos.len()));
@@ -267,12 +291,13 @@ impl ImportReport {
 }
 
 /// Import a TH3 `.bin` held in memory. The song is named `imported 0xNN`; use
-/// [`import_file`] to derive the name from a path.
+/// [`import_file`] to derive the name and the report's file label from a path.
 pub fn import(bin: &[u8]) -> Result<Imported, String> {
-    import_named(bin, None)
+    import_named(bin, None, None)
 }
 
-/// Import a TH3 `.bin` from disk, naming the song after the file stem.
+/// Import a TH3 `.bin` from disk, naming the song after the file stem and
+/// labelling the report with the file's own name and SHA-256.
 pub fn import_file(path: &Path) -> Result<Imported, String> {
     let bin =
         std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -280,15 +305,30 @@ pub fn import_file(path: &Path) -> Result<Imported, String> {
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty());
-    import_named(&bin, stem)
+    import_named(&bin, stem, Some(path))
+}
+
+/// File label for the report: the file's own name when there is one, else the
+/// song stem, else a marker for bytes that never touched the disk.
+fn file_label(source: Option<&Path>, name: Option<&str>) -> String {
+    source
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .or_else(|| name.map(str::to_string))
+        .unwrap_or_else(|| "(in-memory)".to_string())
 }
 
 /// Shared entry point: parse, decode, build, self-check.
-fn import_named(bin: &[u8], name: Option<&str>) -> Result<Imported, String> {
+fn import_named(
+    bin: &[u8],
+    name: Option<&str>,
+    source: Option<&Path>,
+) -> Result<Imported, String> {
     // 0x06 has a different record/table layout and is read-only: its raw tables
     // are preserved in `Song::th3_v06`, not re-derived.
     if bin.len() >= 4 && bin[3] == 0x06 {
-        return import_v06(bin, name);
+        return import_v06(bin, name, source);
     }
     let raw = parse(bin)?;
     let layout = raw.layout.clone();
@@ -299,6 +339,8 @@ fn import_named(bin: &[u8], name: Option<&str>) -> Result<Imported, String> {
     Ok(Imported {
         song,
         report: ImportReport {
+            file_name: file_label(source, name),
+            file_sha256: sha256::hex(bin),
             summary,
             warnings,
             infos,
@@ -1431,6 +1473,7 @@ fn build(
         wavetable_blocks: raw.wave_blocks.len(),
         used_samples: raw.samples.len(),
         tempo_events: raw.tempo.len(),
+        samples_per_row: raw.tempo.first().map(|&(_, spr)| spr),
         pattern_length,
         play_lengths,
         file_size,
@@ -1822,7 +1865,11 @@ fn check_references(raw: &Raw, dec: &Decode, warnings: &mut Vec<String>) {
 /// [`Song::th3_v06`]; the editor-facing [`Song`] is a best-effort expansion of
 /// the same data. There is no exporter, so the round-trip verdict is
 /// [`RoundTrip::Unreproducible`].
-fn import_v06(bin: &[u8], name: Option<&str>) -> Result<Imported, String> {
+fn import_v06(
+    bin: &[u8],
+    name: Option<&str>,
+    source: Option<&Path>,
+) -> Result<Imported, String> {
     const HEADER: usize = 15;
     const BANNER: &str = "TH3 0x06";
     if bin.len() < HEADER {
@@ -2154,6 +2201,7 @@ fn import_v06(bin: &[u8], name: Option<&str>) -> Result<Imported, String> {
         wavetable_blocks: ins_count,
         used_samples: sample_count,
         tempo_events: tempo.len(),
+        samples_per_row: tempo.first().map(|&(_, spr)| spr),
         pattern_length,
         play_lengths: play_lengths.iter().map(|&p| p as usize).collect(),
         file_size: bin.len(),
@@ -2161,6 +2209,8 @@ fn import_v06(bin: &[u8], name: Option<&str>) -> Result<Imported, String> {
     Ok(Imported {
         song,
         report: ImportReport {
+            file_name: file_label(source, name),
+            file_sha256: sha256::hex(bin),
             summary,
             warnings,
             infos: Vec::new(),

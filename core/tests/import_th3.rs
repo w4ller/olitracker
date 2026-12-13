@@ -518,6 +518,24 @@ fn import_file_names_the_song_after_the_file() {
 
     let imported = import_th3::import_file(&path).expect("import_file");
     assert_eq!(imported.song.name, "my tune");
+    // The report identifies the file, not just the song: the label keeps the
+    // extension and the digest matches the bytes (checked against sha256sum).
+    assert_eq!(imported.report.file_name, "my tune.bin");
+    assert_eq!(
+        imported.report.file_sha256,
+        "00a4598cc7a5afeaf2ab5e79ebc8703d2e13a42631d50eebcc1e4917e64e0557",
+        "demo_v03.bin's SHA-256"
+    );
+    // The same bytes imported from memory carry the same digest, so a preview and
+    // a hardware run can be proven to use one file.
+    let memory = import_th3::import(&bin).expect("import");
+    assert_eq!(memory.report.file_sha256, imported.report.file_sha256);
+    assert_eq!(memory.report.file_name, "(in-memory)");
+    assert_eq!(
+        memory.report.summary.samples_per_row,
+        imported.report.summary.samples_per_row
+    );
+    assert!(imported.report.summary.samples_per_row.is_some());
     let _ = std::fs::remove_dir_all(&dir);
 
     let missing = import_th3::import_file(&path);
@@ -529,6 +547,9 @@ fn import_report_text_is_informative() {
     let bin = fixture("demo_v03.bin");
     let imported = import_th3::import(&bin).expect("import");
     let text = imported.report.text();
+    assert!(text.starts_with("File: (in-memory)\nSHA-256: "), "{text}");
+    assert!(text.contains("00a4598cc7a5afeaf"), "{text}");
+    assert!(text.contains("samples/row: "), "{text}");
     assert!(text.contains("TH3 0x03"), "{text}");
     assert!(text.contains("Self-check:"), "{text}");
     assert!(text.contains("byte-identical"), "{text}");
@@ -1046,6 +1067,11 @@ fn v06_imports_tables_verbatim_and_refuses_export() {
     assert_eq!(assets.volume_rows[0][21], 21);
     assert_eq!(assets.tempo, vec![(0, 60)]);
     assert_eq!(assets.play_lengths, vec![4]);
+    // The report carries the identity of the bytes and the row length the player
+    // will use; 0x06 has no exporter, so it cannot be re-exported.
+    assert_eq!(imported.report.file_name, "(in-memory)");
+    assert_eq!(imported.report.file_sha256.len(), 64);
+    assert_eq!(imported.report.summary.samples_per_row, Some(60));
     assert_eq!(assets.patterns[0].len(), 1);
     assert_eq!(assets.patterns[0][0][0].note, 48);
     assert_eq!(assets.patterns[2][0][0].ins, 0x80);

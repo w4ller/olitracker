@@ -11,6 +11,7 @@
 //! - [`th3`]: TH3 binary exporter (byte-compatible with the olitracker3v exporters)
 //! - [`import_th3`]: TH3 (`.bin`) importer with round-trip self-check
 //! - [`save`]: `.olt` project save/load (versioned, std-only text format)
+//! - [`sha256`]: std-only SHA-256, used to label an imported `.bin`
 //! - [`wav`]: std-only WAV writer (tests/previews) and RIFF PCM reader (import)
 
 pub mod engine;
@@ -21,6 +22,7 @@ pub mod metronome;
 pub mod preview;
 pub mod sample_edit;
 pub mod save;
+pub mod sha256;
 pub mod song;
 pub mod th3;
 pub mod variant;
