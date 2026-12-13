@@ -12,8 +12,10 @@
 //! The engine is driven at exactly the DAC rate: `host_rate = 1_000_000 / 200 =
 //! 5000`, so each `next_dac()` is one 200-cycle `MainLoop` iteration and the row
 //! clock is counted in DAC samples with no host-rate resampling in the way. A
-//! second engine at 48 kHz counts the row boundaries crossed in exactly one
-//! second, to show whether the resampler changes the tempo.
+//! second engine renders ten seconds at 48 kHz (the UI preview rate) and counts
+//! the row boundaries it crosses: the count must match ten DAC-seconds and the
+//! BPM derived from the span between the first and the last boundary must match
+//! the DAC-clock BPM, which proves the resampler does not change the tempo.
 //!
 //! Set `OLITRACKER_FX06_BIN=/path/to/other.bin` to probe another file (e.g. a
 //! freshly exported one) in the same run.
@@ -31,6 +33,10 @@ const TICK_CYCLES: f64 = 200.0;
 const DAC_HZ: u32 = 5000;
 /// Rows rendered for the timing average (kept inside the first order).
 const ROWS: usize = 16;
+/// Host rate of the UI preview path.
+const HOST_HZ: u32 = 48_000;
+/// Seconds of 48 kHz output the host cross-check renders.
+const HOST_SECONDS: u32 = 10;
 
 /// The sibling `songs/` checkout, or `None` in a tree without it.
 fn songs_dir() -> Option<PathBuf> {
@@ -68,8 +74,11 @@ struct Measurement {
     /// DAC samples for `rows` row boundaries.
     rows_ticks: u64,
     rows: usize,
-    /// Row boundaries crossed by exactly one second at 48 kHz.
-    host_rows_in_1s: usize,
+    /// Row boundaries crossed by `HOST_SECONDS` of 48 kHz output.
+    host_boundaries: usize,
+    /// Index (in host samples) of the first and last crossing in that render.
+    host_first: u64,
+    host_last: u64,
 }
 
 fn measure(path: &Path) -> Measurement {
@@ -112,15 +121,23 @@ fn measure(path: &Path) -> Measurement {
         assert!(ticks < 5_000_000, "playback is not advancing");
     }
 
-    // Cross-check the host path: one second of 48 kHz output.
-    let mut host = Engine::new(Arc::new(imported.song), 48_000, true);
+    // Cross-check the host path: HOST_SECONDS of 48 kHz output, counting the row
+    // boundaries and remembering the first/last sample index so the span gives a
+    // precise BPM (a whole-boundary count is quantised to +-1 row).
+    let mut host = Engine::new(Arc::new(imported.song), HOST_HZ, true);
     let mut changes = 0usize;
+    let mut host_first = 0u64;
+    let mut host_last = 0u64;
     let mut prev = host.position();
-    for _ in 0..48_000 {
+    for i in 1..=HOST_SECONDS as u64 * HOST_HZ as u64 {
         host.next_dac();
         let now = host.position();
         if now != prev {
             changes += 1;
+            if changes == 1 {
+                host_first = i;
+            }
+            host_last = i;
             prev = now;
         }
     }
@@ -130,7 +147,9 @@ fn measure(path: &Path) -> Measurement {
         first_row_ticks,
         rows_ticks: ticks,
         rows: ROWS,
-        host_rows_in_1s: changes,
+        host_boundaries: changes,
+        host_first,
+        host_last,
     }
 }
 
@@ -170,10 +189,22 @@ fn report_measured_duration_and_bpm() {
         eprintln!(
             "model:   spr*200 = {model_cycles:.0} cycles/row = {model_bpm:.2} BPM (zero overhead)"
         );
+        // Ten seconds of 48 kHz output: the boundary count proves the row clock
+        // is ten DAC-seconds long, the span BPM proves the resampler keeps it.
+        let host_seconds = HOST_SECONDS as f64;
+        let expected_host = host_seconds * DAC_HZ as f64 / m.spr as f64;
+        let span_samples = m.host_last.saturating_sub(m.host_first);
+        let span_seconds = span_samples as f64 / HOST_HZ as f64;
+        let host_bpm = if m.host_boundaries > 1 {
+            60.0 * (m.host_boundaries as f64 - 1.0) / (span_seconds * 4.0)
+        } else {
+            0.0
+        };
         eprintln!(
-            "48 kHz:  {} row boundaries in 1.000 s (expected {:.2})",
-            m.host_rows_in_1s,
-            DAC_HZ as f64 / m.spr as f64
+            "48 kHz:  {} row boundaries in {host_seconds:.3} s (expected {expected_host:.2}); \
+             span {} row(s) = {span_seconds:.4} s = {host_bpm:.2} BPM",
+            m.host_boundaries,
+            m.host_boundaries.saturating_sub(1)
         );
 
         assert_eq!(
@@ -184,6 +215,15 @@ fn report_measured_duration_and_bpm() {
         assert!(
             (bpm - model_bpm).abs() < 0.05,
             "BPM {bpm:.2} must match the zero-overhead model {model_bpm:.2}"
+        );
+        assert!(
+            (m.host_boundaries as f64 - expected_host).abs() <= 1.0,
+            "48 kHz must cross {expected_host:.2} boundaries in {host_seconds:.0} s, got {}",
+            m.host_boundaries
+        );
+        assert!(
+            (host_bpm - bpm).abs() < 0.5,
+            "48 kHz span BPM {host_bpm:.2} must match the DAC-clock BPM {bpm:.2}"
         );
     }
 }
