@@ -2055,7 +2055,7 @@ fn import_v06(bin: &[u8], name: Option<&str>) -> Result<Imported, String> {
                 let keep = rec.note == crate::fx::NOTE_KEEP
                     || (ch == 2 && rec.note == crate::fx::LEGACY_KEEP);
                 let off = ch == 2 && rec.note == crate::fx::CH2_NOTE_OFF;
-                let vol_only = rec.is_volume_only();
+                let vol_only = ch < 2 && rec.is_volume_only();
                 if let Some(cell) = pat.rows.get_mut(row) {
                     if !vol_only {
                         cell.note = if keep {
@@ -2079,7 +2079,8 @@ fn import_v06(bin: &[u8], name: Option<&str>) -> Result<Imported, String> {
                             }
                         }
                     }
-                    cell.volume = Some(rec.volume_index().min(15));
+                    let vol_byte = if ch == 2 { rec.vol } else { rec.volume_index() };
+                    cell.volume = Some(vol_byte.min(15));
                     let (ft, fp) = rec.normalized_fx();
                     if !(ft == crate::fx::FX_NONE && fp == 0) {
                         cell.set_effect(0, Some(Effect { kind: ft, param: fp }));

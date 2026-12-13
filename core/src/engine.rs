@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use crate::freq;
 use crate::song::{
-    quantize_wavetable, resolved_sample_data, Song, Target, TempoMode, NOTE_PAUSE, WAVE_LEN,
+    quantize_wavetable, resolved_sample_data, Song, Target, TempoMode, Th3V06Assets, NOTE_PAUSE,
+    WAVE_LEN,
 };
 use crate::variant::VariantCycles;
 use crate::volume::VOLUME_TABLE;
@@ -234,12 +235,341 @@ impl Default for Channel {
     }
 }
 
+/// One channel's playback state in the 0x06 engine.
+#[derive(Clone, Copy, Debug)]
+struct V06Channel {
+    /// 16-bit wavetable phase (channels 0/1, and channel 2 in wavetable mode).
+    phase: u16,
+    /// 16.16 PCM phase (channel 2 in sample mode).
+    pcm_pos: u32,
+    /// 16.16 PCM increment (channel 2 in sample mode).
+    pcm_inc: u32,
+    /// Volume-row index (`volIdx`).
+    vol_idx: u8,
+    /// Wavetable/sample index selected by `insIdx`.
+    ins: u8,
+    /// True while channel 2 drives a wavetable (channels 0/1 always true).
+    wavetable: bool,
+    /// True while channel 2 is silent (OFF / one-shot exhausted).
+    silent: bool,
+}
+
+impl Default for V06Channel {
+    fn default() -> Self {
+        V06Channel {
+            phase: 0,
+            pcm_pos: 0,
+            pcm_inc: 0,
+            vol_idx: 0,
+            ins: 0,
+            wavetable: false,
+            silent: false,
+        }
+    }
+}
+
+/// Playback state of the experimental 0x06 player.
+///
+/// It owns a copy of the imported [`Th3V06Assets`] and replays the raw 6-byte
+/// RLE records (including `0xFE` keeps and volume-only rows). A row is divided
+/// into six ticks (`ComputeTicks`: `spr / 6`, last tick gets the remainder), and
+/// the [`crate::fx::FxState`] runs once per tick boundary, exactly like
+/// `oliv3_TickBoundary` -> `oliv3_ProcessTick`.
+struct V06Playback {
+    assets: Th3V06Assets,
+    fx: crate::fx::FxState,
+    ch: [V06Channel; 3],
+    /// Next raw record index per channel (its pattern is selected by the order).
+    record_idx: [usize; 3],
+    /// Hold rows left in the current record per channel.
+    repeat_left: [u8; 3],
+    order: usize,
+    row: usize,
+    /// Absolute played-row counter (`oliv3_currentRow`).
+    abs_row: u32,
+    tempo_idx: usize,
+    spr: u16,
+    tick_len: u16,
+    last_tick_len: u16,
+    tick_left: u16,
+    tick: u8,
+    /// The first row after a seek is seeded from the covering record.
+    pending_seed: bool,
+    started: bool,
+    cur_order: usize,
+    cur_row: usize,
+}
+
+impl V06Playback {
+    fn new(assets: Th3V06Assets, start_order: usize, start_row: usize) -> Self {
+        let orders = assets.play_lengths.len().max(1);
+        let order = start_order.min(orders.saturating_sub(1));
+        let play = assets.play_lengths.get(order).copied().unwrap_or(1).max(1) as usize;
+        let row = start_row.min(play.saturating_sub(1));
+        let abs_row = assets
+            .play_lengths
+            .iter()
+            .take(order)
+            .map(|&p| p.max(1) as u32)
+            .sum::<u32>()
+            + row as u32;
+        let fx = crate::fx::FxState::new(&assets.freq);
+        let tempo_idx = {
+            let mut idx = 0;
+            for (i, &(r, _)) in assets.tempo.iter().enumerate() {
+                if (r as u32) <= abs_row {
+                    idx = i;
+                } else {
+                    break;
+                }
+            }
+            idx
+        };
+        let spr = assets.tempo.get(tempo_idx).map(|e| e.1).unwrap_or(0);
+        let mut p = V06Playback {
+            assets,
+            fx,
+            ch: [V06Channel::default(); 3],
+            record_idx: [0; 3],
+            repeat_left: [0; 3],
+            order,
+            row,
+            abs_row,
+            tempo_idx,
+            spr,
+            tick_len: 1,
+            last_tick_len: 1,
+            tick_left: 0,
+            tick: 0,
+            pending_seed: true,
+            started: false,
+            cur_order: order,
+            cur_row: row,
+        };
+        p.ch[0].wavetable = true;
+        p.ch[1].wavetable = true;
+        p
+    }
+
+    fn play_len(&self, order: usize) -> usize {
+        self.assets.play_lengths.get(order).copied().unwrap_or(1).max(1) as usize
+    }
+
+    /// Apply one decoded record to a channel's playback state.
+    fn apply_record(&mut self, ch: usize, rec: &crate::fx::Record) {
+        if ch < 2 {
+            let load = self.fx.load_wavetable(ch, rec, false);
+            self.apply_wavetable(ch, load);
+            return;
+        }
+        if rec.ins & crate::fx::WAVETABLE_MARKER != 0 {
+            let load = self.fx.load_wavetable(2, rec, true);
+            self.apply_wavetable(2, load);
+            return;
+        }
+        let load = self.fx.load_sample(rec);
+        self.ch[2].vol_idx = load.volume.unwrap_or(self.ch[2].vol_idx);
+        self.ch[2].wavetable = false;
+        match load.note {
+            crate::fx::NoteAction::New(n) => {
+                self.ch[2].silent = false;
+                self.ch[2].ins = load.ins.unwrap_or(0);
+                self.ch[2].pcm_inc =
+                    self.assets.pcm_increments.get(n as usize).copied().unwrap_or(0);
+                self.ch[2].pcm_pos = 0;
+            }
+            crate::fx::NoteAction::Keep => {}
+            crate::fx::NoteAction::Off => {
+                self.ch[2].silent = true;
+                self.ch[2].pcm_inc = 0;
+                self.ch[2].pcm_pos = 0;
+            }
+        }
+    }
+
+    fn apply_wavetable(&mut self, ch: usize, load: crate::fx::WavetableLoad) {
+        self.ch[ch].vol_idx = load.volume.unwrap_or(self.ch[ch].vol_idx);
+        match load.note {
+            crate::fx::NoteAction::New(_) => {
+                self.ch[ch].phase = 0;
+                self.ch[ch].ins = load.ins.unwrap_or(self.ch[ch].ins);
+                self.ch[ch].wavetable = true;
+                self.ch[ch].silent = false;
+            }
+            crate::fx::NoteAction::Keep => {
+                if let Some(ins) = load.ins {
+                    self.ch[ch].ins = ins;
+                }
+                // A keep with no live wavetable note on channel 2 is ignored by
+                // the player; keep its fx stage inert.
+                if ch == 2 && !self.ch[2].wavetable {
+                    self.fx.force_none(2);
+                }
+            }
+            crate::fx::NoteAction::Off => {
+                self.ch[ch].silent = true;
+                self.ch[ch].wavetable = false;
+            }
+        }
+    }
+
+
+    fn decode_channel(&mut self, ch: usize, pidx: usize) {
+        let rec = match self
+            .assets
+            .patterns
+            .get(ch)
+            .and_then(|p| p.get(pidx))
+            .and_then(|r| r.get(self.record_idx[ch]))
+        {
+            Some(r) => *r,
+            None => return,
+        };
+        self.record_idx[ch] += 1;
+        self.repeat_left[ch] = rec.repeat;
+        self.apply_record(ch, &rec);
+    }
+
+    /// Seed a channel from the record covering `target_row`, for a play-from-
+    /// cursor start. Sets the record cursor and the remaining hold count.
+    fn seed_channel(&mut self, ch: usize, pidx: usize, target_row: usize) {
+        let (covering, total) = {
+            let Some(recs) = self.assets.patterns.get(ch).and_then(|p| p.get(pidx)) else {
+                return;
+            };
+            let mut covering: Option<(usize, u8, crate::fx::Record)> = None;
+            let mut row = 0usize;
+            for (idx, rec) in recs.iter().enumerate() {
+                let span = rec.repeat as usize + 1;
+                if target_row < row + span {
+                    covering = Some((idx + 1, (row + span - 1 - target_row) as u8, *rec));
+                    break;
+                }
+                row += span;
+            }
+            (covering, recs.len())
+        };
+        match covering {
+            Some((idx, left, rec)) => {
+                self.record_idx[ch] = idx;
+                self.repeat_left[ch] = left;
+                self.apply_record(ch, &rec);
+            }
+            None => {
+                self.record_idx[ch] = total;
+                self.repeat_left[ch] = 0;
+            }
+        }
+    }
+
+    /// Load the current row, run tick 0, and advance to the next row. Returns
+    /// true when playback has run past the last order.
+    fn next_row(&mut self, orders: &[[u8; 3]]) -> bool {
+        if self.order >= orders.len() {
+            return true;
+        }
+        if self.row >= self.play_len(self.order) {
+            self.row = 0;
+            self.order += 1;
+            if self.order >= orders.len() {
+                return true;
+            }
+        }
+        self.cur_order = self.order;
+        self.cur_row = self.row;
+        while self.tempo_idx + 1 < self.assets.tempo.len()
+            && self.assets.tempo[self.tempo_idx + 1].0 as u32 <= self.abs_row
+        {
+            self.tempo_idx += 1;
+        }
+        self.spr = self.assets.tempo.get(self.tempo_idx).map(|e| e.1).unwrap_or(0);
+        let spr = self.spr as u32;
+        let tick_len = (spr / 6).max(1);
+        self.tick_len = tick_len.min(u16::MAX as u32) as u16;
+        self.last_tick_len = ((spr % 6) + tick_len).min(u16::MAX as u32) as u16;
+
+        let order = orders[self.order];
+        let play_len = self.play_len(self.order);
+        for ch in 0..3 {
+            let pidx = order[ch] as usize;
+            if self.pending_seed {
+                self.seed_channel(ch, pidx, self.row);
+            } else if self.repeat_left[ch] > 0 {
+                self.repeat_left[ch] -= 1;
+            } else {
+                self.decode_channel(ch, pidx);
+            }
+        }
+        self.pending_seed = false;
+        // Tick 0 of the new row.
+        self.tick = 0;
+        self.fx.tick(0);
+        self.fx.tick(1);
+        self.fx.tick(2);
+        self.tick_left = self.tick_len;
+
+        self.row += 1;
+        self.abs_row += 1;
+        if self.row >= play_len {
+            self.row = 0;
+            self.order += 1;
+            if self.order < orders.len() {
+                self.record_idx = [0; 3];
+                self.repeat_left = [0; 3];
+            }
+        }
+        false
+    }
+
+    /// Advance the DAC tick clock after a sample was mixed. Loads the next row
+    /// at the sixth tick boundary and returns true when playback has ended.
+    fn advance_tick(&mut self, orders: &[[u8; 3]]) -> bool {
+        if self.tick_left > 0 {
+            self.tick_left -= 1;
+        }
+        if self.tick_left > 0 {
+            return false;
+        }
+        self.tick += 1;
+        if self.tick >= crate::fx::TICKS_PER_ROW {
+            self.next_row(orders)
+        } else {
+            self.fx.tick(0);
+            self.fx.tick(1);
+            self.fx.tick(2);
+            self.tick_left = if self.tick == crate::fx::TICKS_PER_ROW - 1 {
+                self.last_tick_len
+            } else {
+                self.tick_len
+            };
+            false
+        }
+    }
+
+    fn reset_to_start(&mut self) {
+        self.order = 0;
+        self.row = 0;
+        self.abs_row = 0;
+        self.tempo_idx = 0;
+        self.spr = self.assets.tempo.first().map(|e| e.1).unwrap_or(0);
+        self.record_idx = [0; 3];
+        self.repeat_left = [0; 3];
+        self.pending_seed = true;
+        self.started = false;
+        self.tick = 0;
+        self.tick_left = 0;
+    }
+}
+
 /// Playback engine. It owns a shared snapshot of the [`Song`] (`Arc`), so the
 /// whole engine can be moved into an audio callback thread. Call
 /// [`Engine::next_sample`] once per output frame.
 pub struct Engine {
     song: Arc<Song>,
-    timing: Timing,
+    /// `None` for 0x06, whose exporter-formula `Timing` is deliberately absent.
+    timing: Option<Timing>,
+    /// Measured DAC clocks, available for every target (including 0x06).
+    cycles: VariantCycles,
     host_rate: u32,
     freq_table: [u16; 97],
     /// Per-wavetable quantized 256-cell preview data, computed once via
@@ -276,6 +606,10 @@ pub struct Engine {
     /// timing, tempo effects (0xF0 on channel 0), breaks or loops — and unmuting
     /// mid-playback resumes exactly where an unmuted run would be.
     muted: [bool; 3],
+    /// The experimental 0x06 player, when the song carries imported tables.
+    v06: Option<V06Playback>,
+    /// Why a 0x06 song cannot play (hand-authored, no frequency table).
+    v06_unavailable: Option<&'static str>,
 }
 
 impl Engine {
@@ -302,8 +636,8 @@ impl Engine {
         start_order: usize,
         start_row: usize,
     ) -> Self {
-        let timing = Timing::for_target(song.target);
-        let freq_table = freq_table(song.target);
+        let timing = Timing::try_for_target(song.target);
+        let cycles = VariantCycles::for_target(song.target);
         // Quantize every wavetable once (the same `quantize_wavetable` the
         // exporters use) so the audio preview matches the exported bytes; the DAC
         // tick loop then just indexes this cache.
@@ -315,13 +649,24 @@ impl Engine {
             .collect();
         // Resolve every sample's effective DAC bytes once (the same
         // `resolved_sample_data` the 0x04 exporter uses, at the same PCM tick
-        // rate) so preview equals export without per-tick quantization.
-        let pcm_rate = timing.pcm_tick_rate();
+        // rate) so preview equals export without per-tick quantization. The rate
+        // is the measured clock (5000 Hz for 0x04/0x06).
+        let pcm_rate = if cycles.tick_cycles > 0.0 {
+            (1_000_000.0 / cycles.tick_cycles).round() as u32
+        } else {
+            0
+        };
         let samples: Vec<Vec<u8>> = song
             .samples
             .iter()
             .map(|s| resolved_sample_data(s, &profile, pcm_rate).into_owned())
             .collect();
+        // 0x06 has no fixed engine table: an imported song uses its own 97-entry
+        // table, and a hand-authored one has none (playback is refused below).
+        let freq_table = match song.target {
+            Target::Th3V06 => song.th3_v06.as_ref().map(|a| a.freq).unwrap_or([0u16; 97]),
+            _ => try_freq_table(song.target).expect("every non-0x06 Target has a fixed table"),
+        };
         // Clamp the requested start into the song's actual bounds.
         let order = if song.orders.is_empty() {
             0
@@ -329,9 +674,29 @@ impl Engine {
             start_order.min(song.orders.len() - 1)
         };
         let row = start_row.min(song.pattern_length.saturating_sub(1));
+        let v06 = if song.target == Target::Th3V06 {
+            song.th3_v06
+                .as_ref()
+                .map(|assets| V06Playback::new(assets.clone(), order, start_row))
+        } else {
+            None
+        };
+        let v06_unavailable = if song.target == Target::Th3V06 && v06.is_none() {
+            Some(
+                "a hand-authored Th3V06 song has no frequency table; import a 0x06 .bin to play it",
+            )
+        } else {
+            None
+        };
+        let finished = v06_unavailable.is_some();
+        let (cur_order, cur_row) = match &v06 {
+            Some(v) => (v.cur_order, v.cur_row),
+            None => (order, row),
+        };
         Engine {
             song,
             timing,
+            cycles,
             host_rate,
             freq_table,
             wave_tables,
@@ -342,12 +707,20 @@ impl Engine {
             row_ticks_left: 0,
             cycle_acc: 0.0,
             dac: 0,
-            finished: false,
+            finished,
             loop_playback,
-            cur_order: order,
-            cur_row: row,
+            cur_order,
+            cur_row,
             muted: [false; 3],
+            v06,
+            v06_unavailable,
         }
+    }
+
+    /// Why a 0x06 song cannot play: an import/preview-only target with no
+    /// imported tables is refused explicitly (`None` for a playable song).
+    pub fn unavailable(&self) -> Option<&'static str> {
+        self.v06_unavailable
     }
 
     pub fn is_finished(&self) -> bool {
@@ -428,11 +801,27 @@ impl Engine {
 
     /// Measured CPU cycles between two DAC writes for the current channel-2 mode.
     fn current_tick_cycles(&self) -> f64 {
-        self.timing.tick_cycles_for(self.ch2_is_pcm())
+        // 0x06 has one measured clock for both loop modes (200 cycles).
+        if self.v06.is_some() {
+            return self.cycles.tick_cycles;
+        }
+        if self.ch2_is_pcm() {
+            self.cycles.tick_cycles
+        } else {
+            self.cycles.tick_cycles_wave
+        }
     }
 
     /// One MainLoop iteration: advance phases and write the DAC.
     fn tick(&mut self) {
+        if self.v06_unavailable.is_some() {
+            self.dac = 0;
+            return;
+        }
+        if self.v06.is_some() {
+            self.tick_v06();
+            return;
+        }
         if self.row_ticks_left == 0 {
             self.next_row();
         }
@@ -464,6 +853,99 @@ impl Engine {
         // 3 * 21 = 63 by construction, keep the clamp as a safety net.
         self.dac = mix.min(63) as u8;
     }
+
+    /// One 0x06 DAC sample: mix the current channel state, then advance the
+    /// tick clock (which loads the next row at the sixth boundary).
+    fn tick_v06(&mut self) {
+        if self.finished {
+            self.dac = 0;
+            return;
+        }
+        let started = self.v06.as_ref().map(|v| v.started).unwrap_or(false);
+        if !started {
+            let ended = if let Some(v) = self.v06.as_mut() {
+                v.next_row(&self.song.orders)
+            } else {
+                true
+            };
+            if let Some(v) = self.v06.as_mut() {
+                v.started = true;
+                self.cur_order = v.cur_order;
+                self.cur_row = v.cur_row;
+            }
+            if ended {
+                self.v06_ended();
+                return;
+            }
+        }
+
+        let mut mix: u16 = 0;
+        {
+            let v06 = self.v06.as_mut().expect("tick_v06 runs only with a 0x06 song");
+            for ch in 0..3 {
+                let c = &mut v06.ch[ch];
+                let amp: u8 = if c.wavetable {
+                    let f = v06.fx.channels[ch].freq;
+                    c.phase = c.phase.wrapping_add(f);
+                    let idx = (c.phase >> 8) as usize;
+                    self.wave_tables
+                        .get(c.ins as usize)
+                        .and_then(|w| w.get(idx))
+                        .copied()
+                        .unwrap_or(0)
+                } else if c.silent {
+                    0
+                } else {
+                    c.pcm_pos = c.pcm_pos.wrapping_add(c.pcm_inc);
+                    let idx = (c.pcm_pos >> 16) as usize;
+                    self.samples
+                        .get(c.ins as usize)
+                        .and_then(|s| s.get(idx))
+                        .copied()
+                        .unwrap_or(0)
+                };
+                // A muted channel is removed from the mix only; its phase and
+                // PCM position advanced above, so unmuting resumes in phase.
+                if self.muted[ch] {
+                    continue;
+                }
+                let out = v06
+                    .assets
+                    .volume_rows
+                    .get(c.vol_idx as usize)
+                    .and_then(|r| r.get(amp as usize))
+                    .copied()
+                    .unwrap_or(0);
+                mix += out as u16;
+            }
+        }
+        self.dac = mix.min(63) as u8;
+
+        let ended = if let Some(v) = self.v06.as_mut() {
+            let e = v.advance_tick(&self.song.orders);
+            self.cur_order = v.cur_order;
+            self.cur_row = v.cur_row;
+            e
+        } else {
+            true
+        };
+        if ended {
+            self.v06_ended();
+        }
+    }
+
+    /// End-of-song handling for 0x06: wrap to order 0 when looping, else stop.
+    fn v06_ended(&mut self) {
+        if self.loop_playback {
+            if let Some(v) = self.v06.as_mut() {
+                v.reset_to_start();
+            }
+        } else {
+            self.finished = true;
+            self.dac = 0;
+        }
+    }
+
 
     fn channel_amplitude(
         song: &Song,
@@ -548,9 +1030,12 @@ impl Engine {
         // TODO(fx): honor pattern break (0x0D) and BPM changes (0xF0) via the
         // tempo table. As in the exporters, only column 0
         // (`cell.primary_effect()`) would be read; extra columns are storage only.
-        self.row_ticks_left = self
+        let timing = self
             .timing
-            .samples_per_row_mode(self.song.bpm as u32, self.song.tempo_mode);
+            .as_ref()
+            .expect("legacy targets always have a Timing");
+        self.row_ticks_left =
+            timing.samples_per_row_mode(self.song.bpm as u32, self.song.tempo_mode);
         self.row += 1;
         if self.row >= self.song.pattern_length {
             self.row = 0;

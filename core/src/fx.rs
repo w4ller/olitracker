@@ -270,8 +270,11 @@ impl FxState {
     pub fn load_wavetable(&mut self, ch: usize, rec: &Record, is_ch2: bool) -> WavetableLoad {
         let ch = ch.min(2);
         let (fx_type, fx_param) = rec.normalized_fx();
-        let volume = Some(rec.volume_index());
-        let volume_only = rec.is_volume_only();
+        // The volume-only flag is a channels-0/1 concept: channel 2 uses the
+        // whole byte as its volume-row index (the player has no flag branch
+        // there).
+        let volume_only = !is_ch2 && rec.is_volume_only();
+        let volume = Some(if is_ch2 { rec.vol } else { rec.volume_index() });
 
         let action = if volume_only {
             // Re-point the volume only: no note/instrument/phase change. The
@@ -336,7 +339,8 @@ impl FxState {
     /// The player forces the wavetable FX state to [`FX_NONE`] on this path, so
     /// the bytes are stored but have no audible effect.
     pub fn load_sample(&mut self, rec: &Record) -> SampleLoad {
-        let volume = Some(rec.volume_index());
+        // Channel 2 has no volume-only flag: the byte is the volume-row index.
+        let volume = Some(rec.vol);
         let action = match rec.note {
             LEGACY_KEEP => NoteAction::Keep,
             CH2_NOTE_OFF => NoteAction::Off,
