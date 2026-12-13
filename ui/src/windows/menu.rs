@@ -7,6 +7,7 @@
 use eframe::egui;
 
 use crate::app::{EditFocus, OliTrackerApp};
+use olitracker_core::import_th3::RoundTrip;
 
 /// Render the menu bar. Called from the top panel in [`crate::app`].
 pub fn menu_bar(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
@@ -144,16 +145,20 @@ pub fn about(app: &mut OliTrackerApp, ctx: &egui::Context) {
     app.show_about = open;
 }
 
-/// Render the TH3 import report after File → Import .bin… replaced the song: what
-/// the file held, whether re-exporting the imported project is byte-identical to
-/// it, and every value the frozen format could not represent.
+/// Render the TH3 import report after File → Import .bin… replaced the song: which
+/// file was read (name and SHA-256) and how long one row is, what the file held,
+/// whether re-exporting the imported project is byte-identical to it, and every
+/// value the frozen format could not represent.
+///
+/// The title is neutral on purpose: 0x03/0x04/0x05 files are round-tripped,
+/// 0x06 files are import/preview only and cannot be re-exported at all.
 pub fn import_report(app: &mut OliTrackerApp, ctx: &egui::Context) {
     let Some(report) = app.import_report.as_ref() else {
         return;
     };
     let mut open = true;
     let mut close = false;
-    egui::Window::new("Imported TH3 .bin")
+    egui::Window::new("TH3 import report")
         .collapsible(false)
         .resizable(true)
         .default_width(560.0)
@@ -169,6 +174,16 @@ pub fn import_report(app: &mut OliTrackerApp, ctx: &egui::Context) {
                 ui.label(
                     egui::RichText::new(
                         "Volume table normalized to the canonical rows (info); everything else re-exports identically.",
+                    )
+                    .strong()
+                    .color(egui::Color32::from_rgb(150, 190, 230)),
+                );
+            } else if matches!(report.round_trip, RoundTrip::Unreproducible(_)) {
+                // 0x06 is import/preview only: the file's own tables are kept and
+                // there is no exporter, so there is nothing to compare against.
+                ui.label(
+                    egui::RichText::new(
+                        "Import/preview only: this target has no exporter, so no re-export check.",
                     )
                     .strong()
                     .color(egui::Color32::from_rgb(150, 190, 230)),

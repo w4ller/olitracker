@@ -3709,6 +3709,14 @@ mod tests {
         let report = app.import_report.as_ref().expect("the report window opens");
         assert_eq!(report.summary.variant, 0x03);
         assert!(report.round_trip.is_identical(), "{}", report.round_trip.describe());
+        // The window identifies the file and its row clock, so the preview can be
+        // compared with a hardware run of the same bytes.
+        assert_eq!(report.file_name, "my tune.bin");
+        assert_eq!(report.file_sha256.len(), 64);
+        assert!(report.summary.samples_per_row.is_some());
+        let text = report.text();
+        assert!(text.starts_with("File: my tune.bin\nSHA-256: "), "{text}");
+        assert!(text.contains("samples/row: "), "{text}");
         assert_eq!(
             th3::export(&app.song).expect("the imported song re-exports"),
             bin,
