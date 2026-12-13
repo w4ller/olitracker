@@ -343,13 +343,16 @@ bpm       = 1.5e7 / rowCycles                                        (inverse)
   the residual, not an input to the formula.
 
 For `test_v06_fx.bin` (`spr = 591`) that model predicts
-`2487.3 + 207.30 * 591 = 125002` cycles/row = **120.00 BPM**, while the Rust
-preview runs the file at `591 * 200 = 118200` cycles/row = **126.90 BPM**
-(`cargo test -p olitracker-core --test fx06_duration -- --nocapture`). The
-6,802-cycle gap (5.4%) is the row overhead the engine does not charge yet. Step 1
-of the timing work (the listing-driven model below) now charges it for reporting:
-**122.31 BPM**; wiring it into the audio tick clock is step 2, and the residual
-to the hardware capture is an open item.
+`2487.3 + 207.30 * 591 = 125002` cycles/row = **120.00 BPM**, while the raw
+`591 * 200 = 118200` DAC loop runs it at **126.90 BPM**. The 6,802-cycle gap
+(5.4%) is the row overhead. The listing-driven model below charges it (step 1,
+reporting) and **step 2 wires it into the audio clock as a zero-order hold**:
+`cargo test -p olitracker-core --test fx06_duration -- --nocapture` now measures
+**122.30 BPM** over the first order of its primary synthetic fixture
+(`core/tests/fixtures/test_v06_synth.bin`) and **126.90 BPM** in "clean preview";
+the `#[ignore]`d external validation measures **122.32 BPM** on
+`test_v06_fx.bin` itself (Δ ≈ -0.02 BPM). The residual to the hardware capture is
+an open item.
 
 ### Protocol (DCmoto)
 
@@ -407,8 +410,8 @@ not move).
 ### Modelled row timing (step 1, landed)
 
 `core/src/engine.rs` carries this model and reports every 0x06 row through
-`Engine::v06_row_cycles` / `Engine::v06_effective_bpm` (the audio tick clock still
-runs at `spr * 200` until step 2 wires the overhead into the host clock):
+`Engine::v06_row_cycles` / `Engine::v06_effective_bpm`, and the audio clock now
+charges it (see "Audio clock" below):
 
 ```
 rowCycles = spr * 200 + V06_ROW_FIXED_CYCLES + oliv3_NextRow(row)
@@ -432,6 +435,47 @@ and the modelled mean BPM.
 The constants live in `engine.rs`, not `variant::measured::V06`, because
 `cycle6809.py` cannot enumerate `oliv3_NextRow` for 0x06 (path budget), so
 `gen_profiles.py` keeps that struct's `row_overhead_*` fields at `0.0`.
+
+### Audio clock: zero-order hold (step 2, landed)
+
+`Engine::next_dac` charges each 0x06 row's overhead to the wall clock without
+touching the waveform:
+
+- a DAC tick still costs `200` cycles (`spr * 200` samples per row), so the pitch
+  stays exactly the 200-sample equivalent - frequency is unchanged;
+- at each of the six tick boundaries `V06Playback` adds
+  `(row_cycles - spr * 200) / 6` to `pending_hold`; the next DAC tick waits
+  `200 + pending_hold` cycles, so the DAC **keeps its last value** (zero-order
+  hold, no phase advance) and the row's wall-clock length is `row_cycles`;
+- the sixth boundary's share is the row tail: it delays the next row's first
+  sample, so the first row after a start loads only five of its six shares (its
+  first output interval is `row_cycles - share`, i.e. 612 samples for row 0 of
+  `test_v06_fx.bin`, not 591).
+
+Two modes, hardware the default:
+
+- **Hardware exact** (`Engine::v06_hardware_timing() == true`, default): the ZOH
+  above, ≈**122.31 BPM** for `test_v06_fx.bin`.
+- **Clean preview** (`Engine::set_v06_hardware_timing(false)`): zero hold, i.e.
+  the raw `spr * 200` loop, ≈**126.90 BPM** - what an emulator with no row
+  overhead produces.
+
+Neither mode changes pitch, the tick maths, or any non-0x06 target; the switch
+takes effect on the next row load. `core/tests/fx06_duration.rs` proves both on
+its **primary fixture** `core/tests/fixtures/test_v06_synth.bin` (built by
+`core/examples/gen_v06_fixture.rs`, not a Furnace export): over the first order it
+measures **122646.88 cycles/row = 122.302 BPM** (hardware) and the raw
+`591 * 200` loop (**126.900 BPM** clean preview; the one-tick difference from
+126.904 is the single-order loop wrap), and ten seconds of 48 kHz output crosses
+the boundaries the hardware clock predicts (span ≈122.30 BPM, so the resampler
+keeps the tempo).
+
+**External validation.** The Furnace-authored `test_v06_fx.bin` is compared in a
+separate `#[ignore]`d test (it needs the sibling `olitracker3v_asm/songs/`
+checkout), `cargo test -p olitracker-core --test fx06_duration -- --ignored`:
+**122.321 BPM** for that file vs **122.302 BPM** for the synthetic fixture
+(Δ ≈ **-0.02 BPM**), confirming the ZOH clock is a property of the player model,
+not of how the `.bin` was authored.
 
 ### Open item: measured residual (NOT modelled, NOT tuned)
 
@@ -460,7 +504,8 @@ python3 tools/cycle6809.py --lst target/asm/main_pcm_loop.lst   --loop oliv3_Mai
 python3 tools/cycle6809.py --lst target/asm/main_pcm_loop.lst   --loop oliv3_MainLoopWave  --verbose
 python3 tools/cycle6809.py --lst target/asm/main.lst --entry oliv3_NextRow
 cd core && cargo test --test player_timing
-cargo test -p olitracker-core --test fx06_duration -- --nocapture   # 0x06 row clock (10 s @ 48 kHz + manifest sha)
+cargo test -p olitracker-core --test fx06_duration -- --nocapture   # 0x06 audio clock on the synthetic fixture: 122.30 BPM hardware / 126.90 preview (10 s @ 48 kHz)
+cargo test -p olitracker-core --test fx06_duration -- --ignored     # external validation vs Furnace test_v06_fx.bin (delta ~ -0.02 BPM)
 cargo test -p olitracker-core --test fx06_row_timing -- --nocapture # 0x06 per-row model (structural rows + mean BPM)
 python3 tools/gen_profiles.py --source vendor --check              # measured.rs is regenerated, not hand-edited
 ```

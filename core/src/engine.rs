@@ -345,6 +345,19 @@ struct V06Playback {
     /// Modelled DAC cycles this row occupies on the 6809 (`spr * 200` plus the
     /// measured per-row overhead and this row's `NextRow` cost). Set on load.
     row_cycles: u32,
+    /// Whether the audio clock charges `row_cycles`' overhead as a zero-order
+    /// hold ("hardware exact", the default) or runs the raw `spr * 200` DAC loop
+    /// ("clean preview"). Pitch and tick maths are identical; only the wall-clock
+    /// pacing differs. Toggled through [`Engine::set_v06_hardware_timing`].
+    hardware_timing: bool,
+    /// Hold cycles still owed before the next DAC tick: the row's overhead being
+    /// paid down as a **zero-order hold** (the DAC keeps its last value and no
+    /// phase advances). Set by [`V06Playback::advance_tick`] at each of the six
+    /// tick boundaries and drained by [`Engine::next_dac`].
+    pending_hold: f64,
+    /// Overhead this row charges at each of its six tick boundaries:
+    /// `(row_cycles - spr * 200) / TICKS_PER_ROW`, or `0` in clean-preview mode.
+    hold_per_boundary: f64,
 }
 
 impl V06Playback {
@@ -393,6 +406,9 @@ impl V06Playback {
             cur_order: order,
             cur_row: row,
             row_cycles: 0,
+            hardware_timing: true,
+            pending_hold: 0.0,
+            hold_per_boundary: 0.0,
         };
         p.ch[0].wavetable = true;
         p.ch[1].wavetable = true;
@@ -585,6 +601,15 @@ impl V06Playback {
         }
         self.pending_seed = false;
         self.row_cycles = self.row_cycles_for(decoded);
+        // Charge the modelled overhead at the six tick boundaries as a
+        // zero-order hold (the CPU is not writing the DAC then). Clean preview
+        // charges nothing, keeping the raw `spr * 200` DAC loop.
+        let overhead = (self.row_cycles as i64 - (spr * V06_TICK_CYCLES) as i64).max(0);
+        self.hold_per_boundary = if self.hardware_timing {
+            overhead as f64 / crate::fx::TICKS_PER_ROW as f64
+        } else {
+            0.0
+        };
         // Tick 0 of the new row.
         self.tick = 0;
         self.fx.tick(0);
@@ -615,6 +640,12 @@ impl V06Playback {
             return false;
         }
         self.tick += 1;
+        // This row's overhead share becomes a zero-order hold before the next
+        // DAC tick: the DAC keeps its value and the phase does not advance, so
+        // the pitch stays at the 200-sample equivalent while the row grows to
+        // `row_cycles` of wall-clock. The sixth boundary's hold delays the next
+        // row's first sample, i.e. it is this row's tail.
+        self.pending_hold += self.hold_per_boundary;
         if self.tick >= crate::fx::TICKS_PER_ROW {
             self.next_row(orders)
         } else {
@@ -642,6 +673,10 @@ impl V06Playback {
         self.started = false;
         self.tick = 0;
         self.tick_left = 0;
+        // A loop wrap discards any owed hold; the next row load recomputes the
+        // per-boundary share from the (unchanged) tempo.
+        self.pending_hold = 0.0;
+        self.hold_per_boundary = 0.0;
     }
 }
 
@@ -832,6 +867,32 @@ impl Engine {
             .map(|cycles| 60.0 * 1_000_000.0 / (cycles as f64 * 4.0))
     }
 
+    /// Switch the 0x06 audio clock between **hardware exact** (`true`, the
+    /// default: each row lasts `v06_row_cycles()`, its CPU overhead charged as a
+    /// zero-order hold - ≈122.3 BPM for `test_v06_fx.bin`) and **clean preview**
+    /// (`false`: the raw `spr * 200` DAC loop - ≈126.9 BPM, what an emulator with
+    /// no per-row overhead would produce).
+    ///
+    /// Pitch, tick maths and every non-0x06 target are unaffected: only the 0x06
+    /// wall-clock pacing changes. A no-op on a non-0x06 song, and on a 0x06 song
+    /// it takes effect from the next row load (the current row keeps its share
+    /// already in flight; switching to preview drops any hold still owed so the
+    /// change is immediate).
+    pub fn set_v06_hardware_timing(&mut self, hardware: bool) {
+        if let Some(v) = self.v06.as_mut() {
+            v.hardware_timing = hardware;
+            if !hardware {
+                v.pending_hold = 0.0;
+            }
+        }
+    }
+
+    /// Whether the 0x06 audio clock is in **hardware exact** mode (the default).
+    /// `false` for every non-0x06 target, where the concept does not apply.
+    pub fn v06_hardware_timing(&self) -> bool {
+        self.v06.as_ref().map(|v| v.hardware_timing).unwrap_or(false)
+    }
+
     /// Mute (`true`) or unmute (`false`) one channel's **output**. `ch` is
     /// 0-based; an out-of-range index is ignored (a target only has
     /// [`crate::song::Target::channel_count`] channels).
@@ -877,11 +938,39 @@ impl Engine {
     /// voices ([`crate::preview`]) inside the same 6-bit budget and maps the
     /// result with [`dac_to_sample`]. `next_sample` is exactly
     /// `dac_to_sample(self.next_dac())`, so the song output is unchanged.
+    ///
+    /// For 0x06 the row's modelled CPU overhead is charged here as a
+    /// **zero-order hold**: [`V06Playback`] sets `pending_hold` at each of the six
+    /// tick boundaries and this loop waits that many extra cycles - keeping the
+    /// last DAC value and advancing no phase - before the next DAC tick. A DAC
+    /// tick still costs 200 cycles, so the pitch stays at the 200-sample
+    /// equivalent and only the wall-clock row length grows to `v06_row_cycles()`
+    /// ("hardware exact"). [`Engine::set_v06_hardware_timing(false)`] zeroes the
+    /// hold ("clean preview": the raw `spr * 200` loop).
     pub fn next_dac(&mut self) -> u8 {
+        self.cycle_acc += 1_000_000.0 / self.host_rate as f64;
+        if self.v06.is_some() {
+            // 0x06: a constant 200-cycle DAC tick plus the row overhead paid down
+            // as a zero-order hold. `pending_hold` is set at the tick boundaries,
+            // so the next tick waits `200 + pending_hold` cycles.
+            let tick_cycles = self.cycles.tick_cycles;
+            loop {
+                let hold = self.v06.as_ref().map(|v| v.pending_hold).unwrap_or(0.0);
+                if self.cycle_acc >= tick_cycles + hold {
+                    self.cycle_acc -= tick_cycles + hold;
+                    if let Some(v) = self.v06.as_mut() {
+                        v.pending_hold = 0.0;
+                    }
+                    self.tick();
+                } else {
+                    break;
+                }
+            }
+            return self.dac;
+        }
         // The real MainLoop period depends on whether channel 2 plays a PCM
         // sample (0x04) or a wavetable; use the matching measured tick clock.
         let tick_cycles = self.current_tick_cycles();
-        self.cycle_acc += 1_000_000.0 / self.host_rate as f64;
         while self.cycle_acc >= tick_cycles {
             self.cycle_acc -= tick_cycles;
             self.tick();
