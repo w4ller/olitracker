@@ -17,13 +17,14 @@ use crate::song::Target;
 /// not fail the check.
 pub const ASM_COMMIT: &str = "3bc4819730e9aaa75ac84243eb6da074a93ba552";
 
-/// SHA-256 over the code region of the three listings (`main.lst`,
-/// `main_pcm_loop.lst`, `main_simple.lst`, in that order, each fed as
-/// `name NUL code NUL`, where `code` is every line before the `SONGDATA:` label
+/// SHA-256 over the code region of the four listings (`main.lst`,
+/// `main_pcm_loop.lst`, `main_simple.lst`, `main_pcm_loop_fx06.lst`, in that
+/// order, each fed as `name NUL code NUL`, where `code` is every line before
+/// the `SONGDATA:` label
 /// that starts the embedded song test payload). `gen_profiles.py --check` fails
 /// if the listings no longer hash to this, i.e. if the player code changed.
 /// Re-vendor and regenerate to accept it.
-pub const ASM_LST_SHA256: &str = "5051889d4b2daa35cda09d27c847b86d6a96df975a091d1e93deae6113e8acaf";
+pub const ASM_LST_SHA256: &str = "8c1024b7c2f36eed0a156e15bd703c2dc6b48192d713b1bdcf090ccf94cf367c";
 
 /// Measured 6809 cycle costs per TH3 variant.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,12 +69,22 @@ pub const V05: VariantCycles = VariantCycles {
     row_overhead_worst_cycles: 275.0,
 };
 
+/// Measured cycles for Th3V06 (main_pcm_loop_fx06.lst: oliv3_MainLoop 200 cyc, oliv3_MainLoopWave 200 cyc,
+/// NextRow not measured (path enumeration exceeds the tool budget); 0x06 row length comes from the imported tempo table and Timing is deliberately absent).
+pub const V06: VariantCycles = VariantCycles {
+    tick_cycles: 200.0,
+    tick_cycles_wave: 200.0,
+    row_overhead_cycles: 0.0,
+    row_overhead_worst_cycles: 0.0,
+};
+
 impl VariantCycles {
     pub fn for_target(target: Target) -> Self {
         match target {
             Target::Th3V03 => V03,
             Target::Th3V04 => V04,
             Target::Th3V05 => V05,
+            Target::Th3V06 => V06,
         }
     }
 }

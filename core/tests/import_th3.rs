@@ -299,6 +299,7 @@ fn base_song(
         samples: Vec::new(),
         patterns,
         orders,
+        th3_v06: None,
     }
 }
 

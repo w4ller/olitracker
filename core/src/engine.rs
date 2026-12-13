@@ -66,6 +66,18 @@ pub struct Timing {
 
 impl Timing {
     pub fn for_target(target: Target) -> Self {
+        Self::try_for_target(target).unwrap_or_else(|| {
+            panic!(
+                "Th3V06 has no calibrated Timing: its row length comes from the \
+                 imported tempo table and its frequency table from the file"
+            )
+        })
+    }
+
+    /// [`Timing::for_target`] without the panic: `None` for Th3V06, whose
+    /// exporter-formula fields are deliberately undefined (the player carries
+    /// the row length in the file itself and there is no exporter).
+    pub fn try_for_target(target: Target) -> Option<Self> {
         // Measured constants (tick clock + NextRow cost) come from the generated
         // `variant::measured` module. Regenerate with `tools/gen_profiles.py`;
         // `--check` fails CI when the asm listings drift.
@@ -77,16 +89,17 @@ impl Timing {
             Target::Th3V03 => (127.0, 382.0, 0.79, false),
             Target::Th3V04 => (200.0, 427.0, 1.0, true),
             Target::Th3V05 => (105.0, 300.0, 0.79, false),
+            Target::Th3V06 => return None,
         };
 
-        Timing {
+        Some(Timing {
             c_loop, overhead, tempo_comp, use_floor,
             tick_cycles: m.tick_cycles,
             tick_cycles_wave: m.tick_cycles_wave,
             row_overhead_cycles: m.row_overhead_cycles,
             row_overhead_worst_cycles: m.row_overhead_worst_cycles,
             tick_tuning: 1.0, overhead_tuning: 1.0,
-        }
+        })
     }
 
     /// Real DAC update rate in Hz (1 MHz / measured tick cycles). For 0x04 this
@@ -175,10 +188,22 @@ impl Timing {
 /// the preview voices ([`crate::preview`]) use, so an auditioned note has the
 /// same pitch as a played one.
 pub fn freq_table(target: Target) -> [u16; 97] {
+    try_freq_table(target).unwrap_or_else(|| {
+        panic!(
+            "Th3V06 has no fixed engine frequency table: use the imported \
+             file's 97-entry table"
+        )
+    })
+}
+
+/// [`freq_table`] without the panic: `None` for Th3V06, whose frequency table
+/// is stored verbatim in the imported file (the player treats it as opaque).
+pub fn try_freq_table(target: Target) -> Option<[u16; 97]> {
     match target {
-        Target::Th3V03 => freq::generate_freq_table(freq::REF_NOTE, freq::REF_V03),
-        Target::Th3V04 => freq::generate_freq_table(freq::REF_NOTE, freq::REF_V04),
-        Target::Th3V05 => freq::generate_freq_table(freq::REF_NOTE, freq::REF_V05),
+        Target::Th3V03 => Some(freq::generate_freq_table(freq::REF_NOTE, freq::REF_V03)),
+        Target::Th3V04 => Some(freq::generate_freq_table(freq::REF_NOTE, freq::REF_V04)),
+        Target::Th3V05 => Some(freq::generate_freq_table(freq::REF_NOTE, freq::REF_V05)),
+        Target::Th3V06 => None,
     }
 }
 

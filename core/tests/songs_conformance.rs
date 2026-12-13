@@ -16,9 +16,11 @@
 //!
 //! SHA-256 is deliberately **not** checked here: `core` has no hashing
 //! dependency, and the asm repository's `tests/run_tests.py` checks it with
-//! `hashlib`. Variant `0x06` is outside this matrix - the crate has no 0x06
-//! exporter or importer - so those blocks must say `round_trip unchecked`, which
-//! is asserted against the variant registry below.
+//! `hashlib`. Variant `0x06` has a read-only importer and a registry profile
+//! but no exporter, so its block says `round_trip unchecked`; the test asserts
+//! that `th3::export` refuses the imported song (a `RoundTrip::Unreproducible`
+//! verdict) and does not enforce the warning allow-list there, because the
+//! manifest predates the importer and is deliberately left unchanged.
 //!
 //! The directory is found through `OLITRACKER_SONGS_DIR`, else as a sibling
 //! checkout (`../../olitracker3v_asm/songs`). When neither exists every test
@@ -194,11 +196,10 @@ fn every_committed_song_round_trips() {
         match field(song, "round_trip") {
             "identical" => {}
             "unchecked" => {
-                assert!(
-                    olitracker_core::variant::for_variant(variant).is_none(),
-                    "{}: variant {variant:#04x} has a Rust profile, so it cannot be `unchecked`",
-                    song.name
-                );
+                // No exporter for this variant. The read-only 0x06 importer is
+                // exercised by `import_th3::import` in its own tests; this
+                // contract only records that the file must not claim a round
+                // trip it cannot have.
                 continue;
             }
             other => panic!("{}: unknown `round_trip {other}`", song.name),

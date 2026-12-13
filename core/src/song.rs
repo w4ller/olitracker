@@ -23,6 +23,9 @@ pub enum Target {
     Th3V04,
     /// TH3 0x05: 3 wavetable channels, no volume, one fixed instrument per channel.
     Th3V05,
+    /// TH3 0x06: experimental 2 wavetable + 1 PCM/wavetable channel with
+    /// per-tick FX. Import/preview only: [`crate::th3::export`] refuses it.
+    Th3V06,
 }
 
 impl Target {
@@ -33,13 +36,14 @@ impl Target {
         !matches!(self, Target::Th3V05)
     }
     pub fn has_pcm_channel(self) -> bool {
-        matches!(self, Target::Th3V04)
+        matches!(self, Target::Th3V04 | Target::Th3V06)
     }
     pub fn variant_id(self) -> u8 {
         match self {
             Target::Th3V03 => 0x03,
             Target::Th3V04 => 0x04,
             Target::Th3V05 => 0x05,
+            Target::Th3V06 => 0x06,
         }
     }
 
@@ -49,6 +53,7 @@ impl Target {
             Target::Th3V03 => "Th3V03",
             Target::Th3V04 => "Th3V04",
             Target::Th3V05 => "Th3V05",
+            Target::Th3V06 => "Th3V06",
         }
     }
 
@@ -59,6 +64,7 @@ impl Target {
             "th3v03" | "0x03" | "v03" | "03" => Some(Target::Th3V03),
             "th3v04" | "0x04" | "v04" | "04" => Some(Target::Th3V04),
             "th3v05" | "0x05" | "v05" | "05" => Some(Target::Th3V05),
+            "th3v06" | "0x06" | "v06" | "06" => Some(Target::Th3V06),
             _ => None,
         }
     }
@@ -81,7 +87,13 @@ impl Target {
             supports_instrument: vp.supports_instrument,
             supports_effects: vp.supports_effects,
             allowed_effects: vp.allowed_effects,
+            ticks_per_row: vp.ticks_per_row,
         }
+    }
+
+    /// Ticks per pattern row: 1 for the DAC-paced variants, 6 for 0x06.
+    pub fn ticks_per_row(self) -> u8 {
+        self.profile().ticks_per_row
     }
 }
 
@@ -109,6 +121,8 @@ pub struct TargetProfile {
     pub supports_effects: bool,
     /// Effect IDs the exporter understands for this target.
     pub allowed_effects: &'static [u8],
+    /// Ticks per pattern row (1 for 0x03/0x04/0x05, 6 for 0x06).
+    pub ticks_per_row: u8,
 }
 
 /// How the exporter turns a song BPM into the per-row tick count
@@ -561,6 +575,29 @@ pub struct Instrument {
     pub volume: u8,
 }
 
+/// Raw tables an imported TH3 0x06 file hands to the player.
+///
+/// The 0x06 player treats these as opaque: the frequency table, PCM
+/// increments, volume rows, pattern records and tempo events are copied
+/// verbatim, never re-derived from this crate's canonical tables. The PCM
+/// bytes and wavetable blocks live in [`Song::samples`] / [`Song::wavetables`];
+/// this struct holds everything that has no other home in the model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Th3V06Assets {
+    /// 97 frequency counters, indexed by raw note (96 = pause/0).
+    pub freq: [u16; crate::fx::FREQ_ENTRIES],
+    /// 97 16.16 PCM increments, indexed by raw note.
+    pub pcm_increments: [u32; crate::fx::FREQ_ENTRIES],
+    /// 22-byte volume rows, indexed by the record's `volIdx`.
+    pub volume_rows: Vec<[u8; crate::fx::VOLUME_ROW]>,
+    /// Raw 6-byte records per channel and pattern (RLE **not** expanded).
+    pub patterns: [Vec<Vec<crate::fx::Record>>; 3],
+    /// Play length of each order, exactly as stored.
+    pub play_lengths: Vec<u8>,
+    /// Tempo events `(absolute_row, samples_per_row)`, exactly as stored.
+    pub tempo: Vec<(u16, u16)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Song {
     pub name: String,
@@ -588,6 +625,9 @@ pub struct Song {
     pub patterns: Vec<Vec<Pattern>>,
     /// orders[order][channel] = pattern index (always 3 channels).
     pub orders: Vec<[u8; 3]>,
+    /// Raw 0x06 tables for an imported file. `None` for every other target and
+    /// for a hand-authored 0x06 song (which has no playable frequency table).
+    pub th3_v06: Option<Th3V06Assets>,
 }
 
 impl Song {
@@ -614,6 +654,7 @@ impl Song {
             samples: Vec::new(),
             patterns: vec![vec![Pattern::new(64)], vec![Pattern::new(64)], vec![Pattern::new(64)]],
             orders: vec![[0, 0, 0]],
+            th3_v06: None,
         }
     }
 
@@ -1124,6 +1165,7 @@ mod tests {
             supports_instrument: true,
             supports_effects: true,
             allowed_effects: &[],
+            ticks_per_row: 1,
         };
         let p21: Vec<u16> = (0..WAVE_LEN).map(|i| ((i * 21) / 255) as u16).collect();
         let w21 = Wavetable::new("h21", WAVE_LEN, WAVE_MAX as u16, p21).unwrap();
@@ -1156,6 +1198,7 @@ mod tests {
             supports_instrument: true,
             supports_effects: true,
             allowed_effects: &[],
+            ticks_per_row: 1,
         }
     }
 

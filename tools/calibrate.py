@@ -50,6 +50,14 @@ VARIANTS = {
 # Expected Legacy (frozen) samples_per_row at 120 BPM (from engine.rs tests).
 ANCHORS_120 = {0x03: 775, 0x04: 622, 0x05: 938}
 
+# 0x06 is deliberately absent from VARIANTS/ANCHORS_120: its player carries the
+# row length in the imported tempo table, `Timing::for_target(0x06)` is absent
+# and there is no Legacy samples_per_row formula to anchor. Report it as such.
+UNCALIBRATED = {
+    0x06: "0x06  main_pcm_loop_fx06.asm 2ch+PCM/wavetable, 6 ticks/row "
+          "(row length from the file's tempo table; no Legacy formula)",
+}
+
 DEFAULT_BPMS = [60, 90, 100, 120, 140, 150, 180, 240]
 
 
@@ -125,6 +133,11 @@ def report(bpms, tick_tuning, overhead_tuning) -> None:
                 f"| {ex:>6} {ex_bpm:>8.2f} {ex_err:>+7.2f}"
             )
         print(f"  max |err|: Legacy {max_lg:.2f}%   Exact {max_ex:.2f}%\n")
+
+    for vid, label in UNCALIBRATED.items():
+        print(f"[0x{vid:02x}] {label}")
+        print("  not calibrated: samples/row is stored in the imported file, "
+              "not derived from BPM\n")
 
 
 def solve_tick_tuning(bpms) -> None:

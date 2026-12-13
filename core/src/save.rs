@@ -973,6 +973,7 @@ impl Parser {
             samples: self.samples,
             patterns,
             orders,
+            th3_v06: None,
         })
     }
 }

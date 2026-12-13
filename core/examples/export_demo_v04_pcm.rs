@@ -88,6 +88,7 @@ fn demo_pcm_song(tempo_mode: TempoMode) -> Song {
         samples: vec![sample],
         patterns: vec![vec![p0], vec![p1], vec![p2]],
         orders: vec![[0, 0, 0]],
+        th3_v06: None,
     }
 }
 

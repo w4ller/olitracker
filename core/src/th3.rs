@@ -41,6 +41,9 @@ fn export_bytes(song: &Song) -> Result<Vec<u8>, String> {
         Target::Th3V03 => export_v03(song),
         Target::Th3V04 => export_v04(song),
         Target::Th3V05 => export_v05(song),
+        Target::Th3V06 => Err(
+            "Th3V06 is experimental and import/preview-only; there is no exporter".into(),
+        ),
     }
 }
 

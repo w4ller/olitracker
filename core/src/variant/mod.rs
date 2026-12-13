@@ -79,6 +79,11 @@ pub struct VariantProfile {
     /// Bit OR'd into the volume index to mark a volume-only (no-retrigger) record
     /// (`0x80`); see [`VariantProfile::volume_only_channels`].
     pub volume_only_flag: u8,
+    /// Ticks per pattern row: 1 for the DAC-paced variants, 6 for 0x06.
+    pub ticks_per_row: u8,
+    /// Fixed frequency-table length when the format does not use a used-notes
+    /// list (`Some(97)` for 0x06); `None` for the 0x03/0x04/0x05 layouts.
+    pub fixed_freq_entries: Option<usize>,
     /// Measured cycle constants (tick clock, wave clock, NextRow cost).
     pub cycles: VariantCycles,
 }
@@ -87,7 +92,7 @@ pub struct VariantProfile {
 ///
 /// Add a new variant here plus its constants in `measured.rs` (regenerate with
 /// `tools/gen_profiles.py`); nothing else needs to change to expose it.
-pub const VARIANTS_PROFILE: [VariantProfile; 3] = [
+pub const VARIANTS_PROFILE: [VariantProfile; 4] = [
     // 0x03: 3 wavetable channels + volume + per-cell instruments.
     VariantProfile {
         variant_id: 0x03,
@@ -109,6 +114,8 @@ pub const VARIANTS_PROFILE: [VariantProfile; 3] = [
         ch2_pcm_note_inherit: 0xFF,
         one_shot_sentinel: 0xFFFF,
         volume_only_flag: 0x80,
+        ticks_per_row: 1,
+        fixed_freq_entries: None,
         cycles: measured::V03,
     },
     // 0x04: 2 wavetable + 1 PCM channel; volume + per-cell instruments.
@@ -132,6 +139,8 @@ pub const VARIANTS_PROFILE: [VariantProfile; 3] = [
         ch2_pcm_note_inherit: 0xFF,
         one_shot_sentinel: 0xFFFF,
         volume_only_flag: 0x80,
+        ticks_per_row: 1,
+        fixed_freq_entries: None,
         cycles: measured::V04,
     },
     // 0x05: 3 wavetable channels, no volume column, one fixed instrument per
@@ -157,7 +166,37 @@ pub const VARIANTS_PROFILE: [VariantProfile; 3] = [
         ch2_pcm_note_inherit: 0xFF,
         one_shot_sentinel: 0xFFFF,
         volume_only_flag: 0x80,
+        ticks_per_row: 1,
+        fixed_freq_entries: None,
         cycles: measured::V05,
+    },
+    // 0x06: experimental 2 wavetable + 1 PCM/wavetable channel, 6-byte
+    // records with an fx pair and 6 ticks per row. Import/preview only.
+    // The frequency table is fixed at 97 entries (notes 0..=95 + pause); the
+    // file's own values are used verbatim, so no engine table is derived.
+    VariantProfile {
+        variant_id: 0x06,
+        name: "Th3V06",
+        channels: 3,
+        dac_bits: 6,
+        per_channel_max: crate::song::WAVE_MAX,
+        supports_volume: true,
+        supports_instrument: true,
+        supports_effects: true,
+        allowed_effects: &[0x00, 0x01, 0x02],
+        record_stride: 6,
+        header_len: 15,
+        tempo_count_off: 13,
+        tempo_table_off: 15,
+        volume_only_channels: 0b011,
+        ch2_pcm_flags: true,
+        ch2_pcm_note_off: 0x60,
+        ch2_pcm_note_inherit: 0xFF,
+        one_shot_sentinel: 0xFFFF,
+        volume_only_flag: 0x80,
+        ticks_per_row: 6,
+        fixed_freq_entries: Some(97),
+        cycles: measured::V06,
     },
 ];
 
