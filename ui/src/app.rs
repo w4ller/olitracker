@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use eframe::egui;
-use olitracker_core::engine::{freq_table, Engine, Timing};
+use olitracker_core::engine::Engine;
 use olitracker_core::import_th3;
 use olitracker_core::preview::{PreviewBank, VoiceKind};
 use olitracker_core::sample_edit;
@@ -538,6 +538,38 @@ impl Default for OliTrackerApp {
     }
 }
 
+/// Measured DAC tick clock of a song's target. 0x06 has no `Timing` (there is
+/// no exporter formula) but its two loops still measure 200 cycles.
+pub fn measured_tick_cycles(song: &Song, wave: bool) -> f64 {
+    let c = olitracker_core::variant::VariantCycles::for_target(song.target);
+    if wave {
+        c.tick_cycles_wave
+    } else {
+        c.tick_cycles
+    }
+}
+
+/// DAC PCM tick rate (`1 MHz / tick_cycles`): 5000 Hz for 0x04/0x06, the same
+/// rate the exporters quantize with.
+pub fn song_pcm_rate(song: &Song) -> u32 {
+    let c = olitracker_core::variant::VariantCycles::for_target(song.target);
+    if c.tick_cycles > 0.0 {
+        (1_000_000.0 / c.tick_cycles).round() as u32
+    } else {
+        0
+    }
+}
+
+/// Frequency table for keyboard audition: the target's fixed table, or the
+/// imported 0x06 file's own 97-entry table. A hand-authored 0x06 song has no
+/// table (and the engine refuses to play it), so audition is silent.
+pub fn song_freq_table(song: &Song) -> [u16; 97] {
+    olitracker_core::engine::try_freq_table(song.target)
+        .or_else(|| song.th3_v06.as_ref().map(|a| a.freq))
+        .unwrap_or([0u16; 97])
+}
+
+
 impl OliTrackerApp {
     // --- File actions -----------------------------------------------------
 
@@ -632,7 +664,7 @@ impl OliTrackerApp {
             loop_start: None,
         };
         let profile = self.song.target.profile();
-        let rate = Timing::for_target(self.song.target).pcm_tick_rate();
+        let rate = song_pcm_rate(&self.song);
         sample.refresh_cache(&profile, rate);
 
         let idx = self.song.samples.len();
@@ -773,6 +805,10 @@ impl OliTrackerApp {
                 0 => "volume table normalized (see the report)".to_owned(),
                 n => format!("volume table normalized, {n} warning(s) (see the report)"),
             }
+        } else if matches!(round_trip, import_th3::RoundTrip::Unreproducible(_)) {
+            // 0x06 is import/preview only: there is no exporter, so the file's
+            // own tables are kept and the report says exactly that.
+            round_trip.describe()
         } else {
             "re-export differs (see the report)".to_owned()
         };
@@ -1855,6 +1891,13 @@ impl OliTrackerApp {
             start_order,
             start_row,
         );
+        // A hand-authored 0x06 song has no imported tables: refuse explicitly
+        // instead of pretending to play an invented frequency table.
+        if let Some(reason) = engine.unavailable() {
+            self.audio_error = Some(reason.to_owned());
+            self.playing = false;
+            return;
+        }
         self.apply_mutes(&mut engine);
         if let Ok(mut guard) = shared.lock() {
             guard.voices.release_all();
@@ -1976,12 +2019,11 @@ impl OliTrackerApp {
 
         // Preview voices run on the same measured DAC tick clock as the engine
         // (the wavetable one: 0x04's PCM loop is padded to the identical 200).
-        let timing = Timing::for_target(self.song.target);
         let shared = Arc::new(Mutex::new(AudioShared {
             engine: None,
-            voices: PreviewBank::with_freq_table(freq_table(self.song.target)),
+            voices: PreviewBank::with_freq_table(song_freq_table(&self.song)),
             host_rate: self.host_rate,
-            tick_cycles: timing.tick_cycles_for(false),
+            tick_cycles: measured_tick_cycles(&self.song, false),
         }));
 
         let playhead = Arc::clone(&self.playhead);
@@ -2056,7 +2098,7 @@ impl OliTrackerApp {
             }
             InstrumentSource::Sample(idx) => {
                 let sample = self.song.samples.get(idx)?;
-                let rate = Timing::for_target(self.song.target).pcm_tick_rate();
+                let rate = song_pcm_rate(&self.song);
                 let data = resolved_sample_data(sample, &profile, rate);
                 Some((Arc::from(data.as_ref()), VoiceKind::Sample))
             }
@@ -2090,7 +2132,7 @@ impl OliTrackerApp {
         let Some((data, kind)) = self.voice_data_for(ins) else {
             return;
         };
-        let tick = Timing::for_target(self.song.target).tick_cycles_for(false);
+        let tick = measured_tick_cycles(&self.song, false);
         let ticks = (500_000.0 / tick).max(1.0) as u32;
         let _ = self.trigger_preview(data, kind, note, volume, ticks);
     }
@@ -2100,7 +2142,7 @@ impl OliTrackerApp {
     /// DAC PCM rate the selected sample's resolved bytes are stepped at for the
     /// current target (the same rate the exporter quantizes with).
     pub fn sample_target_rate(&self) -> u32 {
-        Timing::for_target(self.song.target).pcm_tick_rate()
+        song_pcm_rate(&self.song)
     }
 
     /// The selected sample's editable source samples, converting a legacy sample
@@ -2217,7 +2259,7 @@ impl OliTrackerApp {
             .find(|ins| ins.source == InstrumentSource::Sample(i))
             .map(|ins| ins.volume.min(15))
             .unwrap_or(15);
-        let tick = Timing::for_target(self.song.target).tick_cycles_for(false);
+        let tick = measured_tick_cycles(&self.song, false);
         let ticks = (500_000.0 / tick).max(1.0) as u32;
         let _ = self.trigger_preview(
             Arc::from(data.as_ref()),
@@ -2238,10 +2280,10 @@ impl OliTrackerApp {
         ticks: u32,
     ) -> Option<usize> {
         let shared = self.ensure_audio()?;
-        let table = freq_table(self.song.target);
+        let table = song_freq_table(&self.song);
         // Keep the preview tick clock in step with the export target (its DAC
         // clock is per variant and can change at runtime).
-        let tick = Timing::for_target(self.song.target).tick_cycles_for(false);
+        let tick = measured_tick_cycles(&self.song, false);
         let mut guard = shared.lock().ok()?;
         guard.tick_cycles = tick;
         guard.voices.set_freq_table(table);
@@ -3480,7 +3522,7 @@ mod tests {
         assert_eq!(app.selection.sample, 0, "the imported sample is selected");
         assert_eq!(app.undo.depth(), 1, "one undo snapshot per import");
 
-        let rate = Timing::for_target(app.song.target).pcm_tick_rate();
+        let rate = song_pcm_rate(&app.song);
         let profile = app.song.target.profile();
         let sample = &app.song.samples[0];
         assert_eq!(sample.source.as_ref().unwrap().rate_hz, 22_050, "rate kept");
@@ -3713,7 +3755,7 @@ mod tests {
     fn fake_audio(song: &Song) -> Arc<Mutex<AudioShared>> {
         Arc::new(Mutex::new(AudioShared {
             engine: Some(Engine::new(Arc::new(song.clone()), 48_000, true)),
-            voices: PreviewBank::with_freq_table(freq_table(song.target)),
+            voices: PreviewBank::with_freq_table(song_freq_table(&song)),
             host_rate: 48_000,
             tick_cycles: 160.0,
         }))

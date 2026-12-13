@@ -23,6 +23,12 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
                 ui.selectable_value(&mut app.song.target, Target::Th3V03, "TH3 0x03 (3ch)");
                 ui.selectable_value(&mut app.song.target, Target::Th3V04, "TH3 0x04 (2ch+PCM)");
                 ui.selectable_value(&mut app.song.target, Target::Th3V05, "TH3 0x05 (3ch simple)");
+                ui.selectable_value(
+                    &mut app.song.target,
+                    Target::Th3V06,
+                    "TH3 0x06 (experimental, import-only)",
+                )
+                .on_hover_text("Import a 0x06 .bin to play it; exporting 0x06 is refused.");
             });
 
         let bpm_resp = ui.add(
@@ -38,14 +44,27 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         // it advances rows by the exact integer samples-per-row stored in the
         // .bin (frozen formula), not the ideal tempo. Show it next to the
         // requested value: spr * tick + NextRow overhead.
-        let timing = Timing::for_target(app.song.target);
-        let player_bpm = timing.effective_bpm_at(app.song.bpm as u32);
-        let _ = ui
-            .label(egui::RichText::new(format!("(player ≈ {player_bpm:.1} BPM)")).weak())
-            .on_hover_text(
-                "Effective tempo the 6809 player produces: exact bin samples_per_row \
-                 x measured tick clock + NextRow overhead",
-            );
+        match Timing::try_for_target(app.song.target) {
+            Some(timing) => {
+                let player_bpm = timing.effective_bpm_at(app.song.bpm as u32);
+                let _ = ui
+                    .label(egui::RichText::new(format!("(player ≈ {player_bpm:.1} BPM)")).weak())
+                    .on_hover_text(
+                        "Effective tempo the 6809 player produces: exact bin samples_per_row \
+                         x measured tick clock + NextRow overhead",
+                    );
+            }
+            None => {
+                // 0x06 has no BPM formula: each row's sample count lives in the
+                // imported tempo table, so only that exact table is meaningful.
+                let _ = ui
+                    .label(egui::RichText::new("(0x06: row length from the file)").weak())
+                    .on_hover_text(
+                        "The 0x06 player stores each row's samples in the imported tempo \
+                         table; there is no BPM formula to invert.",
+                    );
+            }
+        }
 
         ui.separator();
         ui.label("tempo");

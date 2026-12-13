@@ -8,7 +8,6 @@
 use std::collections::BTreeSet;
 
 use eframe::egui;
-use olitracker_core::engine::Timing;
 use olitracker_core::song::{
     sample_size_warning, InstrumentSource, Song, Target, TempoMode, MAX_SAMPLE_LEN,
 };
@@ -159,7 +158,14 @@ fn oversized_used_samples(app: &OliTrackerApp, target: Target) -> Vec<(usize, us
         return Vec::new();
     }
     let profile = target.profile();
-    let rate = Timing::for_target(target).pcm_tick_rate();
+    // Measured PCM clock (`Timing` is absent for import-only 0x06; this helper
+    // stays valid for every target, including a future 0x06 row).
+    let cycles = olitracker_core::variant::VariantCycles::for_target(target);
+    let rate = if cycles.tick_cycles > 0.0 {
+        (1_000_000.0 / cycles.tick_cycles).round() as u32
+    } else {
+        0
+    };
     let mut samples = BTreeSet::new();
     for channel in &app.song.patterns {
         for pattern in channel {

@@ -7,7 +7,6 @@
 //! (applied on note entry, decision 1) — it never gates preview or export.
 
 use eframe::egui;
-use olitracker_core::engine::Timing;
 use olitracker_core::song::{
     quantize_wavetable, resolved_sample_data, sample_size_warning, InstrumentSource, NOTE_PAUSE,
     MAX_SAMPLE_LEN, WAVE_MAX,
@@ -168,7 +167,7 @@ pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
     });
 
     let profile = app.song.target.profile();
-    let rate = Timing::for_target(app.song.target).pcm_tick_rate();
+    let rate = crate::app::song_pcm_rate(&app.song);
     match app.song.instruments[i].source {
         InstrumentSource::Wavetable(idx) => {
             if let Some(wt) = app.song.wavetables.get(idx) {
