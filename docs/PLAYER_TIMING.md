@@ -301,7 +301,109 @@ bytes). The only difference is ORG framing. `lwasm` rejects `main_pcm_loop_fx06`
 at line 1175 (`FCB 1, 2, 0`) - an assembler-dialect quirk in that fixture, not a
 timing concern.
 
-## 11. Reproduce
+## 11. 0x06 row clock on hardware: `NextRow` -> `NextRow` cycle delta
+
+Sections 1-10 price the *loop*: one `MainLoop` iteration is 200 cycles, fixed by
+the listing and confirmed by the emulator. They do not price a *row*. A row is
+`spr` samples plus everything between two `NextRow` calls:
+
+```
+row = spr * 200                       (the DAC writes, exact)
+    + 6 * oliv3_ProcessTick           (the tick stages; 311 cycles each)
+    + 5 ordinary tick boundaries      (RTC compare + branch, per tick)
+    + the row-end path
+    + oliv3_NextRow                   (RLE hold, or a full record decode)
+    + oliv3_ComputeTicks              (spr / 6 iterations, ~20 cycles each)
+```
+
+Those terms are a sequence of branches with different lengths, so summing them
+from the listing has a residual per path. This is exactly where the exporter and
+the preview currently disagree, which is why the row clock must be *measured* on
+the real player rather than added up.
+
+### What the 0x06 exporter assumes today
+
+`thomson/thomsonBin2ch1pcmFx.cpp` in the Furnace tree (read-only here; olitracker
+itself has no 0x06 exporter - `Target::Th3V06` is import/preview only) uses a
+**two-point measured** model, not the analytic sum:
+
+```
+rowCycles = F_MEAS + C_SAMP_MEAS * n     F_MEAS = 2487.3, C_SAMP_MEAS = 207.30
+spr       = lround((1e6 * 60 / (bpm * 4) - F_MEAS) / C_SAMP_MEAS)   (clamped 1..65535)
+bpm       = 1.5e7 / rowCycles                                        (inverse)
+```
+
+- the two points are `(n = 737, 155269 cycles)` and `(n = 416, 88725 cycles)`;
+- the analytic estimate `6*C_PT + 5*C_TICK + C_ROW_END + C_NEXTROW_TYPICAL =
+  2439` cycles (**`C_ROW = 2439`**, with `C_PT = 311`) is quoted in the source but
+  explicitly *superseded*: the analytic terms are "already embedded" in `F_MEAS`;
+- `ComputeTicks` is **not** modeled as a term. Its per-sample share is folded into
+  `C_SAMP_MEAS = 207.30` (design 200 + ~7.3 cycles/sample of tick bookkeeping).
+  The datasheet's 20 cycles/iteration is therefore only a plausibility check on
+  the residual, not an input to the formula.
+
+For `test_v06_fx.bin` (`spr = 591`) that model predicts
+`2487.3 + 207.30 * 591 = 125002` cycles/row = **120.00 BPM**, while the Rust
+preview runs the file at `591 * 200 = 118200` cycles/row = **126.90 BPM**
+(`cargo test -p olitracker-core --test fx06_duration -- --nocapture`). The
+6,802-cycle gap (5.4%) is the row overhead the engine does not charge yet; steps
+1/2 of the timing work close it once the hardware number below fixes which side
+is right.
+
+### Protocol (DCmoto)
+
+Measure one file, once, with a cycle counter. No metronome, no tap test.
+
+1. **Pin the file.** `sha256sum <file>.bin` must equal the import report's
+   `SHA-256:` line and the `sha256` line of the file's `[song ...]` block in
+   `songs/manifest.txt`. The Rust test asserts that match already; print the same
+   digest with the hardware result so both sides name one file.
+2. **Build the player around that exact file** (`main_pcm_loop_fx06.asm` with its
+   `INCLUDEBIN` pointing at it), and keep the tempo constant: one tempo event, no
+   `0x0D` break in the measured run - both restart paths and change `spr`.
+3. **Break on the `oliv3_NextRow` call site** (the `JSR`/`BSR` instruction, not
+   inside the routine), so every hit *is* a row boundary and the hit order is the
+   row order.
+4. **Read the cycle counter at each hit.** For two consecutive rows
+   `n` and `n+1` at that same address,
+   `rowCycles = counter(n+1) - counter(n)`. Take at least 16 deltas inside the
+   first order and report the mean, min and max: the RLE has two NextRow costs.
+5. **Report both paths separately:**
+   - *hold*: the run is folded (`repeat > 0`), NextRow applies the running record
+     without a full decode - the common case, and the one `F_MEAS` was measured
+     on;
+   - *decode*: a fresh record (explicit note/volume/effect or a break row start),
+     roughly 300 cycles more per the exporter's note.
+   The same 6-byte record repeated with `repeat = N` is *not* N rows: one record
+   costs `repeat + 1` rows of time. A row count that disagrees with the file
+   length by exactly the folded rows means the breakpoint was placed inside the
+   RLE loop.
+6. **Convert and publish** (1 MHz, 4 rows/beat):
+   `bpm = 1.5e7 / rowCycles`, `cyclesPerSample = (rowCycles - fixed) / spr`.
+   Report per file: `name`, `sha256`, `spr`, `rows measured`, `rowCycles`
+   (mean/min/max, hold and decode), `bpm`, and where the break sat (address and
+   symbol). One line per path is enough; a screenshot of two consecutive hits
+   makes the delta auditable.
+7. **Check the residual.** `rowCycles - spr * 200` is the whole per-row overhead.
+   With `spr = 591` that should be a few thousand cycles, and the `ComputeTicks`
+   share alone is `ceil(591 / 6) = 99` iterations at the datasheet's 20
+   cycles/iteration = 1980 cycles: a residual far below that means the loop cost
+   is lower than 200, far above it means a path is longer than the datasheet
+   table prices. `tools/cycle6809.py --entry oliv3_ProcessTick --expect 311`
+   fixes the tick stage, so any tension is in the boundary/row-end/NextRow paths.
+
+### Result table (fill once per file)
+
+| path | spr | rows | rowCycles (mean) | min / max | bpm |
+|------|-----|------|------------------|-----------|-----|
+| hold   | 591 |  |  |  |  |
+| decode | 591 |  |  |  |  |
+
+The numbers go into `variant::measured::V06` / the step-1 timing model as the
+measured `tick_cycles`, `row_overhead_*` pair - never into the frozen exporter
+formula, which stays tuned independently so the exported bytes do not move.
+
+## 12. Reproduce
 
 ```
 python3 tools/cycle6809.py --lst target/asm/main.lst            --loop oliv3_MainLoop --verbose
@@ -310,4 +412,5 @@ python3 tools/cycle6809.py --lst target/asm/main_pcm_loop.lst   --loop oliv3_Mai
 python3 tools/cycle6809.py --lst target/asm/main_pcm_loop.lst   --loop oliv3_MainLoopWave  --verbose
 python3 tools/cycle6809.py --lst target/asm/main.lst --entry oliv3_NextRow
 cd core && cargo test --test player_timing
+cargo test -p olitracker-core --test fx06_duration -- --nocapture   # 0x06 row clock (10 s @ 48 kHz + manifest sha)
 ```
