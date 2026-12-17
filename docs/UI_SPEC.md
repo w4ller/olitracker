@@ -13,7 +13,7 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
 
 ```text
 ┌ top menu: File Edit Settings View Help ────────────────────────────────────────┐
-├ transport bar (target · BPM · tempo mode · length · play) ─────────────────────┤
+├ transport bar (target · BPM · tempo mode · length · play · enter mode) ────────┤
 │┌ left column ──────┐┌ pattern (centre, unchanged) ────────┐┌ right panel ─────┐│
 ││ Orders            ││  row │ CH1 .. CHn                  ││ Instrument │Wavetable││
 ││  (title, toolbar) ││  00 │ .. .. .. ..                 ││ Sample   ☑link tabs││
@@ -134,15 +134,29 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
     effect slot, matching Delete). Ctrl+A selects the whole grid; Ctrl+Z /
     Ctrl+Y undo/redo. In egui 0.27 copy/cut/paste arrive as
     `Event::Copy`/`Event::Cut`/`Event::Paste`, not key events.
-  - **Transport:** Enter toggles playback: when stopped it does the same as **Play
-    here** (starts at the shown order + pattern cursor row), and when playing it
-    stops like **Stop**. The **Play** button still starts from the song start
-    (order 00, row 0). Esc is unassigned. The transport bar also has **Play
-    here** (shown order + pattern cursor row) and **Play order** (first row of the
-    shown order); Play here / Play order / Enter start the engine at that
-    position via `Engine::with_start` (no scan-back). Enter is ignored while a
-    text field / DragValue has focus or a dialog is open, so text and numeric
-    entry keep working.
+  - **Transport:** Enter toggles playback. When stopped it runs the action
+    selected in the transport bar's **Enter plays:** radio group:
+    - **Play** — starts from the song start (order 00, row 0), same as the
+      **Play** button;
+    - **Play here** — starts at the shown order + pattern cursor row, same as
+      **Play here** (the default, so Enter keeps its old behaviour);
+    - **Play order** — starts at the first row of the **shown order**
+      (`current_order`, switched by the Orders grid and `select_order`, i.e.
+      exactly the order the **Play order** button uses), same as that button.
+
+    When playing, Enter still stops like **Stop** (unchanged). The group is a
+    mutually exclusive egui radio group (`radio_value` on one enum field,
+    `enter_play_mode`, so exactly one radio is always selected) on its own
+    compact row inside the transport bar; the selection is session state only
+    and is never written to the `.olt`. Clicking **Play**, **Play here**,
+    **Play order** or **Stop** always runs that button's own action and does
+    not move the radio. Enter uses the same code path as the matching button
+    (`play_enter_mode` calls `start_playback` / `play_from_cursor` /
+    `play_from_order_start`); all three start the engine at that position via
+    `Engine::with_start` (no scan-back). Esc is unassigned. Enter is ignored
+    while a text field / DragValue has focus or a dialog is open (the file
+    browser, the "save changes?" modal or the yes/no confirmation), so text and
+    numeric entry and dialog keys keep working.
   - **Note entry:** typing a note also stamps the **selected instrument** into the
     cell and, when the cell volume is empty, that instrument's default volume
     (decision 1; editor-only, never gates export).
@@ -423,7 +437,14 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   the "player ≈ BPM" label (which derives from the exact integer stored in the
   bin, not the requested BPM).
 - **Actions:** set BPM, rows-per-beat, tempo mode, pattern length (with a real
-  resize that preserves data). No "speed" control (decision 7).
+  resize that preserves data). The transport buttons **Play** / **Play here** /
+  **Play order** start the engine at order 00 row 0, the pattern cursor (shown
+  order + cursor row) and the first row of the shown order; **Stop** stops.
+  Under them, the **Enter plays:** radio group (Play / Play here / Play order)
+  picks which of the three play actions the Enter shortcut runs when stopped —
+  see "Keyboard shortcuts". It is UI/session state only (`enter_play_mode`,
+  default Play here): never in the `.olt`, never undoable, and the buttons
+  never change it. No "speed" control (decision 7).
 - **Not copied from Furnace:** per-order speed/tempo and multiple timing
   "clocks" — there is one global tempo and one global length.
 
@@ -629,7 +650,9 @@ eframe; state + layout live in `app`, each panel/menu in `windows`:
   `initial_dir`, `save_name`; unit-tested without egui (step 8h).
 - `windows/menu.rs` — File / Edit / Settings / View / Help + About.
 - `windows/speed.rs` — transport bar (target, BPM, tempo mode, pattern length,
-  Play/Stop, "player ≈ BPM", audio-error line); unchanged from milestone 2.
+  Play / Play here / Play order / Stop, "player ≈ BPM", audio-error line) plus
+  the compact **Enter plays:** radio group (`enter_play_mode`) that selects
+  which play action the Enter shortcut runs.
 - `windows/columns.rs` — the left column (Orders + draggable split + tabbed lists)
   and the right tabbed editor panel; holds the minimum-height constants and the
   row→pixel helpers (step 8g).

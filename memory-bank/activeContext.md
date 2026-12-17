@@ -1022,3 +1022,29 @@ byte for byte; `git am` also works once the user's work-in-progress is committed
   cancellation.
 - Docs: `docs/UI_SPEC.md` gained the "Unsaved-changes guard" section + Top menu
   and code-layout notes; memory-bank `progress.md` entry + smoke-test item.
+
+## Enter play mode (done)
+
+- **State:** `EnterPlayMode::{Play, Here, Order}` + `OliTrackerApp::enter_play_mode`
+  (default `Here` — Enter keeps starting at the pattern cursor). Session state
+  only: not in `.olt`, not undoable, not reset by New/Open/Import; the app has
+  no UI-settings persistence (no eframe storage / config file), so nothing else
+  stores it.
+- **UI:** `windows/speed.rs` adds an **Enter plays:** `radio_value` group
+  (Play / Play here / Play order) on a second compact row of the transport bar.
+  The main row already spans ~980 px at the default 1024-px window, so inline
+  radios would clip. The transport buttons keep their own direct actions and
+  never change the radio.
+- **Enter:** when stopped → `play_enter_mode()` dispatches to the matching
+  button's own method (`start_playback` / `play_from_cursor` /
+  `play_from_order_start`, Play order reuses the shown order `current_order`);
+  when playing → still stops. Transport keys now also skip while
+  `save_changes`/`confirm` is open (browser already did), so Enter never starts
+  playback behind a dialog.
+- Tests +3 (`ui/src/app.rs`): exclusivity/default/buttons-don't-move-selection;
+  Enter per mode at (0,0)/(2,5)/(2,0) matching the button path via
+  `engine_start_position` (+ stop while playing); Enter ignored with
+  save-changes modal, confirm dialog and file browser (fails with the old
+  guard). UI 185 → 188 passed / 0 failed / 1 ignored.
+- Docs: `docs/UI_SPEC.md` transport shortcuts, Speed panel, diagram,
+  code-layout; `memory-bank/progress.md` entry + smoke-test item.

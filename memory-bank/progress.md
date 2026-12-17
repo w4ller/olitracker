@@ -869,6 +869,42 @@
         `docs/UI_SPEC.md` gained the "Unsaved-changes guard" section + menu and
         code-layout notes.
 
+- [x] Enter play mode (transport radio group) — **UI/session state only**
+      (no `core/`, exporter, timing, player or `.olt` change; no new
+      dependency).
+      - **State:** `EnterPlayMode::{Play, Here, Order}` and
+        `OliTrackerApp::enter_play_mode`, default `Here` (so Enter keeps
+        starting at the pattern cursor). Session state only: never in the
+        `.olt`, never undoable, not reset by New/Open/Import. The app persists
+        no UI settings (no eframe storage / config file), so there is nowhere
+        else to store it.
+      - **UI:** `windows/speed.rs` draws an **Enter plays:** radio group
+        (`ui.radio_value` on the one enum field: mutually exclusive, exactly
+        one always selected) on its own compact row inside the transport bar —
+        the main transport row already fills the default 1024-px window
+        (~980 px of content), so inline radios would clip. The Play / Play
+        here / Play order / Stop buttons keep their direct actions and never
+        move the radio; the radio only chooses what Enter runs.
+      - **Enter:** still a toggle — when stopped it calls `play_enter_mode()`,
+        which dispatches to the matching button's own method (`start_playback`
+        / `play_from_cursor` / `play_from_order_start`; Play order reuses the
+        shown order `current_order`), and when playing it still stops. The
+        transport keys now also skip while the "save changes?" modal or the
+        yes/no confirmation is open (the file browser already did), so Enter
+        can never start playback behind a dialog; text-field / DragValue focus
+        blocks them as before. No duplicated start logic.
+      - Tests (+3 in `ui/src/app.rs`): radio exclusivity + default Play here +
+        buttons never move the selection (real frame with the transport bar);
+        Enter in each mode starts at (0,0) / (2,5) / (2,0), matching the
+        button's own method via `engine_start_position`, and still stops while
+        playing; Enter ignored with the save-changes modal, the confirmation
+        dialog and the file browser open (verified to fail with the old guard).
+      - Gates: UI 185 -> 188 passed / 0 failed / 1 ignored; workspace green
+        excluding the two external `songs_conformance` tests; build
+        all-targets warning-free; `gen_profiles.py --check --source vendor`,
+        `tools/calibrate.py`, `git diff --check` OK. Docs: `docs/UI_SPEC.md`
+        transport shortcuts, Speed panel, diagram and code-layout notes.
+
 ## In progress
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
 - [ ] User smoke test of the UI audio preview (`cargo run -p olitracker-ui`).
@@ -891,6 +927,12 @@
       song, Don't Save proceeds, Save writes then proceeds (Save As when the song
       has no path yet), and cancelling Save As aborts the action. With a clean
       song the same actions run immediately.
+- [ ] User smoke test of the **Enter play mode** radio group: the transport
+      bar shows "Enter plays: Play / Play here / Play order" with Play here
+      selected by default; Enter starts at order 00 row 0 / the cursor / the
+      shown order's first row per selection; the transport buttons still run
+      their own action and leave the radio alone; Enter still stops while
+      playing and does nothing behind the save-changes modal.
 
 ## Backlog
 
