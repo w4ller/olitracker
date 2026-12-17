@@ -792,6 +792,16 @@
         painter test (2x2 cells -> 2 runs of NOTE_W+INST_W; cursor = INST_W).
       - Workspace build warning-free, `gen_profiles.py --check --source vendor`
         OK, `tools/calibrate.py` unchanged; no core/song/TH3/timing/export change.
+- [x] Return/Enter transport shortcut: Enter now starts playback through
+      `OliTrackerApp::play_from_cursor` (same as Play here: shown order +
+      pattern cursor row) instead of `start_playback` (order 00); when playing
+      it still stops (toggle). The text-field/dialog guard is unchanged, so
+      Enter inside a focused text/DragValue still belongs to the widget, and the
+      Play button / `start_playback` still start at order 00. Tests (+2, UI 152
+      -> 154 passed / 0 failed / 1 ignored): real-frame Enter from selected
+      order 2 + cursor row starts at (2, 5), second Enter stops, Play still
+      starts (0, 0); focused text-field Enter does not start playback.
+      `docs/UI_SPEC.md` transport shortcut updated.
 
 ## In progress
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.

@@ -941,3 +941,16 @@ byte for byte; `git am` also works once the user's work-in-progress is committed
   1 Shift-arrow key-wiring test, 1 real-frame painter test (2x2 selection = two
   `NOTE_W+INST_W` runs; cursor width `INST_W`). Build warning-free;
   `gen_profiles.py --check --source vendor` OK; `tools/calibrate.py` unchanged.
+
+## Return starts playback like Play here (done)
+
+- `OliTrackerApp::frame` now calls `play_from_cursor()` for the Enter toggle
+  when stopped (same handler as the Play here button: shown order + pattern
+  cursor row); Enter while playing still calls `stop_playback()`. The existing
+  `!ctx.wants_keyboard_input() && self.browser.is_none()` guard is unchanged,
+  so focused text/DragValue fields and dialogs keep Enter. `start_playback()`
+  and the Play button remain order 00, row 0.
+- Tests (UI 154 passed / 0 failed / 1 ignored, +2): a real-frame test selects
+  order 2 with cursor row 5, Enter -> engine at (2, 5), Enter again stops, and
+  Play -> (0, 0); a focused text-field test confirms Enter does not start
+  playback. `docs/UI_SPEC.md` transport shortcut updated.

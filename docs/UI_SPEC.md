@@ -134,11 +134,15 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
     effect slot, matching Delete). Ctrl+A selects the whole grid; Ctrl+Z /
     Ctrl+Y undo/redo. In egui 0.27 copy/cut/paste arrive as
     `Event::Copy`/`Event::Cut`/`Event::Paste`, not key events.
-  - **Transport:** Enter toggles playback (Play from song start when stopped,
-    Stop when playing). Esc is unassigned. The transport bar also has **Play
-    here** (from the pattern cursor: shown order + cursor row) and **Play order**
-    (from the first row of the shown order); both start the engine at that
-    position via `Engine::with_start` (no scan-back).
+  - **Transport:** Enter toggles playback: when stopped it does the same as **Play
+    here** (starts at the shown order + pattern cursor row), and when playing it
+    stops like **Stop**. The **Play** button still starts from the song start
+    (order 00, row 0). Esc is unassigned. The transport bar also has **Play
+    here** (shown order + pattern cursor row) and **Play order** (first row of the
+    shown order); Play here / Play order / Enter start the engine at that
+    position via `Engine::with_start` (no scan-back). Enter is ignored while a
+    text field / DragValue has focus or a dialog is open, so text and numeric
+    entry keep working.
   - **Note entry:** typing a note also stamps the **selected instrument** into the
     cell and, when the cell volume is empty, that instrument's default volume
     (decision 1; editor-only, never gates export).

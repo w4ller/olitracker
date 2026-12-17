@@ -2025,12 +2025,13 @@ impl OliTrackerApp {
     // --- Audio (unchanged from milestone 2) -------------------------------
 
     /// Play from the very start of the song (order 0, row 0). Same as the Play
-    /// button and the Enter toggle.
+    /// button; the Enter shortcut uses [`Self::play_from_cursor`] instead.
     pub fn start_playback(&mut self) {
         self.start_playback_at(0, 0);
     }
 
-    /// Play from the pattern cursor: the shown order and the cursor row.
+    /// Play from the pattern cursor: the shown order and the cursor row. Same as
+    /// the Play here button and the Enter toggle when stopped.
     pub fn play_from_cursor(&mut self) {
         let row = self.cursor.row;
         self.start_playback_at(self.current_order, row);
@@ -2729,16 +2730,16 @@ impl OliTrackerApp {
         }
 
         // Transport keys, skipped while a text field has focus or a dialog is
-        // open. Enter is a TOGGLE: it starts playback from the song start (same as
-        // Play) when stopped, and stops (same as Stop) when playing. It is
-        // consumed so it does not also click a keyboard-focused button. Esc is
-        // intentionally left unassigned.
+        // open. Enter is a TOGGLE: it starts playback like Play here (shown order
+        // + pattern cursor row) when stopped, and stops (same as Stop) when
+        // playing. It is consumed so it does not also click a keyboard-focused
+        // button. Esc is intentionally left unassigned.
         if !ctx.wants_keyboard_input() && self.browser.is_none() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
                 if self.playing {
                     self.stop_playback();
                 } else {
-                    self.start_playback();
+                    self.play_from_cursor();
                 }
             }
             // Space toggles Edit mode. Consumed so it never activates a focused
@@ -4295,6 +4296,13 @@ mod tests {
         }))
     }
 
+    /// The `(order, row)` a freshly (re)started fake engine is positioned at.
+    fn engine_start_position(app: &OliTrackerApp) -> (usize, usize) {
+        let shared = app.audio.as_ref().expect("fake audio");
+        let guard = shared.lock().expect("lock fake audio");
+        guard.engine.as_ref().expect("a running engine").position()
+    }
+
     #[test]
     fn mute_is_session_state_and_never_enters_the_song_or_the_undo_stack() {
         let mut app = blank();
@@ -4501,6 +4509,53 @@ mod tests {
         app.stop_playback();
         assert!(!app.playing);
         assert_eq!(app.mute, [true, false, true], "stopping keeps the mute state");
+    }
+
+    #[test]
+    fn enter_starts_playback_from_the_selected_order_like_play_here() {
+        let ctx = egui::Context::default();
+        let mut app = blank();
+        app.song.orders = vec![[0, 0, 0]; 3];
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio(&app.song));
+        app.select_order(2);
+        app.cursor.row = 5;
+        run_frame(&mut app, &ctx, vec![]);
+
+        press_frame(&mut app, &ctx, egui::Key::Enter);
+        assert!(app.playing, "Enter starts playback when stopped");
+        assert_eq!(
+            engine_start_position(&app),
+            (2, 5),
+            "Enter uses Play here: shown order 2 + pattern cursor row"
+        );
+
+        press_frame(&mut app, &ctx, egui::Key::Enter);
+        assert!(!app.playing, "Enter while playing still stops (the old toggle)");
+
+        app.select_order(2);
+        app.cursor.row = 5;
+        app.start_playback();
+        assert!(app.playing);
+        assert_eq!(
+            engine_start_position(&app),
+            (0, 0),
+            "the Play action still starts at order 00"
+        );
+    }
+
+    #[test]
+    fn enter_with_a_text_field_focused_does_not_start_playback() {
+        let ctx = egui::Context::default();
+        let mut app = blank();
+        app.song.orders = vec![[0, 0, 0]; 3];
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio(&app.song));
+        app.select_order(2);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("fake_text_field")));
+
+        press_frame(&mut app, &ctx, egui::Key::Enter);
+        assert!(!app.playing, "the focused text field keeps Enter");
     }
 
     #[test]
