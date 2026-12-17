@@ -871,7 +871,9 @@
 
 - [x] Enter play mode (transport radio group) — **UI/session state only**
       (no `core/`, exporter, timing, player or `.olt` change; no new
-      dependency).
+      dependency). *(Start/loop semantics of the three modes refined in the
+      next entry — Play is no longer order 00 and Play order now loops the
+      shown order.)*
       - **State:** `EnterPlayMode::{Play, Here, Order}` and
         `OliTrackerApp::enter_play_mode`, default `Here` (so Enter keeps
         starting at the pattern cursor). Session state only: never in the
@@ -905,6 +907,49 @@
         `tools/calibrate.py`, `git diff --check` OK. Docs: `docs/UI_SPEC.md`
         transport shortcuts, Speed panel, diagram and code-layout notes.
 
+- [x] Enter play modes: start and loop behaviour fixed — **change only what
+      Enter does**; the Play / Play here / Play order / Stop buttons keep
+      their own actions (no exporter, timing, `.olt` or dialog-guard change).
+      - **Buttons (unchanged):** Play = `start_playback` (order 00 row 0);
+        Play here = `play_from_cursor` (shown order + cursor row); Play order =
+        `play_from_order_start` (row 0 of the shown order). All three start via
+        `Engine::with_start` and continue through the following orders, wrapping
+        to order 0 at song end (`loop_playback = true`).
+      - **Enter (`play_enter_mode`, still a toggle — stops while playing):**
+        **Play** → `play_from_order_start` (row 0 of the shown order, then the
+        following orders, same song-end loop as Play); **Play here** →
+        `play_from_cursor` (cursor row of the shown order, then the following
+        orders, no single-order loop); **Play order** → `play_order_looped`
+        (row 0 of the shown order, **loops that order only**). Default `Here`
+        and the radio group are unchanged.
+      - **Engine loop parameter:** the engine had no single-order loop
+        (`loop_playback` only wraps to order 0 at song end), so `Engine` gained
+        `set_loop_order(Option<usize>)` + `loop_order` (and the same field on
+        the 0x06 `V06Playback`), a **preview-only** playback state like
+        `loop_playback`/`muted`: default `None` leaves every existing path
+        identical, never song data, never saved, invisible to the exporters, row
+        clock/`Timing` untouched — only the order chosen at a row wrap changes.
+        `start_playback_at(start_order, start_row, loop_order)` passes it on.
+      - Tests: core `set_loop_order_repeats_that_order_only` (+1: normal flow
+        advances, a looped order stays for many orders' worth of samples,
+        `None` restores the flow); `ui/src/app.rs`
+        `enter_play_modes_start_and_loop_as_selected` (shown order 2, cursor row
+        5, 4 orders of 8 rows: Enter starts at (2,0) / (2,5) / (2,0); after
+        playing past order 2 it is at order 3 for Play/Play here and still
+        order 2 for Play order; Enter stops while playing in every mode) and
+        `the_transport_buttons_keep_their_own_start_and_order_flow` (the three
+        buttons keep (0,0) / (2,5) / (2,0) and keep advancing). The old
+        "matching its button" Enter test was replaced where it asserted the old
+        Enter semantics; both new tests were verified to fail with the loop
+        wiring / `set_loop_order` disabled.
+      - Gates: UI 188 -> 189 passed / 0 failed / 1 ignored; workspace excluding
+        the two pre-existing external `songs_conformance` failures 374 -> 376
+        passed / 2 ignored; build all-targets warning-free;
+        `gen_profiles.py --check --source vendor`, `tools/calibrate.py`,
+        `git diff --check` OK. Docs: `docs/UI_SPEC.md` transport shortcuts,
+        Speed panel, `speed.rs` code-layout note; radio tooltips in
+        `windows/speed.rs`.
+
 ## In progress
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
 - [ ] User smoke test of the UI audio preview (`cargo run -p olitracker-ui`).
@@ -929,10 +974,12 @@
       song the same actions run immediately.
 - [ ] User smoke test of the **Enter play mode** radio group: the transport
       bar shows "Enter plays: Play / Play here / Play order" with Play here
-      selected by default; Enter starts at order 00 row 0 / the cursor / the
-      shown order's first row per selection; the transport buttons still run
-      their own action and leave the radio alone; Enter still stops while
-      playing and does nothing behind the save-changes modal.
+      selected by default; Enter starts at row 0 of the shown order / the cursor
+      row of the shown order / row 0 of the shown order looping that order only
+      per selection; the transport buttons still run their own action (Play
+      from order 00, Play order past the shown order) and leave the radio
+      alone; Enter still stops while playing and does nothing behind the
+      save-changes modal.
 
 ## Backlog
 

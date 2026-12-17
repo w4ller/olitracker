@@ -135,28 +135,37 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
     Ctrl+Y undo/redo. In egui 0.27 copy/cut/paste arrive as
     `Event::Copy`/`Event::Cut`/`Event::Paste`, not key events.
   - **Transport:** Enter toggles playback. When stopped it runs the action
-    selected in the transport bar's **Enter plays:** radio group:
-    - **Play** — starts from the song start (order 00, row 0), same as the
-      **Play** button;
-    - **Play here** — starts at the shown order + pattern cursor row, same as
-      **Play here** (the default, so Enter keeps its old behaviour);
-    - **Play order** — starts at the first row of the **shown order**
-      (`current_order`, switched by the Orders grid and `select_order`, i.e.
-      exactly the order the **Play order** button uses), same as that button.
+    selected in the transport bar's **Enter plays:** radio group (the **shown
+    order** is `current_order`, switched by the Orders grid and `select_order`):
+    - **Play** — starts at row 0 of the shown order and then continues through
+      the following orders as a normal song play (the song loops at its end
+      like **Play**). Same start as the **Play order** button
+      (`play_from_order_start`); the **Play** button itself still starts at
+      order 00 row 0;
+    - **Play here** — starts at the shown order + pattern cursor row and
+      continues through the following orders like **Play** (it does not loop
+      the single order), same as **Play here** (the default, so Enter keeps its
+      old behaviour);
+    - **Play order** — starts at row 0 of the shown order and **loops that
+      order only**, never advancing to the next order
+      (`Engine::set_loop_order`, the preview-only loop-order playback state —
+      not song data, not saved, invisible to the exporters). No transport
+      button does this: the **Play order** button still plays past the order.
 
-    When playing, Enter still stops like **Stop** (unchanged). The group is a
-    mutually exclusive egui radio group (`radio_value` on one enum field,
-    `enter_play_mode`, so exactly one radio is always selected) on its own
-    compact row inside the transport bar; the selection is session state only
-    and is never written to the `.olt`. Clicking **Play**, **Play here**,
-    **Play order** or **Stop** always runs that button's own action and does
-    not move the radio. Enter uses the same code path as the matching button
-    (`play_enter_mode` calls `start_playback` / `play_from_cursor` /
-    `play_from_order_start`); all three start the engine at that position via
-    `Engine::with_start` (no scan-back). Esc is unassigned. Enter is ignored
-    while a text field / DragValue has focus or a dialog is open (the file
-    browser, the "save changes?" modal or the yes/no confirmation), so text and
-    numeric entry and dialog keys keep working.
+    When playing, Enter still stops like **Stop** (unchanged), in every mode.
+    The group is a mutually exclusive egui radio group (`radio_value` on one
+    enum field, `enter_play_mode`, so exactly one radio is always selected) on
+    its own compact row inside the transport bar; the selection is session
+    state only and is never written to the `.olt`. Clicking **Play**, **Play
+    here**, **Play order** or **Stop** always runs that button's own action and
+    does not move the radio. Enter starts the engine via `Engine::with_start`
+    at the selected position (no scan-back; `play_enter_mode` calls
+    `play_from_order_start` / `play_from_cursor` / `play_order_looped`) and
+    passes the order to loop only for **Play order** (`set_loop_order`, `None`
+    for the other two). Esc is unassigned. Enter is ignored while a text field
+    / DragValue has focus or a dialog is open (the file browser, the "save
+    changes?" modal or the yes/no confirmation), so text and numeric entry and
+    dialog keys keep working.
   - **Note entry:** typing a note also stamps the **selected instrument** into the
     cell and, when the cell volume is empty, that instrument's default volume
     (decision 1; editor-only, never gates export).
@@ -439,12 +448,16 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
 - **Actions:** set BPM, rows-per-beat, tempo mode, pattern length (with a real
   resize that preserves data). The transport buttons **Play** / **Play here** /
   **Play order** start the engine at order 00 row 0, the pattern cursor (shown
-  order + cursor row) and the first row of the shown order; **Stop** stops.
-  Under them, the **Enter plays:** radio group (Play / Play here / Play order)
-  picks which of the three play actions the Enter shortcut runs when stopped —
-  see "Keyboard shortcuts". It is UI/session state only (`enter_play_mode`,
+  order + cursor row) and the first row of the shown order and then play on
+  through the following orders; **Stop** stops. Under them, the **Enter
+  plays:** radio group picks what the Enter shortcut runs when stopped — see
+  "Keyboard shortcuts". It is UI/session state only (`enter_play_mode`,
   default Play here): never in the `.olt`, never undoable, and the buttons
-  never change it. No "speed" control (decision 7).
+  never change it. The three modes differ from the buttons: **Play** starts at
+  row 0 of the shown order (like **Play order**), **Play here** matches **Play
+  here**, and **Play order** loops the shown order only (a single-order loop,
+  `Engine::set_loop_order`, that no button performs). No "speed" control
+  (decision 7).
 - **Not copied from Furnace:** per-order speed/tempo and multiple timing
   "clocks" — there is one global tempo and one global length.
 
@@ -652,7 +665,8 @@ eframe; state + layout live in `app`, each panel/menu in `windows`:
 - `windows/speed.rs` — transport bar (target, BPM, tempo mode, pattern length,
   Play / Play here / Play order / Stop, "player ≈ BPM", audio-error line) plus
   the compact **Enter plays:** radio group (`enter_play_mode`) that selects
-  which play action the Enter shortcut runs.
+  which play action the Enter shortcut runs (Play / Play here keep the order
+  flow; Play order loops the shown order through `Engine::set_loop_order`).
 - `windows/columns.rs` — the left column (Orders + draggable split + tabbed lists)
   and the right tabbed editor panel; holds the minimum-height constants and the
   row→pixel helpers (step 8g).

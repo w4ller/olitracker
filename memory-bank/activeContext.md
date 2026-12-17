@@ -1035,16 +1035,31 @@ byte for byte; `git am` also works once the user's work-in-progress is committed
   The main row already spans ~980 px at the default 1024-px window, so inline
   radios would clip. The transport buttons keep their own direct actions and
   never change the radio.
-- **Enter:** when stopped → `play_enter_mode()` dispatches to the matching
-  button's own method (`start_playback` / `play_from_cursor` /
-  `play_from_order_start`, Play order reuses the shown order `current_order`);
-  when playing → still stops. Transport keys now also skip while
-  `save_changes`/`confirm` is open (browser already did), so Enter never starts
-  playback behind a dialog.
-- Tests +3 (`ui/src/app.rs`): exclusivity/default/buttons-don't-move-selection;
-  Enter per mode at (0,0)/(2,5)/(2,0) matching the button path via
-  `engine_start_position` (+ stop while playing); Enter ignored with
-  save-changes modal, confirm dialog and file browser (fails with the old
-  guard). UI 185 → 188 passed / 0 failed / 1 ignored.
-- Docs: `docs/UI_SPEC.md` transport shortcuts, Speed panel, diagram,
-  code-layout; `memory-bank/progress.md` entry + smoke-test item.
+- **Enter start/loop per mode** (`play_enter_mode`, still a toggle — stops
+  while playing): **Play** → `play_from_order_start` (row 0 of the shown order,
+  then the following orders, song-end loop like Play); **Play here** →
+  `play_from_cursor` (cursor row, then the following orders, no single-order
+  loop); **Play order** → `play_order_looped` (row 0 of the shown order,
+  **loops that order only** through `Engine::set_loop_order`).
+- **Buttons unchanged:** Play `start_playback` (00,0), Play here
+  `play_from_cursor`, Play order `play_from_order_start`; all continue through
+  the following orders, wrapping to order 0 at song end.
+- **Engine:** `core::engine::Engine::set_loop_order(Option<usize>)` +
+  `loop_order` field (also on the 0x06 `V06Playback`) — preview-only playback
+  state like `loop_playback`/`muted`: default `None`, never song data, not
+  saved, invisible to exporters, row clock/`Timing` untouched; only the order
+  chosen at a row wrap changes. `start_playback_at(start_order, start_row,
+  loop_order)` passes it on.
+- **Enter guard:** transport keys skip while `save_changes`/`confirm` is open
+  (browser already did), so Enter never starts playback behind a dialog.
+- Tests (`ui/src/app.rs` +1, core +1): radio exclusivity/default/buttons-don't-
+  move-selection; `enter_play_modes_start_and_loop_as_selected` (shown order 2,
+  cursor row 5, 4 orders of 8 rows: Enter starts at (2,0)/(2,5)/(2,0), order 3
+  after playing past order 2 for Play/Play here, still order 2 for Play order,
+  Enter stops in every mode); `the_transport_buttons_keep_their_own_start_and_
+  order_flow`; core `set_loop_order_repeats_that_order_only`; Enter ignored
+  with save-changes modal, confirm dialog and file browser (fails with the old
+  guard). UI 189 passed / 0 failed / 1 ignored; workspace 376 passed / 2
+  ignored excluding the two pre-existing external `songs_conformance` failures.
+- Docs: `docs/UI_SPEC.md` transport shortcuts, Speed panel, `speed.rs`
+  code-layout; `memory-bank/progress.md` entries + smoke-test item.
