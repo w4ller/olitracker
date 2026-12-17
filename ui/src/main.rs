@@ -7,6 +7,7 @@
 //!
 //! - `menu`: File / Edit / Settings / Window / Help
 //! - `audio`: the single persistent cpal stream (song + keyboard audition)
+//! - `default_wavetables`: startup discovery/validation of user `.bin` wavetables
 //! - `fs_browse`: pure, std-only helpers of the internal file browser (step 8h)
 //! - `speed`: transport bar (target, BPM, tempo mode, Play/Stop, pattern length)
 //! - `orders`, `pattern`: editable order grid and pattern grid
@@ -16,6 +17,7 @@
 
 mod app;
 mod audio;
+mod default_wavetables;
 mod fs_browse;
 mod windows;
 
@@ -29,6 +31,9 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "olitracker",
         options,
-        Box::new(|_cc| Box::new(app::OliTrackerApp::default())),
+        Box::new(|_cc| {
+            let loaded = default_wavetables::load_from_disk();
+            Box::new(app::OliTrackerApp::with_default_wavetables(loaded))
+        }),
     )
 }

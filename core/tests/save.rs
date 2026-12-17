@@ -534,3 +534,41 @@ fn v06_assets_round_trip_through_olt() {
     assert_eq!(save_to_string(&loaded), text, "the saved text is stable");
 }
 
+#[test]
+fn a_duplicate_disambiguated_name_round_trips_and_exports() {
+    let mut song = Song::new(Target::Th3V03);
+    song.name = "names".into();
+    song.set_pattern_length(4);
+    let points: Vec<u16> = (0..WAVE_LEN).map(|i| (i % 32) as u16).collect();
+    let named = Wavetable::new("sine@31", WAVE_LEN, 31, points).expect("named wavetable");
+    song.wavetables.push(named);
+    song.instruments.push(Instrument {
+        name: "sine inst".into(),
+        source: InstrumentSource::Wavetable(1),
+        volume: 15,
+    });
+    let row = &mut song.patterns[0][0].rows[0];
+    row.note = Some(36);
+    row.instrument = Some(1);
+
+    let text = save_to_string(&song);
+    assert!(text.contains("name sine@31"), "the @ name must be saved:\n{text}");
+    assert!(text.contains("height 31"), "the folder height must be saved:\n{text}");
+    let loaded = load_from_str(&text).expect("reload the song");
+    assert_eq!(loaded.wavetables[1].name, "sine@31");
+    assert_eq!(loaded.wavetables[1].height, 31);
+    assert_eq!(save_to_string(&loaded), text, "the saved text is stable");
+
+    // TH3 has no wavetable-name table, so the exporters never serialize the
+    // name: every supported target must still export and re-import cleanly with
+    // the `@` in the name.
+    for target in [Target::Th3V03, Target::Th3V04, Target::Th3V05] {
+        song.target = target;
+        let bin = th3::export(&song).unwrap_or_else(|e| panic!("export {target:?}: {e}"));
+        assert!(!bin.is_empty(), "export {target:?} produced no bytes");
+        let imported = olitracker_core::import_th3::import(&bin)
+            .unwrap_or_else(|e| panic!("import {target:?}: {e}"));
+        assert_eq!(imported.song.target, target);
+    }
+}
+

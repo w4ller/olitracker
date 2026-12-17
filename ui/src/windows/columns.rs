@@ -123,6 +123,40 @@ mod tests {
         }
     }
 
+    /// The Wavetables list shows the loaded default wavetables (square first) in
+    /// the left column without panicking.
+    #[test]
+    fn wavetables_list_renders_loaded_defaults_headlessly() {
+        use olitracker_core::song::{Wavetable, WAVE_LEN};
+        let loaded = crate::default_wavetables::LoadedDefaults {
+            root: None,
+            tables: vec![
+                Wavetable::standard("saw", &[0u8; WAVE_LEN]),
+                Wavetable::standard("sine", &[0u8; WAVE_LEN]),
+                Wavetable::standard("triangle", &[0u8; WAVE_LEN]),
+            ],
+            warnings: Vec::new(),
+        };
+        let mut app = OliTrackerApp::with_default_wavetables(loaded);
+        let names: Vec<&str> = app.song.wavetables.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, vec!["square", "saw", "sine", "triangle"]);
+        app.tabs.list = EditorTab::Wavetable;
+        app.tabs.editor = EditorTab::Wavetable;
+        let ctx = egui::Context::default();
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::SidePanel::left("left_panel")
+                .resizable(true)
+                .show(ctx, |ui| left(&mut app, ui));
+            egui::SidePanel::right("right_panel")
+                .resizable(true)
+                .show(ctx, |ui| right(&mut app, ui));
+        });
+        assert!(
+            !output.shapes.is_empty(),
+            "the wavetables list with defaults must draw something"
+        );
+    }
+
     /// The chrome estimates are additive: a "min 8 rows" panel is always at least
     /// as tall as eight rows, whatever the font size.
     #[test]

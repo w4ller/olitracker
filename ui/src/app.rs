@@ -537,6 +537,16 @@ pub struct OliTrackerApp {
     /// Whether the About window is open (Help → About).
     pub show_about: bool,
 
+    // --- Default wavetables discovered at startup (session state, not saved) ---
+    /// User-provided wavetables loaded from the `wavetables/` folder (see
+    /// [`crate::default_wavetables`]). Appended after the built-in square in the
+    /// preview and in every new project; never merged into an opened/imported
+    /// song and never part of the undo stack.
+    pub default_wavetables: Vec<Wavetable>,
+    /// Files skipped while loading [`Self::default_wavetables`], reported in the
+    /// status bar at startup.
+    pub default_wavetable_warnings: Vec<String>,
+
     // --- Wavetable editor view state (not song data; excluded from undo) ---
     /// Wavetable plot as connected Lines (`true`) or Steps (`false`).
     pub wavetable_lines: bool,
@@ -646,6 +656,8 @@ impl Default for OliTrackerApp {
             path: None,
             quit_requested: false,
             show_about: false,
+            default_wavetables: Vec::new(),
+            default_wavetable_warnings: Vec::new(),
             wavetable_lines: false,
             wavetable_hex: true,
             wavetable_duty: 50,
@@ -710,11 +722,30 @@ pub fn song_freq_table(song: &Song) -> [u16; 97] {
 
 
 impl OliTrackerApp {
+    /// Build the app with the default wavetables loaded from disk at startup.
+    ///
+    /// They are appended after the built-in square in the preview song and in
+    /// every new project (File → New), but an opened or imported song keeps
+    /// exactly the wavetables stored in it.
+    pub fn with_default_wavetables(loaded: crate::default_wavetables::LoadedDefaults) -> Self {
+        let mut app = Self::default();
+        app.default_wavetables = loaded.tables;
+        app.default_wavetable_warnings = loaded.warnings;
+        app.song
+            .wavetables
+            .extend(app.default_wavetables.iter().cloned());
+        app.status = startup_status(&app.default_wavetables, &app.default_wavetable_warnings);
+        app
+    }
+
     // --- File actions -----------------------------------------------------
 
     /// File → New: replace the song with a blank default project.
     pub fn new_song(&mut self) {
-        self.song = Song::new(Target::Th3V03);
+        let mut song = Song::new(Target::Th3V03);
+        song.wavetables
+            .extend(self.default_wavetables.iter().cloned());
+        self.song = song;
         self.path = None;
         self.selection = Selection::default();
         self.undo = UndoStack::default();
@@ -2892,6 +2923,27 @@ fn preview_song() -> Song {
     song
 }
 
+/// Startup status line for the discovered default wavetables: silent when the
+/// folder is missing/empty (the normal square-only case), a count when tables
+/// loaded, and the first skipped file when the loader reported warnings.
+fn startup_status(tables: &[Wavetable], warnings: &[String]) -> Option<String> {
+    if warnings.is_empty() {
+        return (!tables.is_empty())
+            .then(|| format!("Loaded {} default wavetable(s)", tables.len()));
+    }
+    let more = if warnings.len() > 1 {
+        format!(" (+{} more)", warnings.len() - 1)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "Default wavetables: loaded {}, skipped {}: {}{more}",
+        tables.len(),
+        warnings.len(),
+        warnings[0]
+    ))
+}
+
 /// Turn a song name into a safe file stem for default export filenames.
 fn sanitize_stem(name: &str) -> String {
     let cleaned: String = name
@@ -2950,6 +3002,8 @@ mod tests {
     fn blank() -> OliTrackerApp {
         let mut app = OliTrackerApp::default();
         app.song = Song::new(Target::Th3V03);
+        app.default_wavetables.clear();
+        app.default_wavetable_warnings.clear();
         app.pattern_len_edit = app.song.pattern_length as u32;
         app.current_order = 0;
         app.cursor = PatternCursor::default();
@@ -4710,6 +4764,98 @@ mod tests {
             "the status explains why nothing played: {:?}",
             app.status
         );
+    }
+
+    fn loaded_defaults(names: &[&str]) -> crate::default_wavetables::LoadedDefaults {
+        crate::default_wavetables::LoadedDefaults {
+            root: None,
+            tables: names
+                .iter()
+                .map(|name| Wavetable::standard(*name, &[0u8; WAVE_LEN]))
+                .collect(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn wavetable_names(app: &OliTrackerApp) -> Vec<&str> {
+        app.song.wavetables.iter().map(|w| w.name.as_str()).collect()
+    }
+
+    #[test]
+    fn preview_and_new_songs_append_default_wavetables_after_square() {
+        let mut loaded = loaded_defaults(&["saw", "sine", "triangle"]);
+        loaded.warnings.push("skipped bad.bin".to_owned());
+        let mut app = OliTrackerApp::with_default_wavetables(loaded);
+
+        // The startup preview song already lists square first, then the files.
+        assert_eq!(
+            wavetable_names(&app),
+            vec!["square", "saw", "sine", "triangle"]
+        );
+        assert_eq!(
+            app.song.instruments.len(),
+            1,
+            "no instrument is auto-created for a default wavetable"
+        );
+        assert_eq!(app.song.instruments[0].source, InstrumentSource::Wavetable(0));
+        assert!(
+            app.status.as_deref().unwrap().contains("skipped 1"),
+            "startup reports the skipped file: {:?}",
+            app.status
+        );
+
+        // File -> New injects the same deterministic list after square.
+        app.new_song();
+        assert_eq!(
+            wavetable_names(&app),
+            vec!["square", "saw", "sine", "triangle"]
+        );
+        assert_eq!(app.song.instruments.len(), 1);
+        assert_eq!(app.song.instruments[0].source, InstrumentSource::Wavetable(0));
+        assert_eq!(app.song.wavetables[0].height, WAVE_MAX as u16);
+    }
+
+    #[test]
+    fn opening_or_importing_a_song_does_not_inject_default_wavetables() {
+        let dir = temp_dir("defaults_open");
+        let mut app =
+            OliTrackerApp::with_default_wavetables(loaded_defaults(&["sine", "triangle"]));
+        assert_eq!(wavetable_names(&app), vec!["square", "sine", "triangle"]);
+
+        let project = dir.join("song.olt");
+        atomic_save(&Song::new(Target::Th3V03), &project).expect("write the project");
+        app.apply_browser_choice(FileKind::Project, crate::fs_browse::Mode::Open, &project)
+            .expect("the project opens");
+        assert_eq!(
+            wavetable_names(&app),
+            vec!["square"],
+            "an opened song keeps exactly its saved wavetables"
+        );
+
+        let bin = dir.join("tune.bin");
+        std::fs::write(&bin, exported_v03()).expect("write the bin");
+        app.import_bin(&bin).expect("the bin imports");
+        assert!(
+            !wavetable_names(&app).contains(&"sine"),
+            "an imported song is not merged with defaults: {:?}",
+            wavetable_names(&app)
+        );
+
+        // File -> New still has them: only opening/importing skips the injection.
+        app.new_song();
+        assert_eq!(wavetable_names(&app), vec!["square", "sine", "triangle"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_default_folder_leaves_only_the_builtin_square() {
+        let mut app = OliTrackerApp::with_default_wavetables(
+            crate::default_wavetables::LoadedDefaults::default(),
+        );
+        assert!(app.status.is_none(), "a missing/empty folder is silent");
+        assert_eq!(wavetable_names(&app), vec!["square"]);
+        app.new_song();
+        assert_eq!(wavetable_names(&app), vec!["square"]);
     }
 }
 
