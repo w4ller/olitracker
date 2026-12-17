@@ -358,6 +358,10 @@ struct V06Playback {
     /// Overhead this row charges at each of its six tick boundaries:
     /// `(row_cycles - spr * 200) / TICKS_PER_ROW`, or `0` in clean-preview mode.
     hold_per_boundary: f64,
+    /// Order to repeat forever (`None` = normal order flow), set through
+    /// [`Engine::set_loop_order`] ("play this order" audition). Playback state
+    /// only: never song data and invisible to the exporters.
+    loop_order: Option<usize>,
 }
 
 impl V06Playback {
@@ -409,6 +413,7 @@ impl V06Playback {
             hardware_timing: true,
             pending_hold: 0.0,
             hold_per_boundary: 0.0,
+            loop_order: None,
         };
         p.ch[0].wavetable = true;
         p.ch[1].wavetable = true;
@@ -568,9 +573,13 @@ impl V06Playback {
         }
         if self.row >= self.play_len(self.order) {
             self.row = 0;
-            self.order += 1;
-            if self.order >= orders.len() {
-                return true;
+            // The "play this order" audition wraps back to the looped order
+            // instead of advancing to the next one.
+            if self.loop_order != Some(self.order) {
+                self.order += 1;
+                if self.order >= orders.len() {
+                    return true;
+                }
             }
         }
         self.cur_order = self.order;
@@ -621,7 +630,9 @@ impl V06Playback {
         self.abs_row += 1;
         if self.row >= play_len {
             self.row = 0;
-            self.order += 1;
+            if self.loop_order != Some(self.order) {
+                self.order += 1;
+            }
             if self.order < orders.len() {
                 self.record_idx = [0; 3];
                 self.repeat_left = [0; 3];
@@ -709,6 +720,17 @@ pub struct Engine {
     finished: bool,
     /// When true, playback wraps to order 0 instead of finishing.
     loop_playback: bool,
+    /// When `Some(order)`, the last row of `order` wraps back to `(order, 0)`
+    /// instead of advancing to the next order: the "play this order" audition
+    /// set by [`Engine::set_loop_order`].
+    ///
+    /// This is **playback state, never song data**, exactly like
+    /// [`Self::loop_playback`] and `muted`: it is not part of [`Song`], not saved
+    /// in a `.olt`, not undoable and invisible to the exporters (they take a
+    /// `Song` and never see an [`Engine`]), so exports stay byte-identical. It
+    /// only chooses the next order to load — the row clock, the tick loop and
+    /// `Timing` are untouched. `None` (the default) is the normal order flow.
+    loop_order: Option<usize>,
     /// Order/row of the pattern row currently sounding, for the UI playhead.
     /// `order`/`row` above are the *next* row to load (advanced in `next_row`),
     /// so the editor-facing position is tracked separately.
@@ -741,6 +763,8 @@ impl Engine {
 
     /// Like [`Engine::new`] but begins playback at `(start_order, start_row)`
     /// instead of `(0, 0)`, for "play from cursor" / "play from order start".
+    /// The initial `loop_order` is `None`; [`Engine::set_loop_order`] switches
+    /// the order flow to repeat one order.
     ///
     /// The start position is clamped into range (an out-of-range order/row falls
     /// back to the first order/row) so an edited song can never index out of
@@ -828,6 +852,7 @@ impl Engine {
             dac: 0,
             finished,
             loop_playback,
+            loop_order: None,
             cur_order,
             cur_row,
             muted: [false; 3],
@@ -919,6 +944,26 @@ impl Engine {
     /// engine (the UI does this on every Play).
     pub fn mutes(&self) -> [bool; 3] {
         self.muted
+    }
+
+    /// Loop a single order instead of advancing: when `Some(order)`, reaching
+    /// the last row of `order` wraps back to `(order, 0)` so that order repeats
+    /// until stopped (the "play this order" audition); `None` restores the
+    /// normal order flow. `order` is clamped into the song's orders.
+    ///
+    /// A mix/flow switch, not song data: it can be called at any time, including
+    /// mid-render, and the very next row-wrap honours it. Like
+    /// [`Self::set_muted`] and [`Self::loop_playback`] it never reaches the
+    /// exporters (they take a [`Song`], never an [`Engine`]), never changes the
+    /// row clock or `Timing`, and is not part of a `.olt`. In the experimental
+    /// 0x06 player the looped order's record cursors are re-seeded on each wrap.
+    pub fn set_loop_order(&mut self, order: Option<usize>) {
+        let max = self.song.orders.len().saturating_sub(1);
+        self.loop_order = order.map(|o| o.min(max));
+        if let Some(v) = self.v06.as_mut() {
+            let vmax = v.assets.play_lengths.len().saturating_sub(1);
+            v.loop_order = self.loop_order.map(|o| o.min(vmax));
+        }
     }
 
     /// Renders `frames` host-rate samples.
@@ -1227,7 +1272,11 @@ impl Engine {
         self.row += 1;
         if self.row >= self.song.pattern_length {
             self.row = 0;
-            self.order += 1;
+            // The "play this order" audition wraps back to the looped order
+            // instead of advancing to the next one.
+            if self.loop_order != Some(self.order) {
+                self.order += 1;
+            }
         }
     }
 }
@@ -1312,5 +1361,43 @@ mod tests {
             true,
         );
         assert_eq!(fresh.position(), (0, 0));
+    }
+
+    /// Render host samples until the engine's reported order leaves `order`, or
+    /// `budget` host samples are spent (whichever comes first).
+    fn render_until_order_changes(engine: &mut Engine, order: usize, budget: usize) {
+        let mut left = budget;
+        while left > 0 && engine.position().0 == order {
+            let _ = engine.render(256);
+            left = left.saturating_sub(256);
+        }
+    }
+
+    #[test]
+    fn set_loop_order_repeats_that_order_only() {
+        let mut song = Song::new(Target::Th3V03);
+        song.orders = vec![[0, 0, 0]; 3];
+        // Two rows per order: on 0x03 at 120 BPM one row is 775 ticks x 160
+        // cycles = 0.124 s (~5.9k host samples at 48 kHz), so 200_000 host
+        // samples are several orders' worth.
+        song.pattern_length = 2;
+        let frames = 200_000;
+
+        // Normal flow (no loop order): order 0 advances to order 1.
+        let mut flow = Engine::with_start(Arc::new(song.clone()), 48_000, true, 0, 0);
+        render_until_order_changes(&mut flow, 0, frames);
+        assert_eq!(flow.position().0, 1, "without a loop order the flow advances");
+
+        // Loop order 1: it repeats forever and never reaches order 2, for many
+        // orders' worth of samples (the row-restart wraps inside the order).
+        let mut looped = Engine::with_start(Arc::new(song), 48_000, true, 1, 0);
+        looped.set_loop_order(Some(1));
+        let _ = looped.render(frames);
+        assert_eq!(looped.position().0, 1, "the looped order never advances");
+
+        // Clearing the loop order restores the normal order flow.
+        looped.set_loop_order(None);
+        render_until_order_changes(&mut looped, 1, 50_000);
+        assert_eq!(looped.position().0, 2, "None restores the order flow");
     }
 }

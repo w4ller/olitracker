@@ -5,7 +5,7 @@
 //! (Legacy/Exact), global pattern length, Play / Play here / Play order / Stop,
 //! the "playing" indicator, the audio-error line and — on a second compact row
 //! of the same bar — the mutually exclusive **Enter play mode** radio group
-//! (which of the three play buttons the Enter shortcut runs when stopped).
+//! (which start and order loop the Enter shortcut runs when stopped).
 
 use eframe::egui;
 use olitracker_core::engine::Timing;
@@ -109,7 +109,10 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         }
         if ui
             .button("Play order")
-            .on_hover_text("Play from the first row of the order shown in the pattern window.")
+            .on_hover_text(
+                "Play from the first row of the order shown in the pattern window, \
+                 then continue through the following orders.",
+            )
             .clicked()
         {
             app.play_from_order_start();
@@ -122,14 +125,14 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         }
     });
 
-    // Enter play mode: which of the three play buttons the Enter shortcut runs
-    // when the transport is stopped (while playing, Enter still stops). One
-    // enum field behind `radio_value`, so the three radios are mutually
-    // exclusive and exactly one is always selected (default: Play here, the
-    // old Enter behaviour). Its own compact row inside the transport bar: the
-    // transport row above already fills the default 1024-px window width, so
-    // inline radios would clip. The buttons keep their direct actions and never
-    // change the selection.
+    // Enter play mode: which start and order loop the Enter shortcut runs when
+    // the transport is stopped (while playing, Enter still stops). One enum
+    // field behind `radio_value`, so the three radios are mutually exclusive
+    // and exactly one is always selected (default: Play here, the old Enter
+    // behaviour). Its own compact row inside the transport bar: the transport
+    // row above already fills the default 1024-px window width, so inline
+    // radios would clip. The buttons keep their direct actions and never change
+    // the selection.
     ui.horizontal(|ui| {
         ui.label("Enter plays:").on_hover_text(
             "Action the Enter key runs when the transport is stopped. \
@@ -137,17 +140,18 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         );
         ui.radio_value(&mut app.enter_play_mode, EnterPlayMode::Play, "Play")
             .on_hover_text(
-                "Enter does the Play button: start from the song start (order 00, row 0).",
+                "Enter starts at row 0 of the shown order and continues through the \
+                 following orders like Play (the song loops at its end).",
             );
         ui.radio_value(&mut app.enter_play_mode, EnterPlayMode::Here, "Play here")
             .on_hover_text(
-                "Enter does the Play here button: start from the pattern cursor \
-                 (shown order + cursor row).",
+                "Enter starts at the cursor row of the shown order and continues \
+                 through the following orders like Play (no single-order loop).",
             );
         ui.radio_value(&mut app.enter_play_mode, EnterPlayMode::Order, "Play order")
             .on_hover_text(
-                "Enter does the Play order button: start from the first row of the \
-                 order shown in the pattern window.",
+                "Enter starts at row 0 of the shown order and loops that order only \
+                 (never advances to the next order).",
             );
     });
 

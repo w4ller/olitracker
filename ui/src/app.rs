@@ -513,20 +513,24 @@ pub(crate) enum SaveAnswer {
 /// Which transport action the Enter shortcut runs when the transport is
 /// stopped, chosen by the radio group in the transport bar.
 ///
-/// The three variants map 1:1 onto the three transport buttons and each runs
-/// that button's own function ([`OliTrackerApp::play_enter_mode`]); the radio
-/// group is one field, so exactly one variant is always selected. Session state
-/// only: never saved in the `.olt` file. Clicking a transport button always
-/// runs that button's action and never changes the selection.
+/// The radio group is one field, so exactly one variant is always selected
+/// (mutually exclusive); [`OliTrackerApp::play_enter_mode`] runs the selected
+/// mode's start. Session state only: never saved in the `.olt` file. Clicking a
+/// transport button always runs that button's action and never changes the
+/// selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnterPlayMode {
-    /// Enter does the **Play** button: start from the song start (order 00, row 0).
+    /// Enter starts at row 0 of the **shown order** and then continues through
+    /// the following orders as a normal song play (the same start the **Play
+    /// order** button uses, and the same song-end loop as **Play**).
     Play,
-    /// Enter does the **Play here** button: start from the pattern cursor
-    /// (shown order + cursor row). The default, so Enter keeps its old behaviour.
+    /// Enter starts at the pattern cursor (shown order + cursor row) and then
+    /// continues through the following orders like **Play** — it does not loop
+    /// the single order. The same start as **Play here**, and the default, so
+    /// Enter keeps its old behaviour.
     Here,
-    /// Enter does the **Play order** button: start from the first row of the
-    /// order shown in the pattern window.
+    /// Enter starts at row 0 of the shown order and **loops that order only**,
+    /// never advancing to the next order.
     Order,
 }
 
@@ -2291,40 +2295,62 @@ impl OliTrackerApp {
     // --- Audio (unchanged from milestone 2) -------------------------------
 
     /// Play from the very start of the song (order 0, row 0). Same as the Play
-    /// button; the Enter shortcut runs it when [`EnterPlayMode::Play`] is
-    /// selected (see [`Self::play_enter_mode`]).
+    /// button; the song loops at its end (wrap to order 0).
     pub fn start_playback(&mut self) {
-        self.start_playback_at(0, 0);
+        self.start_playback_at(0, 0, None);
     }
 
-    /// Play from the pattern cursor: the shown order and the cursor row. Same as
-    /// the Play here button and — by default — the Enter toggle when stopped.
+    /// Play from the pattern cursor: the shown order and the cursor row, then
+    /// through the following orders. Same as the Play here button and — by
+    /// default — the Enter toggle when stopped.
     pub fn play_from_cursor(&mut self) {
         let row = self.cursor.row;
-        self.start_playback_at(self.current_order, row);
+        self.start_playback_at(self.current_order, row, None);
     }
 
-    /// Play from the first row of the order shown in the pattern window.
+    /// Play from the first row of the order shown in the pattern window, then
+    /// through the following orders (no single-order loop). The **Play order**
+    /// button; Enter reuses it for [`EnterPlayMode::Play`].
     pub fn play_from_order_start(&mut self) {
-        self.start_playback_at(self.current_order, 0);
+        self.start_playback_at(self.current_order, 0, None);
+    }
+
+    /// Play from the first row of the order shown in the pattern window and
+    /// **loop that order only** (`Engine::set_loop_order`), never advancing to
+    /// the next order. Enter runs it when [`EnterPlayMode::Order`] is selected;
+    /// no transport button does.
+    pub fn play_order_looped(&mut self) {
+        let order = self.current_order;
+        self.start_playback_at(order, 0, Some(order));
     }
 
     /// Run the transport action chosen for the Enter shortcut
-    /// ([`Self::enter_play_mode`]): the same function each transport button
-    /// calls, so Enter and the buttons never diverge. The caller handles the
-    /// "already playing ⇒ stop" toggle.
+    /// ([`Self::enter_play_mode`]). The caller handles the "already playing ⇒
+    /// stop" toggle.
+    ///
+    /// **Play** reuses the Play order button's start (row 0 of the shown order,
+    /// then the following orders); **Play here** is the Play here button's
+    /// start (cursor row, then the following orders); **Play order** is the
+    /// single-order loop the buttons do not offer.
     pub fn play_enter_mode(&mut self) {
         match self.enter_play_mode {
-            EnterPlayMode::Play => self.start_playback(),
+            EnterPlayMode::Play => self.play_from_order_start(),
             EnterPlayMode::Here => self.play_from_cursor(),
-            EnterPlayMode::Order => self.play_from_order_start(),
+            EnterPlayMode::Order => self.play_order_looped(),
         }
     }
 
     /// Snapshot the song into an `Arc` and (re)start playback at
-    /// `(start_order, start_row)` on the persistent stream. Preview voices are
-    /// silenced first: the song takes over the DAC budget.
-    fn start_playback_at(&mut self, start_order: usize, start_row: usize) {
+    /// `(start_order, start_row)` on the persistent stream. `loop_order` is the
+    /// order to repeat forever (`Some`, the "Play order" Enter mode) or `None`
+    /// for the normal order flow (Play / Play here and the buttons). Preview
+    /// voices are silenced first: the song takes over the DAC budget.
+    fn start_playback_at(
+        &mut self,
+        start_order: usize,
+        start_row: usize,
+        loop_order: Option<usize>,
+    ) {
         let Some(shared) = self.ensure_audio() else {
             return;
         };
@@ -2335,6 +2361,7 @@ impl OliTrackerApp {
             start_order,
             start_row,
         );
+        engine.set_loop_order(loop_order);
         // A hand-authored 0x06 song has no imported tables: refuse explicitly
         // instead of pretending to play an invented frequency table.
         if let Some(reason) = engine.unavailable() {
@@ -4667,6 +4694,24 @@ mod tests {
         guard.engine.as_ref().expect("a running engine").position()
     }
 
+    /// Drive the running fake engine until its reported order leaves `order`
+    /// (or `frames` host samples are spent): no audio device ticks the engine
+    /// in tests, so the row/order flow is advanced by hand. A looped order
+    /// never leaves it, so for those the whole budget is rendered.
+    fn engine_render_past_order(app: &mut OliTrackerApp, order: usize, frames: usize) {
+        let shared = app.audio.as_ref().expect("fake audio");
+        let mut guard = shared.lock().expect("lock fake audio");
+        let engine = guard.engine.as_mut().expect("a running engine");
+        let mut left = frames;
+        while left > 0 && engine.position().0 == order {
+            let step = left.min(256);
+            for _ in 0..step {
+                let _ = engine.next_dac();
+            }
+            left -= step;
+        }
+    }
+
     #[test]
     fn mute_is_session_state_and_never_enters_the_song_or_the_undo_stack() {
         let mut app = blank();
@@ -4967,17 +5012,22 @@ mod tests {
     }
 
     #[test]
-    fn enter_runs_the_selected_play_mode_matching_its_button() {
+    fn enter_play_modes_start_and_loop_as_selected() {
         let ctx = egui::Context::default();
+        // 4 orders of 8 rows: shown order 2 has an order 3 after it, and one
+        // order is 8 rows x 775 ticks x 160 cycles = 0.992 s (~47.6k host
+        // samples at 48 kHz), so the budget below is several orders' worth.
+        const ORDER_FRAMES: usize = 300_000;
         for mode in [EnterPlayMode::Play, EnterPlayMode::Here, EnterPlayMode::Order] {
             // Shown order 2, cursor row 5: the three modes differ.
             let expected = match mode {
-                EnterPlayMode::Play => (0, 0),
+                EnterPlayMode::Play => (2, 0),
                 EnterPlayMode::Here => (2, 5),
                 EnterPlayMode::Order => (2, 0),
             };
             let mut app = blank();
-            app.song.orders = vec![[0, 0, 0]; 3];
+            app.song.orders = vec![[0, 0, 0]; 4];
+            assert_eq!(app.commit_pattern_length(8), 0, "8 empty rows: nothing lost");
             app.host_rate = 48_000;
             app.audio = Some(fake_audio(&app.song));
             app.select_order(2);
@@ -4993,22 +5043,59 @@ mod tests {
                 "{mode:?}: Enter starts at the selected mode's position"
             );
 
+            // Loop behaviour, read from the same engine position: after playing
+            // through order 2, Play / Play here continue to order 3; Play
+            // order repeats order 2 for the whole budget instead.
+            engine_render_past_order(&mut app, 2, ORDER_FRAMES);
+            let (order, row) = engine_start_position(&app);
+            match mode {
+                EnterPlayMode::Play | EnterPlayMode::Here => {
+                    assert_eq!(order, 3, "{mode:?}: continues to the following order")
+                }
+                EnterPlayMode::Order => {
+                    assert_eq!(order, 2, "{mode:?}: loops the shown order only");
+                    assert!(row < 8, "{mode:?}: the looped order restarts inside itself");
+                }
+            }
+
             // Enter while playing keeps its old toggle semantics: it stops.
             press_frame(&mut app, &ctx, egui::Key::Enter);
             assert!(!app.playing, "{mode:?}: Enter while playing still stops");
+        }
+    }
 
-            // The matching transport button (its own method, via the same
-            // engine-start helper) starts at exactly the same position.
-            match mode {
-                EnterPlayMode::Play => app.start_playback(),
-                EnterPlayMode::Here => app.play_from_cursor(),
-                EnterPlayMode::Order => app.play_from_order_start(),
-            }
-            assert!(app.playing, "{mode:?}: the button starts playback");
+    #[test]
+    fn the_transport_buttons_keep_their_own_start_and_order_flow() {
+        // Shown order 2, cursor row 5, 4 orders of 8 rows: the buttons keep the
+        // behaviour they had before the Enter modes — in particular Play order
+        // still continues to order 3 instead of looping order 2.
+        const ORDER_FRAMES: usize = 300_000;
+        let cases: [(&str, fn(&mut OliTrackerApp), (usize, usize)); 3] = [
+            ("Play", OliTrackerApp::start_playback, (0, 0)),
+            ("Play here", OliTrackerApp::play_from_cursor, (2, 5)),
+            ("Play order", OliTrackerApp::play_from_order_start, (2, 0)),
+        ];
+        for (label, run, expected) in cases {
+            let mut app = blank();
+            app.song.orders = vec![[0, 0, 0]; 4];
+            assert_eq!(app.commit_pattern_length(8), 0, "8 empty rows: nothing lost");
+            app.host_rate = 48_000;
+            app.audio = Some(fake_audio(&app.song));
+            app.select_order(2);
+            app.cursor.row = 5;
+            run(&mut app);
+            assert!(app.playing, "{label}: the button starts playback");
             assert_eq!(
                 engine_start_position(&app),
                 expected,
-                "{mode:?}: Enter and the button share one code path"
+                "{label}: the button keeps its own start position"
+            );
+            engine_render_past_order(&mut app, expected.0, ORDER_FRAMES);
+            let (order, _) = engine_start_position(&app);
+            assert_eq!(
+                order,
+                expected.0 + 1,
+                "{label}: the button keeps advancing to the next order"
             );
             app.stop_playback();
         }
