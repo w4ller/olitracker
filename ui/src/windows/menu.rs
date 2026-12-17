@@ -6,7 +6,7 @@
 
 use eframe::egui;
 
-use crate::app::{EditFocus, OliTrackerApp};
+use crate::app::{BlockedDiscard, EditFocus, OliTrackerApp};
 use olitracker_core::import_th3::RoundTrip;
 
 /// Render the menu bar. Called from the top panel in [`crate::app`].
@@ -14,11 +14,11 @@ pub fn menu_bar(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
     egui::menu::bar(ui, |ui| {
         ui.menu_button("File", |ui| {
             if ui.button("New").clicked() {
-                app.new_song();
+                app.request_discard(BlockedDiscard::New);
                 ui.close_menu();
             }
             if ui.button("Open .olt…").clicked() {
-                app.open_dialog();
+                app.request_discard(BlockedDiscard::Open);
                 ui.close_menu();
             }
             if ui
@@ -29,7 +29,7 @@ pub fn menu_bar(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
                 )
                 .clicked()
             {
-                app.import_bin_dialog();
+                app.request_discard(BlockedDiscard::Import);
                 ui.close_menu();
             }
             if ui.button("Save").clicked() {
@@ -56,7 +56,7 @@ pub fn menu_bar(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
             }
             ui.separator();
             if ui.button("Quit").clicked() {
-                app.quit_requested = true;
+                app.request_discard(BlockedDiscard::Quit);
                 ui.close_menu();
             }
         });

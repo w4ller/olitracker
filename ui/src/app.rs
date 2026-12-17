@@ -480,6 +480,36 @@ pub struct ConfirmDialog {
     pub action: ConfirmAction,
 }
 
+/// A discarding action the user asked for while the song has unsaved changes.
+/// It runs only after the "save changes?" modal is answered — or at once when
+/// the song is clean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockedDiscard {
+    /// File → New: replace the song with a blank project.
+    New,
+    /// File → Open: (re)open the Open-project browser.
+    Open,
+    /// File → Import .bin: (re)open the Import browser.
+    Import,
+    /// File → Quit / the window close button: close the app.
+    Quit,
+}
+
+/// The "save unsaved changes?" modal: what the user is trying to do and the
+/// song title shown in the dialog text.
+pub(crate) struct SaveChangesDialog {
+    pending: BlockedDiscard,
+    title: String,
+}
+
+/// The user's answer to the "save changes?" modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SaveAnswer {
+    Save,
+    DontSave,
+    Cancel,
+}
+
 /// The application. Field visibility is crate-internal so the `windows` modules
 /// can read/write state directly.
 pub struct OliTrackerApp {
@@ -536,6 +566,23 @@ pub struct OliTrackerApp {
     pub quit_requested: bool,
     /// Whether the About window is open (Help → About).
     pub show_about: bool,
+
+    // --- Unsaved-changes tracking -------------------------------------------
+
+    /// Unsaved changes since the song was last saved, opened, imported or
+    /// replaced by File → New. Every edit sets it (each edit snapshots the
+    /// song first via [`push_undo`]); saving, opening, importing and New
+    /// clear it. The untouched startup song is clean.
+    pub dirty: bool,
+    /// The "save unsaved changes?" modal, if one is open (`New`, `Open`,
+    /// `Import .bin…` or `Quit` blocked on it).
+    pub save_changes: Option<SaveChangesDialog>,
+    /// A blocked discard waiting for a Save As (opened by the modal when the
+    /// song has no path yet) to finish; it runs once the write succeeds.
+    pub save_for_pending: Option<BlockedDiscard>,
+    /// Last window title sent to the viewport, so `ViewportCommand::Title` is
+    /// only sent when it actually changes (the dirty asterisk).
+    pub viewport_title: Option<String>,
 
     // --- Default wavetables discovered at startup (session state, not saved) ---
     /// User-provided wavetables loaded from the `wavetables/` folder (see
@@ -656,6 +703,10 @@ impl Default for OliTrackerApp {
             path: None,
             quit_requested: false,
             show_about: false,
+            dirty: false,
+            save_changes: None,
+            save_for_pending: None,
+            viewport_title: None,
             default_wavetables: Vec::new(),
             default_wavetable_warnings: Vec::new(),
             wavetable_lines: false,
@@ -750,6 +801,7 @@ impl OliTrackerApp {
         self.selection = Selection::default();
         self.undo = UndoStack::default();
         self.reset_edit_state();
+        self.dirty = false;
         self.status = Some("New project".to_owned());
     }
 
@@ -868,6 +920,7 @@ impl OliTrackerApp {
             Ok(()) => {
                 self.path = Some(path.to_path_buf());
                 self.status = Some(format!("Saved {}", path.display()));
+                self.dirty = false;
                 Ok(())
             }
             Err(err) => {
@@ -935,6 +988,7 @@ impl OliTrackerApp {
         self.selection = Selection::default();
         self.undo = UndoStack::default();
         self.reset_edit_state();
+        self.dirty = false;
         self.status = Some(format!("Opened {}", path.display()));
         Ok(())
     }
@@ -988,6 +1042,7 @@ impl OliTrackerApp {
         self.selection = Selection::default();
         self.undo = UndoStack::default();
         self.reset_edit_state();
+        self.dirty = false;
         self.status = Some(format!(
             "Imported {}: TH3 0x{:02X}, {} order(s), {} rows/pattern, {} B file — {}",
             path.display(),
@@ -999,6 +1054,143 @@ impl OliTrackerApp {
         ));
         self.import_report = Some(report);
         Ok(())
+    }
+
+    // --- The "save changes?" guard ------------------------------------------
+
+    /// The song title shown in the "save changes?" dialog: the current file
+    /// name when the project has one, else the song's own name
+    /// (`"untitled"` for a blank project that was never saved).
+    fn song_title(&self) -> String {
+        match &self.path {
+            Some(path) => path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.song.name.clone()),
+            None => {
+                if self.song.name.is_empty() {
+                    "untitled".to_owned()
+                } else {
+                    self.song.name.clone()
+                }
+            }
+        }
+    }
+
+    /// Gate a discarding action (`New`, `Open`, `Import .bin…` or `Quit`)
+    /// behind the "save unsaved changes?" modal when the song is dirty, and
+    /// perform it at once otherwise. The modal is drawn by [`save_changes_ui`]
+    /// on the following frames; the action itself runs in [`perform_discard`]
+    /// once the user answers.
+    pub(crate) fn request_discard(&mut self, pending: BlockedDiscard) {
+        if self.dirty {
+            self.save_changes = Some(SaveChangesDialog {
+                pending,
+                title: self.song_title(),
+            });
+        } else {
+            self.perform_discard(pending);
+        }
+    }
+
+    /// Run a discarding action the user has confirmed (clean song, or "Don't
+    /// save", or "Save" that succeeded). Playback is stopped only when the
+    /// song is actually replaced — showing the dialog never stops it.
+    fn perform_discard(&mut self, pending: BlockedDiscard) {
+        match pending {
+            BlockedDiscard::New | BlockedDiscard::Open | BlockedDiscard::Import => {
+                self.stop_playback();
+            }
+            BlockedDiscard::Quit => {}
+        }
+        match pending {
+            BlockedDiscard::New => self.new_song(),
+            BlockedDiscard::Open => self.open_dialog(),
+            BlockedDiscard::Import => self.import_bin_dialog(),
+            BlockedDiscard::Quit => self.quit_requested = true,
+        }
+    }
+
+    /// The user chose "Save" in the modal: run the existing save flow (Save As
+    /// when the song has no path yet) and perform the blocked action only when
+    /// the write succeeds. A cancelled or failed save aborts the blocked
+    /// action.
+    fn answer_save(&mut self, pending: BlockedDiscard) {
+        match self.path.clone() {
+            Some(path) => {
+                if self.write_song(&path).is_ok() {
+                    self.perform_discard(pending);
+                }
+            }
+            None => {
+                self.save_for_pending = Some(pending);
+                self.save_as_dialog();
+            }
+        }
+    }
+
+    /// Answer the currently open "save changes?" modal (panics when none is
+    /// open): run the chosen branch and close the modal.
+    pub(crate) fn answer_save_changes(&mut self, answer: SaveAnswer) {
+        let dialog = self.save_changes.take().expect("the save changes modal is open");
+        match answer {
+            SaveAnswer::Save => self.answer_save(dialog.pending),
+            SaveAnswer::DontSave => self.perform_discard(dialog.pending),
+            SaveAnswer::Cancel => {} // abort, stay in the app
+        }
+    }
+
+    /// Draw the "save unsaved changes?" modal while it is open and act on the
+    /// answer. Called once per frame from [`frame`](Self::frame).
+    fn save_changes_ui(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.save_changes.take() else {
+            return;
+        };
+
+        let mut answer = None;
+        let mut open = true;
+        let before = match dialog.pending {
+            BlockedDiscard::New => "starting a new project",
+            BlockedDiscard::Open => "opening another project",
+            BlockedDiscard::Import => "importing",
+            BlockedDiscard::Quit => "quitting",
+        };
+        egui::Window::new("Save changes?")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Save changes to “{}” before {b}?",
+                    dialog.title,
+                    b = before
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        answer = Some(SaveAnswer::Save);
+                    }
+                    if ui.button("Don't Save").clicked() {
+                        answer = Some(SaveAnswer::DontSave);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(SaveAnswer::Cancel);
+                    }
+                });
+            });
+        if !open {
+            // The window's × button cancels, like the Cancel button.
+            answer = Some(SaveAnswer::Cancel);
+        }
+        match answer {
+            None => self.save_changes = Some(dialog), // still open next frame
+            Some(answer) => {
+                // Re-stage the dialog so `answer_save_changes` (the single
+                // implementation of the three answers, also used by the tests)
+                // acts on it and closes it.
+                self.save_changes = Some(dialog);
+                self.answer_save_changes(answer);
+            }
+        }
     }
 
     // --- Pattern / orders editing ----------------------------------------
@@ -1106,8 +1298,11 @@ impl OliTrackerApp {
     }
 
     /// Push the current song onto the undo stack (call before mutating it).
+    /// Every edit calls this before mutating the song, so a push means the song
+    /// is about to change: mark it dirty.
     pub fn push_undo(&mut self) {
         self.undo.push(&self.song);
+        self.dirty = true;
     }
 
     /// Undo the last edit, if any.
@@ -1116,6 +1311,7 @@ impl OliTrackerApp {
             self.song = prev;
             self.pattern_len_edit = self.song.pattern_length as u32;
             self.clamp_cursor();
+            self.dirty = true;
             self.status = Some("Undo".to_owned());
         }
     }
@@ -1126,6 +1322,7 @@ impl OliTrackerApp {
             self.song = next;
             self.pattern_len_edit = self.song.pattern_length as u32;
             self.clamp_cursor();
+            self.dirty = true;
             self.status = Some("Redo".to_owned());
         }
     }
@@ -2002,8 +2199,12 @@ impl OliTrackerApp {
         match crate::windows::file_browser::show(ctx, &mut browser) {
             Outcome::None => self.browser = Some(browser),
             Outcome::Cancel => {
-                // Closing the window leaves no widget focused: clear the focus too so
-                // the tracker shortcuts work on the very next frame.
+                // A Save As the modal opened for a blocked action is cancelled:
+                // abort that action. (A browser opened for any other reason has
+                // no pending action, so this is a no-op there.)
+                self.save_for_pending = None;
+                // Closing the window leaves no widget focused: clear the focus
+                // too so the tracker shortcuts work on the very next frame.
                 crate::windows::surrender_focus(ctx);
             }
             Outcome::Chosen(path) => match self.apply_browser_choice(kind, mode, &path) {
@@ -2016,8 +2217,15 @@ impl OliTrackerApp {
                     };
                     self.remember_browser_dir(kind, dir);
                     crate::windows::surrender_focus(ctx);
+                    // A Save As the modal opened on behalf of a blocked action
+                    // finishes that action now that the write succeeded.
+                    if let Some(pending) = self.save_for_pending.take() {
+                        self.perform_discard(pending);
+                    }
                 }
                 Err(err) => {
+                    // A failed save aborts the blocked action it was saving for.
+                    self.save_for_pending = None;
                     browser.error = Some(err);
                     self.browser = Some(browser);
                 }
@@ -2880,10 +3088,40 @@ impl OliTrackerApp {
         windows::menu::import_report(self, ctx);
         self.browser_ui(ctx);
         self.confirm_ui(ctx);
+        self.save_changes_ui(ctx);
 
-        // File → Quit.
+        // Window close (X button, Alt+F4) is treated like File → Quit: a dirty
+        // song gets the "save changes?" modal first and the close is cancelled
+        // with `CancelClose` until the user answers. While the modal is open,
+        // or while a Save As opened by the modal is still in flight, a close
+        // request is neither cancelled nor acted on again.
+        if self.save_changes.is_none()
+            && self.save_for_pending.is_none()
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            if self.dirty {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.request_discard(BlockedDiscard::Quit);
+            } else {
+                self.quit_requested = true;
+            }
+        }
+
+        // File → Quit (and the `Quit` answered in the "save changes?" modal).
         if self.quit_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        // Keep the window title in sync with the dirty flag: a dirty song gets
+        // " *" appended to the title.
+        let title = if self.dirty {
+            "olitracker *"
+        } else {
+            "olitracker"
+        };
+        if self.viewport_title.as_deref() != Some(title) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.to_owned()));
+            self.viewport_title = Some(title.to_owned());
         }
     }
 }
@@ -3967,8 +4205,15 @@ mod tests {
     // they reproduce the desktop path instead of calling `handle_input` alone.
 
     /// Run one **full frame** with `events`, drawing every panel.
-    fn run_frame(app: &mut OliTrackerApp, ctx: &egui::Context, events: Vec<egui::Event>) {
-        let input = egui::RawInput {
+    /// Run one frame with `events` and return the viewport commands it sent.
+    /// `close` delivers a window close request (X / Alt+F4) to the frame.
+    fn frame_commands(
+        app: &mut OliTrackerApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        close: bool,
+    ) -> Vec<egui::ViewportCommand> {
+        let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(1200.0, 800.0),
@@ -3977,7 +4222,24 @@ mod tests {
             events,
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| app.frame(ctx));
+        if close {
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .expect("the ROOT viewport is in the default RawInput")
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        let output = ctx.run(input, |ctx| app.frame(ctx));
+        output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|viewport| viewport.commands.clone())
+            .unwrap_or_default()
+    }
+
+    fn run_frame(app: &mut OliTrackerApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let _ = frame_commands(app, ctx, events, false);
     }
 
     fn key_event(key: egui::Key) -> egui::Event {
@@ -4856,6 +5118,493 @@ mod tests {
         assert_eq!(wavetable_names(&app), vec!["square"]);
         app.new_song();
         assert_eq!(wavetable_names(&app), vec!["square"]);
+    }
+
+    // --- Unsaved-changes guard (dirty flag + "save changes?" modal) -------
+
+    fn has_command(
+        cmds: &[egui::ViewportCommand],
+        wanted: impl Fn(&egui::ViewportCommand) -> bool,
+    ) -> bool {
+        cmds.iter().any(wanted)
+    }
+
+    fn has_title(cmds: &[egui::ViewportCommand], title: &str) -> bool {
+        cmds.iter()
+            .any(|cmd| matches!(cmd, egui::ViewportCommand::Title(t) if t == title))
+    }
+
+    #[test]
+    fn untouched_startup_song_is_clean() {
+        let app = OliTrackerApp::default();
+        assert!(!app.dirty, "the startup song is not an edit");
+        assert!(app.save_changes.is_none());
+        assert!(app.save_for_pending.is_none());
+        let app = blank();
+        assert!(!app.dirty, "a fresh blank song is clean too");
+    }
+
+    #[test]
+    fn edits_set_dirty_and_saving_clears_it() {
+        let dir = temp_dir("dirty_save");
+        let path = dir.join("song.olt");
+        let mut app = blank();
+        assert!(!app.dirty);
+        app.cursor = PatternCursor { row: 1, field: 0 };
+        app.enter_note(48);
+        assert!(app.dirty, "a pattern edit marks the song dirty");
+
+        app.path = Some(path.clone());
+        app.save();
+        assert!(path.is_file(), "Save wrote the project");
+        assert!(!app.dirty, "a successful save clears the dirty flag");
+
+        app.enter_note(50);
+        assert!(app.dirty, "the next edit marks it dirty again");
+        app.save();
+        assert!(path.is_file());
+        assert!(!app.dirty);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_and_redo_keep_the_song_dirty() {
+        let mut app = blank();
+        // Undoing with an empty stack is a no-op and does not fake an edit.
+        app.undo_edit();
+        assert!(!app.dirty);
+
+        app.cursor = PatternCursor { row: 2, field: 0 };
+        app.enter_note(48);
+        assert!(app.dirty);
+        app.undo_edit();
+        assert_eq!(note_at(&app, 2), None, "the edit was undone");
+        assert!(app.dirty, "undoing an edit still leaves the song unsaved");
+        app.redo_edit();
+        assert_eq!(note_at(&app, 2), Some(48));
+        assert!(app.dirty, "redo is an unsaved change too");
+    }
+
+    #[test]
+    fn new_open_and_import_clear_the_dirty_flag() {
+        let dir = temp_dir("dirty_clear");
+        let project = dir.join("song.olt");
+        atomic_save(&Song::new(Target::Th3V03), &project).expect("write the project");
+        let bin = dir.join("tune.bin");
+        std::fs::write(&bin, exported_v03()).expect("write the bin");
+
+        let mut app = blank();
+        app.enter_note(48);
+        assert!(app.dirty);
+        app.new_song();
+        assert!(!app.dirty, "File → New starts a clean project");
+
+        app.enter_note(48);
+        assert!(app.dirty);
+        app.apply_browser_choice(FileKind::Project, crate::fs_browse::Mode::Open, &project)
+            .expect("the project opens");
+        assert!(!app.dirty, "opening a project clears the dirty flag");
+
+        app.enter_note(48);
+        assert!(app.dirty);
+        app.import_bin(&bin).expect("the bin imports");
+        assert!(!app.dirty, "importing a .bin is a clean baseline");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_discard_runs_at_once_when_the_song_is_clean() {
+        // New replaces the song immediately.
+        let mut app = blank();
+        app.song.name = "keep".into(); // fixture write; the clean flag stays
+        assert!(!app.dirty);
+        app.request_discard(BlockedDiscard::New);
+        assert!(app.save_changes.is_none(), "no dialog for a clean song");
+        assert_eq!(app.song.name, "untitled", "New ran at once");
+
+        let mut app = blank();
+        app.request_discard(BlockedDiscard::Open);
+        assert!(app.save_changes.is_none());
+        let browser = app.browser.as_ref().expect("the Open browser opened");
+        assert_eq!(browser.kind, FileKind::Project);
+        assert_eq!(browser.mode, crate::fs_browse::Mode::Open);
+
+        let mut app = blank();
+        app.request_discard(BlockedDiscard::Import);
+        assert!(app.save_changes.is_none());
+        let browser = app.browser.as_ref().expect("the Import browser opened");
+        assert_eq!(browser.kind, FileKind::Bin);
+        assert_eq!(browser.mode, crate::fs_browse::Mode::Open);
+
+        let mut app = blank();
+        app.request_discard(BlockedDiscard::Quit);
+        assert!(app.save_changes.is_none());
+        assert!(app.quit_requested, "Quit ran at once");
+    }
+
+    #[test]
+    fn request_discard_asks_first_when_the_song_is_dirty() {
+        let cases = [
+            BlockedDiscard::New,
+            BlockedDiscard::Open,
+            BlockedDiscard::Import,
+            BlockedDiscard::Quit,
+        ];
+        for pending in cases {
+            let mut app = blank();
+            app.song.name = "keep".into();
+            app.cursor = PatternCursor { row: 1, field: 0 };
+            app.enter_note(48);
+            assert!(app.dirty);
+
+            app.request_discard(pending);
+            let dialog = app
+                .save_changes
+                .as_ref()
+                .unwrap_or_else(|| panic!("{pending:?}: the modal opens"));
+            assert_eq!(dialog.pending, pending);
+            assert_eq!(dialog.title, "keep", "the dialog names the song");
+            // None of the actions ran.
+            assert_eq!(app.song.name, "keep");
+            assert_eq!(note_at(&app, 1), Some(48), "the song is untouched");
+            assert!(app.browser.is_none(), "{pending:?}: no browser opened yet");
+            assert!(!app.quit_requested, "{pending:?}: no quit yet");
+        }
+    }
+
+    #[test]
+    fn the_save_changes_dialog_names_the_song() {
+        let mut app = blank();
+        app.path = Some(PathBuf::from("/tmp/projects/song.olt"));
+        app.song.name = "late".into();
+        app.enter_note(48);
+        app.request_discard(BlockedDiscard::New);
+        assert_eq!(
+            app.save_changes.as_ref().unwrap().title,
+            "song.olt",
+            "the file name wins"
+        );
+        app.answer_save_changes(SaveAnswer::Cancel);
+
+        let mut app = blank();
+        app.song.name = "sketch".into();
+        app.enter_note(48);
+        app.request_discard(BlockedDiscard::New);
+        assert_eq!(app.save_changes.as_ref().unwrap().title, "sketch");
+        app.answer_save_changes(SaveAnswer::Cancel);
+
+        let mut app = blank();
+        app.song.name.clear();
+        app.enter_note(48);
+        app.request_discard(BlockedDiscard::New);
+        assert_eq!(
+            app.save_changes.as_ref().unwrap().title,
+            "untitled",
+            "an unnamed song falls back to untitled"
+        );
+    }
+
+    #[test]
+    fn cancel_keeps_the_song_and_the_dirty_flag() {
+        let mut app = blank();
+        app.song.name = "keep".into();
+        app.cursor = PatternCursor { row: 1, field: 0 };
+        app.enter_note(48);
+        let undo_depth = app.undo.depth();
+
+        app.request_discard(BlockedDiscard::New);
+        assert!(app.save_changes.is_some());
+        app.answer_save_changes(SaveAnswer::Cancel);
+
+        assert!(app.save_changes.is_none(), "the modal closed");
+        assert!(app.dirty, "Cancel keeps the unsaved changes");
+        assert_eq!(app.song.name, "keep");
+        assert_eq!(note_at(&app, 1), Some(48));
+        assert_eq!(app.undo.depth(), undo_depth, "nothing was pushed or dropped");
+        assert!(app.browser.is_none());
+        assert!(!app.quit_requested);
+    }
+
+    #[test]
+    fn dont_save_proceeds_for_every_blocked_action() {
+        // New: replaces the song, clears path/undo/dirty.
+        let mut app = blank();
+        app.path = Some(PathBuf::from("/tmp/song.olt"));
+        app.song.name = "discard me".into();
+        app.enter_note(48);
+        app.request_discard(BlockedDiscard::New);
+        app.answer_save_changes(SaveAnswer::DontSave);
+        assert!(app.save_changes.is_none());
+        assert_eq!(app.song.name, "untitled", "New replaced the song");
+        assert_eq!(app.path, None);
+        assert_eq!(app.undo.depth(), 0);
+        assert!(!app.dirty);
+
+        // Open: the Open browser opens; still dirty until a file is picked.
+        let mut app = blank();
+        app.song.name = "discard me".into();
+        app.enter_note(48);
+        app.request_discard(BlockedDiscard::Open);
+        app.answer_save_changes(SaveAnswer::DontSave);
+        let browser = app.browser.as_ref().expect("the Open browser opened");
+        assert_eq!(browser.kind, FileKind::Project);
+        assert_eq!(browser.mode, crate::fs_browse::Mode::Open);
+        assert!(app.dirty, "still dirty until the open replaces the song");
+
+        // Import: the Bin browser opens.
+        let mut app = blank();
+        app.enter_note(48);
+        app.request_discard(BlockedDiscard::Import);
+        app.answer_save_changes(SaveAnswer::DontSave);
+        let browser = app.browser.as_ref().expect("the Import browser opened");
+        assert_eq!(browser.kind, FileKind::Bin);
+        assert_eq!(browser.mode, crate::fs_browse::Mode::Open);
+
+        // Quit: the close runs (sent as a viewport command on the next frame).
+        let mut app = blank();
+        app.enter_note(48);
+        app.request_discard(BlockedDiscard::Quit);
+        app.answer_save_changes(SaveAnswer::DontSave);
+        assert!(app.quit_requested, "Quit proceeds after Don't Save");
+    }
+
+    #[test]
+    fn save_with_an_existing_path_writes_then_proceeds() {
+        let dir = temp_dir("save_existing");
+        let path = dir.join("existing.olt");
+        let mut app = blank();
+        app.song.name = "edited".into();
+        app.path = Some(path.clone());
+        app.cursor = PatternCursor { row: 1, field: 0 };
+        app.enter_note(48);
+        app.request_discard(BlockedDiscard::New);
+
+        app.answer_save_changes(SaveAnswer::Save);
+
+        assert!(path.is_file(), "Save wrote the edited song before New");
+        let saved = save::load_from_file(&path).expect("the written project loads");
+        assert_eq!(saved.name, "edited");
+        let pat = saved.orders[0][0] as usize;
+        assert_eq!(saved.row(0, pat, 1).unwrap().note, Some(48));
+
+        assert_eq!(app.song.name, "untitled", "then New replaced the song");
+        assert_eq!(app.path, None);
+        assert_eq!(app.undo.depth(), 0);
+        assert!(!app.dirty);
+        assert!(app.save_changes.is_none());
+        assert!(app.browser.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_without_a_path_opens_save_as_and_finishes_after_the_write() {
+        let dir = temp_dir("save_as_pending");
+        let target = dir.join("pending.olt");
+        let mut app = blank();
+        app.song.name = "edited".into();
+        app.cursor = PatternCursor { row: 1, field: 0 };
+        app.enter_note(48);
+        app.request_discard(BlockedDiscard::New);
+
+        app.answer_save_changes(SaveAnswer::Save);
+        assert!(app.save_changes.is_none(), "the modal closed");
+        assert_eq!(app.save_for_pending, Some(BlockedDiscard::New));
+        assert_eq!(app.song.name, "edited", "the blocked action waits for the save");
+        assert_eq!(note_at(&app, 1), Some(48));
+        assert!(app.dirty, "nothing was saved yet");
+        let browser = app.browser.as_ref().expect("Save As opened");
+        assert_eq!(browser.kind, FileKind::Project);
+        assert_eq!(browser.mode, crate::fs_browse::Mode::Save);
+
+        // Point the Save As at a fresh file and confirm it (Enter).
+        {
+            let browser = app.browser.as_mut().expect("Save As is open");
+            browser.set_dir(dir.clone());
+            browser.file_name = "pending.olt".into();
+        }
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter)]);
+
+        assert!(target.is_file(), "the Save As write happened");
+        let saved = save::load_from_file(&target).expect("the saved project loads");
+        assert_eq!(saved.name, "edited", "the edited song was written");
+        let pat = saved.orders[0][0] as usize;
+        assert_eq!(saved.row(0, pat, 1).unwrap().note, Some(48));
+
+        assert!(app.browser.is_none(), "the browser closed");
+        assert_eq!(app.save_for_pending, None);
+        assert_eq!(app.song.name, "untitled", "the pending New ran after the save");
+        assert_eq!(app.path, None);
+        assert!(!app.dirty);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_save_aborts_the_blocked_action_and_stays_dirty() {
+        let dir = temp_dir("save_fail");
+        let path = dir.join("does_not_exist").join("song.olt");
+        let mut app = blank();
+        app.song.name = "edited".into();
+        app.path = Some(path.clone());
+        app.cursor = PatternCursor { row: 1, field: 0 };
+        app.enter_note(48);
+        app.request_discard(BlockedDiscard::New);
+
+        app.answer_save_changes(SaveAnswer::Save);
+
+        assert!(app.save_changes.is_none());
+        assert!(
+            app.status.as_deref().unwrap().contains("Save failed"),
+            "the failure is reported: {:?}",
+            app.status
+        );
+        assert!(app.dirty, "the edit is still unsaved");
+        assert_eq!(app.song.name, "edited", "New did not run");
+        assert_eq!(note_at(&app, 1), Some(48));
+        assert_eq!(app.path.as_deref(), Some(path.as_path()));
+        assert!(app.save_for_pending.is_none());
+        assert!(app.browser.is_none());
+        assert!(!app.quit_requested);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancelled_save_as_aborts_the_blocked_action_and_stays_dirty() {
+        let mut app = blank();
+        app.song.name = "edited".into();
+        app.cursor = PatternCursor { row: 1, field: 0 };
+        app.enter_note(48);
+        app.request_discard(BlockedDiscard::New);
+        app.answer_save_changes(SaveAnswer::Save);
+        assert_eq!(app.save_for_pending, Some(BlockedDiscard::New));
+        assert!(app.browser.is_some(), "Save As is open");
+
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![key_event(egui::Key::Escape)]);
+
+        assert!(app.browser.is_none(), "Escape closed the Save As");
+        assert_eq!(app.save_for_pending, None, "the pending New was dropped");
+        assert_eq!(app.song.name, "edited", "New did not run");
+        assert_eq!(note_at(&app, 1), Some(48));
+        assert!(app.dirty, "still unsaved");
+        assert_eq!(app.path, None);
+    }
+
+    #[test]
+    fn a_close_request_on_a_dirty_song_is_cancelled_and_opens_the_modal() {
+        let mut app = blank();
+        app.enter_note(48);
+        let ctx = egui::Context::default();
+        let cmds = frame_commands(&mut app, &ctx, Vec::new(), true);
+
+        assert!(
+            has_command(&cmds, |c| matches!(
+                c,
+                egui::ViewportCommand::CancelClose
+            )),
+            "the close is cancelled"
+        );
+        assert!(
+            !has_command(&cmds, |c| matches!(c, egui::ViewportCommand::Close)),
+            "the window stays open"
+        );
+        assert!(!app.quit_requested);
+        let dialog = app.save_changes.as_ref().expect("the modal opened");
+        assert_eq!(dialog.pending, BlockedDiscard::Quit);
+        assert!(app.dirty);
+    }
+
+    #[test]
+    fn a_close_request_is_ignored_while_the_modal_is_open() {
+        let mut app = blank();
+        app.enter_note(48);
+        let ctx = egui::Context::default();
+        let first = frame_commands(&mut app, &ctx, Vec::new(), true);
+        assert!(has_command(&first, |c| matches!(
+            c,
+            egui::ViewportCommand::CancelClose
+        )));
+        assert!(app.save_changes.is_some());
+
+        // A close request while the modal is up is neither cancelled nor turned
+        // into a quit: the user still has to answer the modal.
+        let second = frame_commands(&mut app, &ctx, Vec::new(), true);
+        assert!(!has_command(&second, |c| matches!(
+            c,
+            egui::ViewportCommand::CancelClose
+        )));
+        assert!(!has_command(&second, |c| matches!(
+            c,
+            egui::ViewportCommand::Close
+        )));
+        assert!(!app.quit_requested);
+        let dialog = app.save_changes.as_ref().expect("the modal is still open");
+        assert_eq!(dialog.pending, BlockedDiscard::Quit);
+        assert!(app.dirty);
+
+        // Answering Don't Save sends the close on the next frame.
+        app.answer_save_changes(SaveAnswer::DontSave);
+        let third = frame_commands(&mut app, &ctx, Vec::new(), false);
+        assert!(has_command(&third, |c| matches!(
+            c,
+            egui::ViewportCommand::Close
+        )));
+        assert!(app.quit_requested);
+    }
+
+    #[test]
+    fn a_close_request_on_a_clean_song_proceeds() {
+        let mut app = blank();
+        let ctx = egui::Context::default();
+        let cmds = frame_commands(&mut app, &ctx, Vec::new(), true);
+        assert!(!has_command(&cmds, |c| matches!(
+            c,
+            egui::ViewportCommand::CancelClose
+        )));
+        assert!(has_command(&cmds, |c| matches!(
+            c,
+            egui::ViewportCommand::Close
+        )));
+        assert!(app.quit_requested);
+        assert!(app.save_changes.is_none());
+    }
+
+    #[test]
+    fn the_window_title_marks_unsaved_changes_with_an_asterisk() {
+        let dir = temp_dir("title_dirty");
+        let path = dir.join("song.olt");
+        let mut app = blank();
+        let ctx = egui::Context::default();
+
+        let cmds = frame_commands(&mut app, &ctx, Vec::new(), false);
+        assert!(has_title(&cmds, "olitracker"), "a clean song has no asterisk");
+
+        app.cursor = PatternCursor { row: 1, field: 0 };
+        app.enter_note(48);
+        let cmds = frame_commands(&mut app, &ctx, Vec::new(), false);
+        assert!(
+            has_title(&cmds, "olitracker *"),
+            "a dirty song gets the asterisk"
+        );
+
+        // An unchanged title is not sent again.
+        let cmds = frame_commands(&mut app, &ctx, Vec::new(), false);
+        assert!(!has_command(&cmds, |c| matches!(
+            c,
+            egui::ViewportCommand::Title(_)
+        )));
+
+        app.path = Some(path);
+        app.save();
+        let cmds = frame_commands(&mut app, &ctx, Vec::new(), false);
+        assert!(has_title(&cmds, "olitracker"), "saving removes the asterisk");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
