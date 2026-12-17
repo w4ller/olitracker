@@ -803,6 +803,37 @@
       starts (0, 0); focused text-field Enter does not start playback.
       `docs/UI_SPEC.md` transport shortcut updated.
 
+- [x] User default wavetables (startup disk discovery):
+      - `ui/src/default_wavetables.rs` (std-only, no `core` changes):
+        `discover_root` checks `OLITRACKER_WAVETABLES` (authoritative when set),
+        `./wavetables`, `ui/wavetables`, workspace `wavetables` (first existing).
+        `load(root)` accepts only `0-<max>` range folders (positive decimal, no
+        leading zeros), only `*.bin` (case-insensitive), exactly 256 raw bytes,
+        every byte `0..=<max>`, `height = max`. Deterministic order: max
+        ascending then stem ascending; duplicate stems become `stem@max` then
+        `-2`, `-3`, ... Missing/empty root is silent; invalid `.bin` files are
+        skipped with warnings (wrong size, out-of-range byte, unreadable).
+      - `main` calls `load_from_disk` and passes it to
+        `OliTrackerApp::with_default_wavetables`: appends the tables **after the
+        built-in `square`** in the startup preview song and in **File → New**
+        only. No auto-created instruments (`instrument 0` still `square`);
+        Open / Import .bin keep the saved song's wavetables; startup status shows
+        loaded count or first skipped file. `OliTrackerApp::default()` stays
+        disk-free (tests hermetic). Defaults are session state, not in undo.
+      - `0-31` folders load at height 31 and quantize down through the existing
+        `quantize_wavetable` (tested against `Target::Th3V03.profile()`); save/load
+        round-trips `sine@31` name + height 31; TH3 0x03/0x04/0x05 export and
+        re-import succeed with the `@` name (TH3 has no name table).
+      - Docs: `wavetables/0-21/README.md` (format spec, ordering, discovery,
+        example), `docs/UI_SPEC.md` "Default wavetables (startup)" section +
+        code layout, root README layout row. The `.bin` samples stay untracked.
+      - Gates: UI 154 -> 168 passed / 1 ignored (+14: 10 loader, 3 app, 1
+        headless list); core save 15 -> 16 (+1); workspace green excluding the
+        two external `songs_conformance` tests; build all-targets,
+        `gen_profiles.py --check --source vendor`, `tools/calibrate.py`,
+        `git diff --check` all OK.
+
+## In progress
 ## In progress
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
 - [ ] User smoke test of the UI audio preview (`cargo run -p olitracker-ui`).

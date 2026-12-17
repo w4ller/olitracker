@@ -345,6 +345,31 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   view — we offer both draw and an optional numeric Dec/Hex view. **FM and
   WaveTools are not in scope for now**: a wavetable is a plain point array.
 
+## Default wavetables (startup)
+
+- **Where:** discovered when the UI process starts, from the first existing
+  folder of: `$OLITRACKER_WAVETABLES` (authoritative when set), `./wavetables`,
+  `<repo>/ui/wavetables`, `<repo>/wavetables`. Format spec:
+  `wavetables/0-21/README.md`.
+- **Format:** range folders named `0-<max>` (positive decimal, no leading zeros)
+  contain `<name>.bin` files of exactly 256 raw bytes, each in `0..=<max>`;
+  `height` = `<max>`. Only `*.bin` files are read. Invalid files/folders are
+  skipped (non-range folders silently; invalid `.bin` files with a warning), and
+  a missing/empty root is silent.
+- **Behavior (session state, not saved in `.olt`):** the loader returns validated
+  `Wavetable`s ordered by range `<max>` ascending then stem ascending, with
+  duplicate stems disambiguated as `<stem>@<max>` (then `-2`, `-3`, ...).
+  `main` passes them to `OliTrackerApp::with_default_wavetables`, which appends
+  them **after the built-in `square`** in the startup preview song and in every
+  **File → New** song. No instruments are auto-created (`instrument 0` still
+  references `square`). **Open** and **Import .bin** never merge them in: an
+  opened/imported song keeps exactly the wavetables stored in it. The status bar
+  shows the loaded count or the first skipped file at startup; nothing is added
+  to the undo stack. Target limits are unchanged: `quantize_wavetable` rescales
+  a `0-31` table to the target's per-channel max on preview/export.
+- **Not copied from Furnace:** no wavetable browser, tags or per-chip packing;
+  a dropped-in 256-byte file is all that is needed.
+
 ## Sample editor
 
 - **Where:** `Sample` tab of the right editor panel (step 8g).
@@ -548,11 +573,16 @@ eframe; state + layout live in `app`, each panel/menu in `windows`:
 - `app.rs` — `OliTrackerApp` (song, list/editor selection, cell-level pattern
   selection + clipboard, placeholder undo stack, audio stream/error, window
   visibility, file browser + remembered directories, export folder, status,
+  startup `default_wavetables`/`default_wavetable_warnings`,
   `tabs`, `orders_top_row`, `pattern_top_row`) and `update`, which builds the fixed
   panel layout (top menu + transport, left column, right editor panel, central
   pattern, bottom status) and delegates to the modules below. Also holds the
   unchanged cpal playback helpers, the atomic `.olt` save and
   `browser_ui`/`apply_browser_choice` (what a chosen path means).
+- `default_wavetables.rs` — std-only startup loader for user default wavetables:
+  `discover_root`, `load` (pure over a folder; range-folder validation, 256-byte
+  and `0..=<max>` checks, deterministic ordering, `@max` disambiguation) and
+  `load_from_disk`; unit-tested with temp folders.
 - `fs_browse.rs` — pure, std-only file-browser helpers: `FileKind` / `Mode`,
   `list_dir` (filter + sort), hidden/extension rules, `parent`/`join`,
   `initial_dir`, `save_name`; unit-tested without egui (step 8h).

@@ -954,3 +954,29 @@ byte for byte; `git am` also works once the user's work-in-progress is committed
   order 2 with cursor row 5, Enter -> engine at (2, 5), Enter again stops, and
   Play -> (0, 0); a focused text-field test confirms Enter does not start
   playback. `docs/UI_SPEC.md` transport shortcut updated.
+
+## Default wavetables (done)
+
+- `ui/src/default_wavetables.rs` is the std-only startup loader. Discovery
+  (`discover_root`) picks the first existing of `$OLITRACKER_WAVETABLES`
+  (authoritative when set), `./wavetables`, `<repo>/ui/wavetables`,
+  `<repo>/wavetables`. `load(root)` reads only `0-<max>` range folders (positive
+  decimal max, no leading zeros), only `*.bin` files, requires exactly 256 bytes
+  with every byte `<= max`, and builds `Wavetable::new(stem, 256, max, points)`
+  so `height = max`. Order is max ascending then stem ascending; duplicate stems
+  become `stem@max`, then `-2`, `-3`, ... Missing/empty root is silent; invalid
+  files are skipped with warnings.
+- `main` passes `load_from_disk()` to `OliTrackerApp::with_default_wavetables`,
+  which appends the tables after the built-in `square` in the startup preview
+  song and in File → New. No auto instruments; instrument 0 stays `square`.
+  Open and Import .bin keep exactly the song's wavetables. Defaults and warnings
+  live on the app struct (session state, not saved/undo); startup status shows
+  the loaded count or first skipped file. `OliTrackerApp::default()` does no disk
+  I/O so headless tests stay hermetic.
+- Format spec: `wavetables/0-21/README.md`; `docs/UI_SPEC.md` has the startup
+  section and code-layout bullet. `0-31` files load at height 31 and are rescaled
+  by `quantize_wavetable`; `.olt` round-trips `sine@31` + height 31; TH3
+  0x03/0x04/0x05 export/re-import succeed (the format has no wavetable names).
+  Gates: UI 168 passed / 1 ignored (+14), core save 16 (+1), workspace green
+  excluding the two external songs-conformance tests; build all-targets,
+  `gen_profiles --check`, `calibrate.py`, `git diff --check` OK.
