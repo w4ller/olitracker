@@ -1,15 +1,17 @@
 //! Speed / transport bar (UI_SPEC "Speed / BPM + pattern length panel").
 //!
-//! This is the milestone-2 transport, moved into its own module **without
-//! changes**: export target picker, BPM, the "player ≈ BPM" diagnostic label,
-//! tempo mode (Legacy/Exact), global pattern length, Play/Stop, the "playing"
-//! indicator and the audio-error line.
+//! This is the milestone-2 transport, moved into its own module: export target
+//! picker, BPM, the "player ≈ BPM" diagnostic label, tempo mode
+//! (Legacy/Exact), global pattern length, Play / Play here / Play order / Stop,
+//! the "playing" indicator, the audio-error line and — on a second compact row
+//! of the same bar — the mutually exclusive **Enter play mode** radio group
+//! (which of the three play buttons the Enter shortcut runs when stopped).
 
 use eframe::egui;
 use olitracker_core::engine::Timing;
 use olitracker_core::song::{Target, TempoMode};
 
-use crate::app::OliTrackerApp;
+use crate::app::{EnterPlayMode, OliTrackerApp};
 
 /// Render the transport bar. Called from the top panel in [`crate::app`].
 pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
@@ -118,6 +120,35 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         if app.playing {
             ui.colored_label(egui::Color32::LIGHT_GREEN, "playing");
         }
+    });
+
+    // Enter play mode: which of the three play buttons the Enter shortcut runs
+    // when the transport is stopped (while playing, Enter still stops). One
+    // enum field behind `radio_value`, so the three radios are mutually
+    // exclusive and exactly one is always selected (default: Play here, the
+    // old Enter behaviour). Its own compact row inside the transport bar: the
+    // transport row above already fills the default 1024-px window width, so
+    // inline radios would clip. The buttons keep their direct actions and never
+    // change the selection.
+    ui.horizontal(|ui| {
+        ui.label("Enter plays:").on_hover_text(
+            "Action the Enter key runs when the transport is stopped. \
+             While playing, Enter still stops (same as Stop).",
+        );
+        ui.radio_value(&mut app.enter_play_mode, EnterPlayMode::Play, "Play")
+            .on_hover_text(
+                "Enter does the Play button: start from the song start (order 00, row 0).",
+            );
+        ui.radio_value(&mut app.enter_play_mode, EnterPlayMode::Here, "Play here")
+            .on_hover_text(
+                "Enter does the Play here button: start from the pattern cursor \
+                 (shown order + cursor row).",
+            );
+        ui.radio_value(&mut app.enter_play_mode, EnterPlayMode::Order, "Play order")
+            .on_hover_text(
+                "Enter does the Play order button: start from the first row of the \
+                 order shown in the pattern window.",
+            );
     });
 
     if let Some(err) = &app.audio_error {

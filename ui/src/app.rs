@@ -510,6 +510,26 @@ pub(crate) enum SaveAnswer {
     Cancel,
 }
 
+/// Which transport action the Enter shortcut runs when the transport is
+/// stopped, chosen by the radio group in the transport bar.
+///
+/// The three variants map 1:1 onto the three transport buttons and each runs
+/// that button's own function ([`OliTrackerApp::play_enter_mode`]); the radio
+/// group is one field, so exactly one variant is always selected. Session state
+/// only: never saved in the `.olt` file. Clicking a transport button always
+/// runs that button's action and never changes the selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnterPlayMode {
+    /// Enter does the **Play** button: start from the song start (order 00, row 0).
+    Play,
+    /// Enter does the **Play here** button: start from the pattern cursor
+    /// (shown order + cursor row). The default, so Enter keeps its old behaviour.
+    Here,
+    /// Enter does the **Play order** button: start from the first row of the
+    /// order shown in the pattern window.
+    Order,
+}
+
 /// The application. Field visibility is crate-internal so the `windows` modules
 /// can read/write state directly.
 pub struct OliTrackerApp {
@@ -536,6 +556,12 @@ pub struct OliTrackerApp {
     pub held_keys: Vec<(egui::Key, u8, usize, Option<usize>)>,
     /// Last audio error, surfaced in the transport bar.
     pub audio_error: Option<String>,
+    /// Which transport action the Enter shortcut runs when stopped (the radio
+    /// group in the transport bar; [`EnterPlayMode::Here`] by default, so Enter
+    /// keeps starting at the pattern cursor). Session state only: never saved
+    /// in `.olt`, never part of the song or the undo stack. While playing,
+    /// Enter still stops the transport.
+    pub enter_play_mode: EnterPlayMode,
     /// Per-channel audio mute (`true` = silent), toggled by the speaker buttons in
     /// the pattern grid header.
     ///
@@ -692,6 +718,7 @@ impl Default for OliTrackerApp {
             playing: false,
             held_keys: Vec::new(),
             audio_error: None,
+            enter_play_mode: EnterPlayMode::Here,
             mute: [false; 3],
             windows: WindowVisibility::default(),
             browser: None,
@@ -2264,13 +2291,14 @@ impl OliTrackerApp {
     // --- Audio (unchanged from milestone 2) -------------------------------
 
     /// Play from the very start of the song (order 0, row 0). Same as the Play
-    /// button; the Enter shortcut uses [`Self::play_from_cursor`] instead.
+    /// button; the Enter shortcut runs it when [`EnterPlayMode::Play`] is
+    /// selected (see [`Self::play_enter_mode`]).
     pub fn start_playback(&mut self) {
         self.start_playback_at(0, 0);
     }
 
     /// Play from the pattern cursor: the shown order and the cursor row. Same as
-    /// the Play here button and the Enter toggle when stopped.
+    /// the Play here button and — by default — the Enter toggle when stopped.
     pub fn play_from_cursor(&mut self) {
         let row = self.cursor.row;
         self.start_playback_at(self.current_order, row);
@@ -2279,6 +2307,18 @@ impl OliTrackerApp {
     /// Play from the first row of the order shown in the pattern window.
     pub fn play_from_order_start(&mut self) {
         self.start_playback_at(self.current_order, 0);
+    }
+
+    /// Run the transport action chosen for the Enter shortcut
+    /// ([`Self::enter_play_mode`]): the same function each transport button
+    /// calls, so Enter and the buttons never diverge. The caller handles the
+    /// "already playing ⇒ stop" toggle.
+    pub fn play_enter_mode(&mut self) {
+        match self.enter_play_mode {
+            EnterPlayMode::Play => self.start_playback(),
+            EnterPlayMode::Here => self.play_from_cursor(),
+            EnterPlayMode::Order => self.play_from_order_start(),
+        }
     }
 
     /// Snapshot the song into an `Arc` and (re)start playback at
@@ -2969,16 +3009,24 @@ impl OliTrackerApp {
         }
 
         // Transport keys, skipped while a text field has focus or a dialog is
-        // open. Enter is a TOGGLE: it starts playback like Play here (shown order
-        // + pattern cursor row) when stopped, and stops (same as Stop) when
-        // playing. It is consumed so it does not also click a keyboard-focused
-        // button. Esc is intentionally left unassigned.
-        if !ctx.wants_keyboard_input() && self.browser.is_none() {
+        // open (the file browser, the "save changes?" modal and the yes/no
+        // confirmation all own the keyboard, so Enter answers the dialog and
+        // never starts playback behind it). Enter is a TOGGLE: when stopped it
+        // runs the action chosen in the transport bar's radio group
+        // (`enter_play_mode`: Play / Play here / Play order, default Play here),
+        // and when playing it stops (same as Stop). It is consumed so it does
+        // not also click a keyboard-focused button. Esc is intentionally left
+        // unassigned.
+        if !ctx.wants_keyboard_input()
+            && self.browser.is_none()
+            && self.save_changes.is_none()
+            && self.confirm.is_none()
+        {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
                 if self.playing {
                     self.stop_playback();
                 } else {
-                    self.play_from_cursor();
+                    self.play_enter_mode();
                 }
             }
             // Space toggles Edit mode. Consumed so it never activates a focused
@@ -4872,6 +4920,146 @@ mod tests {
 
         press_frame(&mut app, &ctx, egui::Key::Enter);
         assert!(!app.playing, "the focused text field keeps Enter");
+    }
+
+    #[test]
+    fn the_enter_play_mode_is_exclusive_and_defaults_to_play_here() {
+        let mut app = blank();
+        assert_eq!(
+            app.enter_play_mode,
+            EnterPlayMode::Here,
+            "the default keeps Enter = Play here"
+        );
+
+        // One enum field behind the radio group: exactly one variant is ever
+        // selected, and selecting one always replaces the previous one.
+        let all = [EnterPlayMode::Play, EnterPlayMode::Here, EnterPlayMode::Order];
+        for mode in all {
+            app.enter_play_mode = mode;
+            let selected = all.iter().filter(|m| **m == app.enter_play_mode).count();
+            assert_eq!(selected, 1, "{mode:?}: exactly one radio is selected");
+        }
+
+        // Clicking a transport button runs that button's own action and never
+        // moves the radio selection.
+        let mut app = blank();
+        app.song.orders = vec![[0, 0, 0]; 3];
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio(&app.song));
+        app.enter_play_mode = EnterPlayMode::Order;
+        app.start_playback();
+        app.play_from_cursor();
+        app.play_from_order_start();
+        assert_eq!(
+            app.enter_play_mode,
+            EnterPlayMode::Order,
+            "the buttons never change the Enter selection"
+        );
+        assert!(app.playing);
+        app.stop_playback();
+
+        // A full frame with the transport bar drawn (radio group included)
+        // leaves the selection alone.
+        app.windows.speed = true;
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.enter_play_mode, EnterPlayMode::Order);
+    }
+
+    #[test]
+    fn enter_runs_the_selected_play_mode_matching_its_button() {
+        let ctx = egui::Context::default();
+        for mode in [EnterPlayMode::Play, EnterPlayMode::Here, EnterPlayMode::Order] {
+            // Shown order 2, cursor row 5: the three modes differ.
+            let expected = match mode {
+                EnterPlayMode::Play => (0, 0),
+                EnterPlayMode::Here => (2, 5),
+                EnterPlayMode::Order => (2, 0),
+            };
+            let mut app = blank();
+            app.song.orders = vec![[0, 0, 0]; 3];
+            app.host_rate = 48_000;
+            app.audio = Some(fake_audio(&app.song));
+            app.select_order(2);
+            app.cursor.row = 5;
+            app.enter_play_mode = mode;
+            run_frame(&mut app, &ctx, vec![]);
+
+            press_frame(&mut app, &ctx, egui::Key::Enter);
+            assert!(app.playing, "{mode:?}: Enter starts playback when stopped");
+            assert_eq!(
+                engine_start_position(&app),
+                expected,
+                "{mode:?}: Enter starts at the selected mode's position"
+            );
+
+            // Enter while playing keeps its old toggle semantics: it stops.
+            press_frame(&mut app, &ctx, egui::Key::Enter);
+            assert!(!app.playing, "{mode:?}: Enter while playing still stops");
+
+            // The matching transport button (its own method, via the same
+            // engine-start helper) starts at exactly the same position.
+            match mode {
+                EnterPlayMode::Play => app.start_playback(),
+                EnterPlayMode::Here => app.play_from_cursor(),
+                EnterPlayMode::Order => app.play_from_order_start(),
+            }
+            assert!(app.playing, "{mode:?}: the button starts playback");
+            assert_eq!(
+                engine_start_position(&app),
+                expected,
+                "{mode:?}: Enter and the button share one code path"
+            );
+            app.stop_playback();
+        }
+    }
+
+    #[test]
+    fn enter_does_not_start_playback_while_a_dialog_owns_the_keyboard() {
+        let ctx = egui::Context::default();
+
+        // The "save changes?" modal: Enter answers the dialog, it must not start
+        // playback behind it.
+        let mut app = blank();
+        app.song.orders = vec![[0, 0, 0]; 3];
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio(&app.song));
+        app.select_order(2);
+        app.cursor.row = 5;
+        app.enter_note(48);
+        app.request_discard(BlockedDiscard::Quit);
+        assert!(app.save_changes.is_some(), "the modal is open");
+        run_frame(&mut app, &ctx, vec![]);
+        press_frame(&mut app, &ctx, egui::Key::Enter);
+        assert!(!app.playing, "the save-changes modal keeps Enter");
+        assert!(app.save_changes.is_some(), "and the modal stays open");
+
+        // The yes/no confirmation dialog.
+        let mut app = blank();
+        app.song.orders = vec![[0, 0, 0]; 3];
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio(&app.song));
+        app.confirm = Some(ConfirmDialog {
+            title: "Delete".into(),
+            message: "Delete?".into(),
+            action: ConfirmAction::SetEffectColumns(1),
+        });
+        run_frame(&mut app, &ctx, vec![]);
+        press_frame(&mut app, &ctx, egui::Key::Enter);
+        assert!(!app.playing, "the confirmation dialog keeps Enter");
+        assert!(app.confirm.is_some(), "and the dialog stays open");
+
+        // The file browser (Open / Save As flow): Enter confirms the browser.
+        let mut app = blank();
+        app.song.orders = vec![[0, 0, 0]; 3];
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio(&app.song));
+        app.request_discard(BlockedDiscard::Open); // clean song: opens at once
+        assert!(app.browser.is_some(), "the Open browser is open");
+        run_frame(&mut app, &ctx, vec![]);
+        press_frame(&mut app, &ctx, egui::Key::Enter);
+        assert!(!app.playing, "the file browser keeps Enter");
+        assert!(app.browser.is_some(), "and the browser stays open");
     }
 
     #[test]
