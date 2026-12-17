@@ -833,7 +833,42 @@
         `gen_profiles.py --check --source vendor`, `tools/calibrate.py`,
         `git diff --check` all OK.
 
-## In progress
+- [x] Unsaved-changes guard ("save changes?" modal) — **UI/session state only**
+      (no `.olt`, TH3, timing, player or export change; no new dependency).
+      - **Dirty flag** `OliTrackerApp::dirty`: set by `push_undo` (every edit
+        snapshots the song first, and an audit confirmed every `self.song`
+        mutation in `app.rs`/`windows/` is guarded that way or explicitly
+        sets/clears the flag) and by `undo_edit`/`redo_edit`; cleared by a
+        successful `write_song`, `open_song`, `import_bin` and `new_song`. The
+        untouched startup song is clean.
+      - **Discarding actions** (`BlockedDiscard::{New, Open, Import, Quit}`,
+        `SaveAnswer::{Save, DontSave, Cancel}`, `SaveChangesDialog`): File → New
+        / Open `.olt`… / Import `.bin`… / Quit and the window close all route
+        through `request_discard`: clean ⇒ runs at once; dirty ⇒ opens the
+        modal (`save_changes_ui`, an egui 0.27 `Window` with `.open()`, × =
+        Cancel) and the action waits. Dialog text names the song
+        (`song_title`: file name, else `song.name`, else `untitled`).
+      - **Answers** via `answer_save_changes`: Cancel aborts; Don't Save runs the
+        action; Save writes the existing path (or opens Save As with the action
+        remembered in `save_for_pending` and run only after a successful write).
+        A failed write or a cancelled/failed Save As aborts the action and
+        keeps `dirty`. Playback stops only in `perform_discard`, never on open.
+      - **Window close (X / Alt+F4):** dirty ⇒ `ViewportCommand::CancelClose` +
+        modal for `Quit`; ignored while the modal or its Save As is already
+        open; clean ⇒ `ViewportCommand::Close`. Window title is
+        `"olitracker *"` while dirty, `"olitracker"` when clean, sent only when
+        it changes (`viewport_title`).
+      - 17 new tests in `ui/src/app.rs`: dirty lifecycle (startup clean, edit,
+        save, undo/redo, new/open/import); `request_discard` clean vs dirty;
+        Cancel / Don't Save for all four actions; Save existing path; Save
+        without path → Save As Enter frame completes the pending action; failed
+        write; Escape-cancelled Save As; close request dirty / already open /
+        clean; title asterisk + dedup. `answer_save_changes` is exercised so the
+        dead-code warning is gone.
+      - Gates: UI 168 -> 185 passed / 1 ignored, build warning-free;
+        `docs/UI_SPEC.md` gained the "Unsaved-changes guard" section + menu and
+        code-layout notes.
+
 ## In progress
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
 - [ ] User smoke test of the UI audio preview (`cargo run -p olitracker-ui`).
@@ -850,6 +885,12 @@
       (which stamps volume 15), move to `vl`, and press `0-9 A-F` — the value must
       change on every keystroke (a volume key *sets* the nibble; `0` is a real
       volume).
+- [ ] User smoke test of the **unsaved-changes guard**: edit a pattern (the
+      window title shows `olitracker *`), then File → New / Open / Import `.bin` /
+      Quit and the window X each open the "Save changes?" modal; Cancel keeps the
+      song, Don't Save proceeds, Save writes then proceeds (Save As when the song
+      has no path yet), and cancelling Save As aborts the action. With a clean
+      song the same actions run immediately.
 
 ## Backlog
 

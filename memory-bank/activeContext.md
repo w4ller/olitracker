@@ -980,3 +980,45 @@ byte for byte; `git am` also works once the user's work-in-progress is committed
   Gates: UI 168 passed / 1 ignored (+14), core save 16 (+1), workspace green
   excluding the two external songs-conformance tests; build all-targets,
   `gen_profiles --check`, `calibrate.py`, `git diff --check` OK.
+
+## Unsaved-changes guard (done)
+
+- Code lives in `ui/src/app.rs`; `ui/src/windows/menu.rs` routes File → New /
+  Open `.olt`… / Import `.bin`… / Quit through `app.request_discard`. UI/session
+  state only: no `.olt`/TH3/timing/player/export change, no new dependency.
+- New state on `OliTrackerApp`: `dirty: bool`,
+  `save_changes: Option<SaveChangesDialog>` (`{ pending: BlockedDiscard, title:
+  String }`), `save_for_pending: Option<BlockedDiscard>`, `viewport_title:
+  Option<String>`. Enums `BlockedDiscard::{New, Open, Import, Quit}` and
+  `SaveAnswer::{Save, DontSave, Cancel}` (crate-visible).
+- Dirty lifecycle: `push_undo` sets `dirty = true`; an audit confirmed every
+  `self.song` mutation in `app.rs`/`windows/` is either preceded by `push_undo`
+  or explicitly sets/clears the flag. `undo_edit`/`redo_edit` set it;
+  `new_song`, the Ok branch of `write_song`, `open_song` and `import_bin` clear
+  it. The untouched startup song (and a blank `Song::new`) is clean.
+- Flow: `request_discard(pending)` runs `perform_discard` at once when clean;
+  when dirty it opens the modal (`save_changes_ui` — egui 0.27 has no
+  `egui::Modal`, so an `egui::Window` with `.open(&mut open)`, × = Cancel).
+  `answer_save_changes(SaveAnswer)` is the answer entry point. Save → existing
+  path: `write_song` then `perform_discard`; no path: `save_for_pending =
+  Some(pending)` + `save_as_dialog()`, and `browser_ui` runs `perform_discard`
+  only after `apply_browser_choice` succeeds (Outcome::Cancel or Err drops the
+  pending, leaving `dirty`). Don't Save → `perform_discard`; Cancel → nothing.
+  Playback stops only in `perform_discard` (New/Open/Import).
+- `frame()` end: window close (`ctx.input(|i| i.viewport().close_requested())`)
+  is intercepted when `save_changes.is_none() && save_for_pending.is_none()` —
+  dirty ⇒ `ViewportCommand::CancelClose` + `request_discard(Quit)` (ignored
+  while the modal/Save As is already open), clean ⇒ `quit_requested = true`
+  (`ViewportCommand::Close`). Title sync `"olitracker *"` / `"olitracker"` via
+  `ViewportCommand::Title`, sent only on change (`ViewportCommand::Title` has no
+  other caller). Dialog text uses `song_title()` = file name, else `song.name`,
+  else `untitled`.
+- Tests: +17 in `ui/src/app.rs` (UI 168 → 185 passed / 0 failed / 1 ignored),
+  build warning-free (the temporary `answer_save_changes` dead-code warning is
+  gone). Real-frame tests use a `frame_commands` helper: `RawInput` with
+  `ViewportEvent::Close` on ROOT, reading
+  `FullOutput.viewport_output[ROOT].commands` for `Title`/`CancelClose`/`Close`;
+  a Save-As completion runs a real frame with Enter, an Escape frame covers the
+  cancellation.
+- Docs: `docs/UI_SPEC.md` gained the "Unsaved-changes guard" section + Top menu
+  and code-layout notes; memory-bank `progress.md` entry + smoke-test item.

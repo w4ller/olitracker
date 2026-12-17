@@ -161,7 +161,10 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
 - **Actions:**
   - *File:* New, Open `.olt`, Import `.bin`…, Save, Save As, Import WAV… (Open /
     Save As / both imports all go through the internal **file browser**, see
-    below), Export (opens the Export popup), Quit.
+    below), Export (opens the Export popup), Quit. New / Open `.olt` /
+    Import `.bin`… / Quit are **discarding actions**: with unsaved changes they
+    are first gated by the "save changes?" modal (see below); with a clean song
+    they run immediately.
   - *Edit:* Undo, Redo, Cut/Copy/Paste (cell and block), Select All.
   - *Settings:* shortcuts, theme, font, audio device, row highlight (added last,
     decision 15).
@@ -565,6 +568,40 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
 - **Not copied from Furnace:** no native/portal file dialogs, no file previews,
   no recent-files list and no multi-select.
 
+## Unsaved-changes guard ("save changes?" modal)
+
+- **Where:** one modal `egui::Window` drawn by `OliTrackerApp::save_changes_ui`
+  (egui 0.27 has no `egui::Modal`, so it is a non-collapsible, non-resizable
+  `Window`; its × button counts as Cancel).
+- **Purpose:** never discard unsaved work silently. A discarding action
+  (`BlockedDiscard::New`, `Open`, `Import`, `Quit`) goes through
+  `request_discard`; with `dirty == false` it runs at once, with `dirty == true`
+  it opens the modal and the action waits.
+- **Dirty flag:** `OliTrackerApp::dirty` is set by `push_undo` (every edit
+  snapshots the song first) and by `undo_edit`/`redo_edit`; it is cleared by a
+  successful `write_song` (File → Save / Save As), `open_song`, `import_bin` and
+  `new_song`. The untouched startup song is clean. It is session state only:
+  never in the `.olt`, never undoable.
+- **Window close (X / Alt+F4):** treated like File → Quit. On a dirty song the
+  close is cancelled with `ViewportCommand::CancelClose` and the modal opens for
+  `Quit`; it runs once the user answers. While the modal (or a Save As opened on
+  its behalf) is already open, further close requests are ignored (neither
+  cancelled again nor acted on). A clean song closes at once
+  (`ViewportCommand::Close`).
+- **Answers:** **Save** runs the normal save flow — the existing path when there
+  is one, else Save As (the browser opens in Save mode and the blocked action is
+  remembered in `save_for_pending` and runs only after the write succeeds);
+  **Don't Save** runs the blocked action; **Cancel** (or the × button) aborts it.
+  A failed write or a cancelled/failed Save As also aborts the original action
+  and leaves `dirty` set. Playback is stopped only when the song is actually
+  replaced, never just because the modal opened.
+- **Dialog text:** `Save changes to “<title>” before <action>?` where the title
+  is the current file name, else the song's own name, else `untitled`.
+- **Window title:** `"olitracker *"` while dirty, `"olitracker"` when clean
+  (`ViewportCommand::Title` is sent only when the string changes).
+- **Not copied from Furnace:** no auto-save/backup files and no "save on exit"
+  prompt — the three explicit answers only.
+
 ## Code layout (ui)
 
 The eframe frontend is split into modules (step 8a). `ui/src/main.rs` only starts
@@ -574,11 +611,15 @@ eframe; state + layout live in `app`, each panel/menu in `windows`:
   selection + clipboard, placeholder undo stack, audio stream/error, window
   visibility, file browser + remembered directories, export folder, status,
   startup `default_wavetables`/`default_wavetable_warnings`,
-  `tabs`, `orders_top_row`, `pattern_top_row`) and `update`, which builds the fixed
-  panel layout (top menu + transport, left column, right editor panel, central
-  pattern, bottom status) and delegates to the modules below. Also holds the
-  unchanged cpal playback helpers, the atomic `.olt` save and
-  `browser_ui`/`apply_browser_choice` (what a chosen path means).
+  `tabs`, `orders_top_row`, `pattern_top_row`, and the unsaved-changes state
+  `dirty`/`save_changes`/`save_for_pending`/`viewport_title` with
+  `BlockedDiscard`/`SaveAnswer`) and `update` (delegating to `frame`), which
+  builds the fixed panel layout (top menu + transport, left column, right editor
+  panel, central pattern, bottom status), draws the save-changes modal
+  (`request_discard`/`answer_save_changes`/`save_changes_ui`) and delegates to
+  the modules below. Also holds the unchanged cpal playback helpers, the atomic
+  `.olt` save, `browser_ui`/`apply_browser_choice` (what a chosen path means)
+  and the window-close interception + dirty title sync at the end of `frame`.
 - `default_wavetables.rs` — std-only startup loader for user default wavetables:
   `discover_root`, `load` (pure over a folder; range-folder validation, 256-byte
   and `0..=<max>` checks, deterministic ordering, `@max` disambiguation) and
@@ -644,5 +685,7 @@ path text fields with one reusable internal **file browser** (open / save /
 choose folder, extension filters, hidden-file toggle, remembered directory per
 kind, overwrite confirmation — still no new dependency); it chooses paths only,
 so `.olt` content, the TH3 layouts and the exported `.bin` bytes are unchanged
-(the export folder is UI state).
+(the export folder is UI state). The unsaved-changes guard adds the `dirty` flag,
+the "save changes?" modal and the window-close interception / dirty title sync
+in `frame` (see the section above); no `.olt`, TH3, timing or player change.
 
