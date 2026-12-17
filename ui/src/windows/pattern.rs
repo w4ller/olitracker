@@ -3,8 +3,9 @@
 //! The grid shows one order (all channels) of the song. Each cell has a note,
 //! instrument, volume and effect fields; columns the current [`TargetProfile`]
 //! does not support are greyed but never hidden or cleared. The keyboard is
-//! primary: arrows move (Left/Right across fields, Shift+Left/Right across
-//! channels), piano-style keys enter notes **on the note column only**, hex digits
+//! primary: arrows move (Left/Right across sub-column fields; Shift+arrows
+//! extend a cell-level rectangular selection), piano-style keys enter notes
+//! **on the note column only**, hex digits
 //! enter instrument/volume/effect fields (shared keys `C`, `D`, `E`, `B`, `2`, `3`,
 //! `5`, `6`, `7` are digits there and never play — see [`key_target`]; instrument and
 //! effect fields are bytes that shift per keystroke, the volume field is one nibble
@@ -16,7 +17,7 @@
 use eframe::egui;
 use olitracker_core::song::NOTE_PAUSE;
 
-use super::pattern_geometry::{GridGeometry, GridLayout, CELL_PAD_L};
+use super::pattern_geometry::{GridGeometry, GridLayout, CELL_PAD_L, HEADER_ROWS};
 use super::{hex_digit, note_semitone, take_hex_if, take_key, take_key_mod, take_note, take_text};
 use crate::app::{AuditionSource, EditFocus, FieldKind, OliTrackerApp};
 
@@ -75,8 +76,6 @@ pub fn key_target(column: FieldKind, key: egui::Key, edit_mode: bool) -> KeyTarg
 const CURSOR_BG: egui::Color32 = egui::Color32::from_rgb(52, 82, 132);
 /// Background of a cell block selection.
 const SEL_BG: egui::Color32 = egui::Color32::from_rgb(56, 58, 92);
-/// Background of the single cursor cell's other fields.
-const SEL_CELL_BG: egui::Color32 = egui::Color32::from_rgb(40, 44, 60);
 /// Background of the playing row (when it is not selected).
 const PLAY_BG: egui::Color32 = egui::Color32::from_rgb(28, 66, 38);
 /// Subtle banding applied to every beat row (`rows_per_beat`).
@@ -247,6 +246,10 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
     } else if take_key(ctx, egui::Key::Tab) {
         app.try_enter_off();
     }
+    // Escape drops the cell selection without moving the cursor.
+    if take_key(ctx, egui::Key::Escape) {
+        app.clear_selection();
+    }
     if take_key(ctx, egui::Key::ArrowUp) {
         app.move_row(-1, shift);
     }
@@ -255,10 +258,10 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
     }
     if shift {
         if take_key(ctx, egui::Key::ArrowLeft) {
-            app.move_channel(-1, true);
+            app.extend_selection(0, -1);
         }
         if take_key(ctx, egui::Key::ArrowRight) {
-            app.move_channel(1, true);
+            app.extend_selection(0, 1);
         }
     } else {
         if take_key(ctx, egui::Key::ArrowLeft) {
@@ -536,8 +539,8 @@ fn paint_rows(app: &OliTrackerApp, ui: &egui::Ui, layout: &GridLayout, rows: usi
     let text_color = ui.style().visuals.text_color();
     let weak = ui.style().visuals.weak_text_color();
     let rpb = app.song.rows_per_beat.max(1) as usize;
-    let ((sel_r0, sel_r1), (sel_c0, sel_c1)) = app.selection_bounds();
-    let has_block = sel_r0 != sel_r1 || sel_c0 != sel_c1;
+    let selection = app.selection_bounds();
+    let has_block = app.has_block_selection();
     let playing_row = app
         .playing_position()
         .filter(|(order, _)| *order == app.current_order)
@@ -556,19 +559,29 @@ fn paint_rows(app: &OliTrackerApp, ui: &egui::Ui, layout: &GridLayout, rows: usi
             painter.rect_filled(layout.row_band(row), 0.0, bg);
         }
     }
-    // 2. Selection: whole channel blocks from the anchor row to the cursor row.
-    let last_row = rows.saturating_sub(1);
-    let sel_top = layout.row_band(sel_r0.min(last_row)).top();
-    let sel_bottom = layout.row_band(sel_r1.min(last_row)).bottom();
-    let last_ch = geom.channels.saturating_sub(1);
-    let sel_background = if has_block { SEL_BG } else { SEL_CELL_BG };
-    for ch in sel_c0..=sel_c1.min(last_ch) {
-        let block = layout.channel_block(ch, rows);
-        let rect = egui::Rect::from_min_max(
-            egui::pos2(block.left(), sel_top),
-            egui::pos2(block.right(), sel_bottom),
-        );
-        painter.rect_filled(rect, 0.0, sel_background);
+    // 2. Selection: only the selected sub-column cells. Each channel contributes
+    // at most one horizontal run per selected row (the rectangle is contiguous
+    // in global field space), and the inter-channel gap stays unhighlighted.
+    if has_block && geom.channels > 0 {
+        let fpc = geom.fields_per_channel();
+        let last_row = rows.saturating_sub(1);
+        let last_field = geom.channels * fpc - 1;
+        let row0 = selection.row0.min(last_row);
+        let row1 = selection.row1.min(last_row);
+        let field0 = selection.field0.min(last_field);
+        let field1 = selection.field1.min(last_field);
+        for row in row0..=row1 {
+            for ch in 0..geom.channels {
+                let base = ch * fpc;
+                let start = field0.max(base);
+                let end = field1.min(base + fpc - 1);
+                if start <= end {
+                    let first = layout.cell(row, ch, start - base);
+                    let last = layout.cell(row, ch, end - base);
+                    painter.rect_filled(first.union(last), 0.0, SEL_BG);
+                }
+            }
+        }
     }
     // 3. Cursor cell last, so it wins over the selection and the row bands.
     let cursor_cell = layout.cell(app.cursor.row, app.cursor_channel(), app.cursor_local());
@@ -665,12 +678,42 @@ fn handle_grid_pointer(app: &mut OliTrackerApp, ui: &mut egui::Ui, layout: &Grid
     app.set_cursor(cell.row, cell.field_index(fpc), extend);
 }
 
+/// Vertical scroll position (in **scroll rows**: the first [`HEADER_ROWS`] rows
+/// are the grid headers, so data row `r` sits at `HEADER_ROWS + r`) that brings
+/// the playing `target` row into view, or `None` when it is already visible.
+///
+/// Follow is **page-style**: as soon as the playing row leaves the window (above
+/// the top or past the last visible row) the view jumps so the playing row is the
+/// first visible row. The result is clamped to the last full window so the view
+/// never scrolls past the last pattern row, and row `0` returns to the true top
+/// (headers visible) so a looped pattern starts from the top again. Pure, so the
+/// follow behaviour is testable without a window.
+pub fn follow_offset(top: usize, visible: usize, target: usize, total: usize) -> Option<usize> {
+    let visible = visible.max(1);
+    let total = total.max(1);
+    let target = target.min(total - 1);
+    let slot = HEADER_ROWS + target;
+    if slot >= top && slot < top + visible {
+        return None;
+    }
+    // Scrolling up to row 0 returns to the very top (the headers come back);
+    // any other leaving row becomes the first visible row of the new page.
+    let want = if target == 0 && slot < top { 0 } else { slot };
+    let max_top = (HEADER_ROWS + total).saturating_sub(visible);
+    Some(want.min(max_top))
+}
+
 /// Draw the scrollable pattern grid and handle mouse clicks (setting the cursor).
 ///
 /// The grid is **one fixed-size allocation** laid out by [`GridGeometry`]: every
 /// column has a constant width and every channel block the same width and pitch, so
 /// the two header rows and the data rows share their x positions and an empty cell
 /// (`...`, `..`) occupies exactly the same box as a filled one.
+///
+/// While playing, the highlighted playing row is kept visible by
+/// [`follow_offset`]: a user wheel-scroll is left alone until the playing row
+/// leaves the viewport, then follow snaps it back. Stopped, the view stays where
+/// the user left it.
 fn pattern_grid(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
     let rows = app.song.pattern_length.max(1);
     let geom = GridGeometry::new(
@@ -679,17 +722,38 @@ fn pattern_grid(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         ui.text_style_height(&egui::TextStyle::Monospace),
     );
     let total = GridLayout::new(geom, egui::Pos2::ZERO).bounds(rows).size();
-    egui::ScrollArea::both()
+    let row_h = geom.row_h;
+    let visible = ((ui.available_height() / row_h).floor() as usize).max(1);
+    // Only follow a playing row that is highlighted in this view (the shown
+    // order is the playing one); with order follow off and another order shown
+    // there is nothing to keep on screen.
+    let playing_row = app
+        .playing_position()
+        .filter(|(order, _)| *order == app.current_order)
+        .map(|(_, row)| row)
+        .filter(|row| *row < rows);
+    let followed_top =
+        playing_row.and_then(|row| follow_offset(app.pattern_top_row, visible, row, rows));
+
+    let mut area = egui::ScrollArea::both()
         .id_source("pattern_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-            let (rect, _) = ui.allocate_exact_size(total, egui::Sense::hover());
-            let layout = GridLayout::new(geom, rect.min);
-            paint_headers(app, ui, &layout);
-            paint_rows(app, ui, &layout, rows);
-            handle_grid_pointer(app, ui, &layout, rows);
-        });
+        .auto_shrink([false, false]);
+    if let Some(top) = followed_top {
+        area = area.vertical_scroll_offset(top as f32 * row_h);
+    }
+    let out = area.show(ui, |ui| {
+        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+        let (rect, _) = ui.allocate_exact_size(total, egui::Sense::hover());
+        let layout = GridLayout::new(geom, rect.min);
+        paint_headers(app, ui, &layout);
+        paint_rows(app, ui, &layout, rows);
+        handle_grid_pointer(app, ui, &layout, rows);
+    });
+    // Remember the actual scroll position (in scroll rows) for the next follow
+    // decision, so a manual scroll is preserved while the playing row is visible.
+    if row_h > 0.0 {
+        app.pattern_top_row = (out.state.offset.y / row_h).round().max(0.0) as usize;
+    }
 }
 
 
@@ -697,7 +761,8 @@ fn pattern_grid(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::windows::pattern_geometry::{ICON_SLOT_W, SPEAKER_SIZE};
+    use crate::app::{PatternCursor, SelectionBounds};
+    use crate::windows::pattern_geometry::{ICON_SLOT_W, INST_W, NOTE_W, SPEAKER_SIZE};
     use olitracker_core::song::{Song, Target};
 
     /// A blank song with the pattern grid owning the keyboard.
@@ -714,18 +779,25 @@ mod tests {
 
     /// Press `key` once, then run the pattern keyboard handler on that frame.
     fn press(app: &mut OliTrackerApp, key: egui::Key) {
+        press_mod(app, key, egui::Modifiers::default());
+    }
+
+    /// Press `key` with `modifiers` once, then run the pattern keyboard handler
+    /// on that frame.
+    fn press_mod(app: &mut OliTrackerApp, key: egui::Key, modifiers: egui::Modifiers) {
         let ctx = egui::Context::default();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(800.0, 600.0),
             )),
+            modifiers,
             events: vec![egui::Event::Key {
                 key,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
-                modifiers: egui::Modifiers::default(),
+                modifiers,
             }],
             ..Default::default()
         };
@@ -1175,5 +1247,311 @@ mod tests {
             assert_eq!(xs_of(&muted, "..."), xs_of(&texts, "..."));
             assert_eq!(xs_of(&muted, ".."), xs_of(&texts, ".."));
         }
+    }
+
+    // --- Playback follow: the playing row stays in the viewport ------------
+
+    #[test]
+    fn a_visible_playing_row_is_left_alone() {
+        // Top of the pattern, 8 scroll rows tall: slots 0..8 show the two header
+        // rows (slots 0 and 1) and data rows 0..5 (slots 2..7). Row 5 needs no
+        // scroll; row 6 is the first one past the window.
+        assert_eq!(follow_offset(0, 8, 0, 64), None);
+        assert_eq!(follow_offset(0, 8, 5, 64), None);
+        // Scrolled so row 8 starts the page (slot 10): slots 10..18 show rows
+        // 8..15, so every row in that window is left alone.
+        assert_eq!(follow_offset(10, 8, 8, 64), None);
+        assert_eq!(follow_offset(10, 8, 15, 64), None);
+    }
+
+    #[test]
+    fn a_row_past_the_window_snaps_to_the_top_of_a_new_page() {
+        // Row 6 (slot 8) leaves the first window: page-style follow puts it on
+        // the first visible row (slot 8), not on the bottom edge.
+        assert_eq!(follow_offset(0, 8, 6, 64), Some(8));
+        assert_eq!(follow_offset(0, 8, 7, 64), Some(9));
+    }
+
+    #[test]
+    fn playing_walks_down_in_pages() {
+        // Playing rows 0..24 with 8 scroll rows visible: the first page shows
+        // rows 0..5 under the headers, then each page starts on the playing row.
+        let mut top = 0;
+        let mut scrolls = Vec::new();
+        for target in 0..24 {
+            if let Some(new_top) = follow_offset(top, 8, target, 64) {
+                top = new_top;
+                scrolls.push((target, top));
+            }
+        }
+        assert_eq!(scrolls, vec![(6, 8), (14, 16), (22, 24)]);
+    }
+
+    #[test]
+    fn a_row_above_the_window_snaps_to_the_top_and_the_loop_returns_to_zero() {
+        // Playing on a late page, then the pattern loops to row 0: the view
+        // returns to the true top (headers visible again), not to slot 2.
+        assert_eq!(follow_offset(42, 8, 0, 64), Some(0));
+        // Any other row above the window becomes the first visible row.
+        assert_eq!(follow_offset(42, 8, 12, 64), Some(14));
+    }
+
+    #[test]
+    fn a_manual_scroll_is_kept_while_the_playing_row_stays_visible() {
+        // The user wheeled to slot 6 while row 4 (slot 6) plays: row 4 is the
+        // top visible row and rows up to 11 are visible, so follow does not
+        // snap the view back.
+        assert_eq!(follow_offset(6, 8, 4, 64), None);
+        assert_eq!(follow_offset(6, 8, 11, 64), None);
+        // Once the playing row leaves that manual window, follow snaps to it.
+        assert_eq!(follow_offset(6, 8, 12, 64), Some(14));
+    }
+
+    #[test]
+    fn the_window_never_scrolls_past_the_last_full_page() {
+        // 16 rows + 2 header slots = 18 content slots, 8 visible: the last
+        // full window starts at slot 10, so the end clamps there.
+        assert_eq!(follow_offset(0, 8, 9, 16), Some(10));
+        assert_eq!(follow_offset(0, 8, 15, 16), Some(10));
+        // The whole pattern fits in the viewport: nothing ever scrolls.
+        assert_eq!(follow_offset(0, 8, 5, 6), None);
+    }
+
+    #[test]
+    fn a_degenerate_visible_count_still_follows_the_playing_row() {
+        // A viewport shorter than one row is treated as one visible row.
+        assert_eq!(follow_offset(0, 0, 3, 10), Some(5));
+        // Row 0 at the very top cannot be shown if the header fills the only
+        // slot, so the view scrolls the header away rather than looping on 0.
+        assert_eq!(follow_offset(0, 0, 0, 10), Some(2));
+        assert_eq!(follow_offset(2, 1, 0, 10), None);
+    }
+
+    /// Run one real frame with the playhead at `(current_order, row)` in a short
+    /// central panel, so the 64-row pattern must scroll to keep the row visible.
+    fn play_frame(app: &mut OliTrackerApp, ctx: &egui::Context, row: usize) {
+        app.playhead.store(
+            crate::app::pack_position(app.current_order, row),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 320.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(app, ui));
+        });
+    }
+
+    #[test]
+    fn the_grid_scrolls_to_follow_the_playing_row_in_real_frames() {
+        let mut app = grid_app(0, false);
+        let ctx = egui::Context::default();
+
+        // Row 0 sits under the headers at the top of the pattern: no scroll.
+        play_frame(&mut app, &ctx, 0);
+        assert_eq!(app.pattern_top_row, 0);
+
+        // Row 40 leaves the first window and becomes the top visible scroll row
+        // (HEADER_ROWS + 40 = slot 42).
+        play_frame(&mut app, &ctx, 40);
+        assert_eq!(app.pattern_top_row, HEADER_ROWS + 40);
+
+        // Following further down moves the view; the loop back to row 0 returns
+        // to the true top (headers visible again).
+        play_frame(&mut app, &ctx, 63);
+        assert!(app.pattern_top_row > HEADER_ROWS + 40);
+        play_frame(&mut app, &ctx, 0);
+        assert_eq!(app.pattern_top_row, 0);
+    }
+
+    // --- Cell-level selection: keys and painter -----------------------------
+
+    #[test]
+    fn shift_arrows_select_subcolumn_cells_and_escape_clears() {
+        let mut app = grid_app(0, true);
+        // Shift+Right then Shift+Down from the note cell of channel 0: a 2x2
+        // rectangle over note+instrument on rows 0..=1.
+        press_mod(&mut app, egui::Key::ArrowRight, egui::Modifiers::SHIFT);
+        assert_eq!(
+            app.selection_bounds(),
+            SelectionBounds {
+                row0: 0,
+                row1: 0,
+                field0: 0,
+                field1: 1
+            }
+        );
+        assert_eq!(app.cursor, PatternCursor { row: 0, field: 1 });
+        press_mod(&mut app, egui::Key::ArrowDown, egui::Modifiers::SHIFT);
+        assert_eq!(
+            app.selection_bounds(),
+            SelectionBounds {
+                row0: 0,
+                row1: 1,
+                field0: 0,
+                field1: 1
+            }
+        );
+        assert_eq!(app.cursor, PatternCursor { row: 1, field: 1 });
+
+        // Escape clears the selection without moving the cursor.
+        press(&mut app, egui::Key::Escape);
+        assert_eq!(app.anchor, None);
+        assert_eq!(app.cursor, PatternCursor { row: 1, field: 1 });
+
+        // Inverted drag: Shift+Left then Shift+Up from (2, instrument).
+        app.cursor = PatternCursor { row: 2, field: 1 };
+        press_mod(&mut app, egui::Key::ArrowLeft, egui::Modifiers::SHIFT);
+        press_mod(&mut app, egui::Key::ArrowUp, egui::Modifiers::SHIFT);
+        assert_eq!(
+            app.selection_bounds(),
+            SelectionBounds {
+                row0: 1,
+                row1: 2,
+                field0: 0,
+                field1: 1
+            }
+        );
+        assert_eq!(app.cursor, PatternCursor { row: 1, field: 0 });
+
+        // An unshifted arrow clears the selection and moves the cursor as before.
+        press(&mut app, egui::Key::ArrowDown);
+        assert_eq!(app.anchor, None);
+        assert_eq!(app.cursor, PatternCursor { row: 2, field: 0 });
+    }
+
+    /// Run one real `show` frame with a large viewport and an optional key event.
+    fn show_frame(
+        app: &mut OliTrackerApp,
+        ctx: &egui::Context,
+        modifiers: egui::Modifiers,
+        key: Option<egui::Key>,
+    ) -> egui::FullOutput {
+        let events = key
+            .map(|key| {
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }]
+            })
+            .unwrap_or_default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 1000.0),
+            )),
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(app, ui));
+        })
+    }
+
+    fn collect_rects(shape: &egui::Shape, fill: egui::Color32, out: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Rect(rect) if rect.fill == fill => out.push(rect.rect),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_rects(shape, fill, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Painted filled rectangles of one colour, ordered top-to-bottom then left-to-right.
+    fn painted_fills(output: &egui::FullOutput, fill: egui::Color32) -> Vec<egui::Rect> {
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            collect_rects(&clipped.shape, fill, &mut out);
+        }
+        out.sort_by(|a, b| {
+            a.top()
+                .partial_cmp(&b.top())
+                .expect("finite coordinates")
+                .then(a.left().partial_cmp(&b.left()).expect("finite coordinates"))
+        });
+        out
+    }
+
+    #[test]
+    fn the_painter_highlights_only_the_selected_cell_rectangle_in_real_frames() {
+        let mut app = grid_app(0, false);
+        let ctx = egui::Context::default();
+
+        // Shift+Right: one row, note+instrument (1x2 cells).
+        let first = show_frame(
+            &mut app,
+            &ctx,
+            egui::Modifiers::SHIFT,
+            Some(egui::Key::ArrowRight),
+        );
+        assert_eq!(
+            app.selection_bounds(),
+            SelectionBounds {
+                row0: 0,
+                row1: 0,
+                field0: 0,
+                field1: 1
+            }
+        );
+        let first_rects = painted_fills(&first, SEL_BG);
+        assert_eq!(first_rects.len(), 1, "one horizontal run for the selected row");
+        assert!(
+            (first_rects[0].width() - (NOTE_W + INST_W)).abs() < 0.01,
+            "only the note+instrument cells are highlighted, not a whole channel"
+        );
+
+        // Shift+Down: the same two columns over rows 0..=1 (2x2 cells).
+        let second = show_frame(
+            &mut app,
+            &ctx,
+            egui::Modifiers::SHIFT,
+            Some(egui::Key::ArrowDown),
+        );
+        assert_eq!(
+            app.selection_bounds(),
+            SelectionBounds {
+                row0: 0,
+                row1: 1,
+                field0: 0,
+                field1: 1
+            }
+        );
+        let rects = painted_fills(&second, SEL_BG);
+        assert_eq!(
+            rects.len(),
+            2,
+            "one horizontal run per selected row, not whole rows/channels"
+        );
+        for rect in &rects {
+            assert!(
+                (rect.width() - (NOTE_W + INST_W)).abs() < 0.01,
+                "each selected row highlights exactly note+instrument"
+            );
+        }
+        assert!((rects[0].left() - rects[1].left()).abs() < 0.01);
+        assert!(
+            (rects[1].top() - rects[0].bottom()).abs() < 0.01,
+            "the two selected rows are adjacent"
+        );
+
+        // The cursor fill stays a single field cell (instrument on the lower row).
+        let cursor = painted_fills(&second, CURSOR_BG);
+        assert_eq!(cursor.len(), 1);
+        assert!(
+            (cursor[0].width() - INST_W).abs() < 0.01,
+            "the cursor fill is one cell, not a row/column band"
+        );
+        assert!((cursor[0].height() - rects[0].height()).abs() < 0.01);
     }
 }

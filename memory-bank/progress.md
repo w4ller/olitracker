@@ -739,6 +739,59 @@
         resolved decision.
       - No Rust 0x06 profile: `variant::for_variant(0x06)` stays `None`, still
         asserted by `core/tests/variant_profile.rs`; the docs say so explicitly.
+- [x] Pattern playback follow — keep the highlighted playing row visible
+      (vertical viewport only; no model/song/TH3/timing/export change):
+      - `windows::pattern::follow_offset(top, visible, target, total)` is pure,
+        in **scroll rows** (the two header rows are slots 0 and 1, data row `r`
+        is slot `HEADER_ROWS + r`). It returns `None` when the playing row is
+        already in the window and otherwise a page-style snap so the row becomes
+        the first visible slot, clamped to the last full window; row 0 returns
+        to the true top (headers visible) after a pattern loop.
+      - `pattern_grid` computes `visible = floor(available_height / row_h)`,
+        asks `follow_offset` only when the shown order is the playing one, passes
+        `ScrollArea::vertical_scroll_offset` only on a snap, and records the
+        actual `out.state.offset.y` in the new `OliTrackerApp::pattern_top_row`
+        UI state every frame. A manual wheel scroll is therefore kept while the
+        playing row stays visible, follow snaps back only when the row leaves,
+        and stopped playback leaves the view where it is. Cursor/keyboard edit
+        logic untouched.
+      - Tests in `ui/src/windows/pattern.rs`: 7 pure follow tests (visible rows,
+        page walk, loop-to-top, manual-scroll preservation, end clamp, degenerate
+        viewports) + 1 real-frame test driving `show` in a short 1000x320 panel
+        (`pattern_top_row` follows rows 40 -> 63 -> 0).
+- [x] Pattern cell-level selection + copy/paste (sub-column rectangles):
+      - `OliTrackerApp::anchor` is now `Option<PatternCursor>` (row + global
+        sub-column field index) instead of `Option<(row, channel)>`. Added pure
+        `SelectionRect { anchor, cursor }`, `SelectionBounds` and `step_cell`;
+        `SelectionRect::extended` keeps the anchor fixed, moves the cursor edge
+        one cell, normalizes inverted drags and clamps at row/field edges.
+        `extend_selection`, `clear_selection`, `selection_bounds` and
+        `has_block_selection` drive Shift+arrows / Escape / mouse shift-click.
+        Shift+Left/Right now move across sub-column cells (note, instrument,
+        volume, fx kind, fx param, then next channel), not whole channels.
+        Unshifted arrows keep their old movement and just clear the selection;
+        Escape clears only the selection. Ctrl+A still selects the whole grid
+        (cursor at the last field).
+      - Clipboard is now a rows x fields matrix of `Option<u8>` (one field cell
+        per entry, empty = `None`). Copy/Cut/Delete touch only the selected
+        sub-column cells; Paste starts at the cursor, preserves the rectangle
+        shape and clips at the pattern/field-grid edges; a collapsed selection
+        is a 1x1 operation. Fx kind and fx value are independent cells (Some
+        updates its half preserving the other; empty clears the effect slot like
+        Delete). `read_pattern_field`/`write_pattern_field` centralize model
+        access (note clamped to <= OFF, volume to <= 15).
+      - `paint_rows` fills only the selected cell runs (one per selected row per
+        channel; inter-channel gap stays unhighlighted) instead of whole channel
+        blocks; the cursor fill remains one field cell. Removed the now-unused
+        `GridLayout::channel_block`.
+      - Tests (+15, UI 137 -> 152 passed / 0 failed / 1 ignored): 5 pure
+        `SelectionRect` tests (grow down/right/left/up, inversion, edge clamps),
+        1 selection-clearing test, 7 copy/paste/delete/select-all tests
+        (single-column notes, 2x2 rect, single cell, fx kind/value, edge clip,
+        delete, select-all), 1 Shift-arrow + Escape key test and 1 real-frame
+        painter test (2x2 cells -> 2 runs of NOTE_W+INST_W; cursor = INST_W).
+      - Workspace build warning-free, `gen_profiles.py --check --source vendor`
+        OK, `tools/calibrate.py` unchanged; no core/song/TH3/timing/export change.
 
 ## In progress
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.

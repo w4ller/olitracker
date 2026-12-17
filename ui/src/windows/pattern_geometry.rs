@@ -177,8 +177,8 @@ impl Cell {
 /// [`GridGeometry`] placed at a concrete screen position.
 ///
 /// Every rectangle the pattern grid draws or hit-tests comes from here: the two
-/// header rows, the data cells, the beat/playing-row bands, the block-selection
-/// fills, the cursor cell and the mouse hit-test.
+/// header rows, the data cells, the beat/playing-row bands, the selection/cursor
+/// fills, and the mouse hit-test.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GridLayout {
     pub geom: GridGeometry,
@@ -259,16 +259,6 @@ impl GridLayout {
     /// The `RR` gutter cell of a data row.
     pub(crate) fn row_number(&self, row: usize) -> egui::Rect {
         self.rect(0.0, self.geom.row_y(row), ROW_NUM_W, self.geom.row_h)
-    }
-
-    /// A whole channel block across `rows` data rows, used for a block selection.
-    pub(crate) fn channel_block(&self, ch: usize, rows: usize) -> egui::Rect {
-        self.rect(
-            self.geom.channel_x(ch),
-            self.geom.header_height(),
-            self.geom.block_w(),
-            rows as f32 * self.geom.row_h,
-        )
     }
 
     /// The clickable data area: everything below the two header rows, right of the

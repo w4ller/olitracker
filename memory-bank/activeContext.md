@@ -889,3 +889,55 @@ byte for byte; `git am` also works once the user's work-in-progress is committed
   that overflows its window (only the fx06 stack has one) - an
   `IF SONG_END>$4000 / FATAL_... / ENDIF` after `SONGDATA` would have caught
   `progidi.bin`.
+
+## Pattern playback follow (UI viewport)
+
+- `windows::pattern::follow_offset(top, visible, target, total)` (pure, scroll
+  rows: headers are slots 0/1, data row `r` is slot `HEADER_ROWS + r`) decides
+  the page-style vertical snap: `None` while the playing row is visible,
+  otherwise the row becomes the first visible slot, clamped to the last full
+  window, with row 0 returning to offset 0 (headers back) after a pattern loop.
+- `pattern_grid` uses it only when the playing order is the shown order, passes
+  `ScrollArea::vertical_scroll_offset` only for a snap, and stores the actual
+  offset (`out.state.offset.y / row_h`) in `OliTrackerApp::pattern_top_row`
+  every frame: manual wheel scrolling is preserved until the playing row leaves
+  the viewport; stopped playback leaves the view put; cursor/edit input is
+  unchanged.
+- Tests: `ui/src/windows/pattern.rs` follow section (7 pure + 1 real-frame).
+
+## Pattern cell-level selection + copy/paste (done)
+
+- **Model:** `PatternCursor { row, field }` is a cell position where `field` is a
+  global sub-column index across channels (`channel * fields_per_channel +
+  local`; local order note, instrument, volume, fx kind, fx param per effect
+  column). `OliTrackerApp::anchor: Option<PatternCursor>` is the fixed anchor;
+  `SelectionRect { anchor, cursor }` normalizes to inclusive `SelectionBounds {
+  row0,row1,field0,field1 }` (`SelectionRect::bounds`). Pure
+  `SelectionRect::extended` / `step_cell` do anchor-fixed one-cell growth and
+  clamping; inverted drags match identically because bounds use min/max.
+- **Keyboard:** Shift+Up/Down/Left/Right call `move_row(..., true)` /
+  `extend_selection(0, ±1)` and move one row or one global field cell (not one
+  channel). Escape calls `clear_selection`; unshifted arrows also clear the
+  anchor through `move_row`/`move_field` while keeping their exact old cursor
+  movement. Shift-click still sets the cursor/anchor via `set_cursor`.
+  Ctrl+A (`select_all`) selects the whole grid by putting the cursor on the
+  last row and last global field. `clamp_cursor` also clamps the anchor.
+- **Clipboard:** `clipboard: Vec<Vec<Option<u8>>>` is a rows x fields matrix;
+  one entry is one sub-column cell value (`None` = empty source). Copy/Cut/Delete
+  operate on the selected rect's fields only; Paste starts at the cursor, keeps
+  the copied shape and clips at the pattern and field-grid edges; a collapsed
+  selection copies/pastes/cuts one field cell. Fx kind and fx param are separate
+  cells: a `Some` paste updates only its half (kind/param zero if the effect slot
+  was empty); a `None` paste clears the effect slot like Delete. Notes are
+  clamped to `NOTE_PAUSE`, volumes to 15 (`read_pattern_field`/
+  `write_pattern_field`).
+- **Painter:** `paint_rows` walks the selected row/field bounds and paints at
+  most one contiguous rect per selected row per channel (using `first.union(
+  last)` over the selected cells), so channel gaps and unselected fields stay
+  unhighlighted; the single cursor cell is painted `CURSOR_BG` last.
+  `GridLayout::channel_block` was removed as dead.
+- **Tests:** UI 152 passed / 0 failed / 1 ignored (+15): 5 pure selection-rect
+  tests, 1 escape/unshifted clear test, 7 copy/paste/delete/select-all tests,
+  1 Shift-arrow key-wiring test, 1 real-frame painter test (2x2 selection = two
+  `NOTE_W+INST_W` runs; cursor width `INST_W`). Build warning-free;
+  `gen_profiles.py --check --source vendor` OK; `tools/calibrate.py` unchanged.

@@ -240,10 +240,142 @@ pub fn resolve_audition_volume(
 /// Pattern cursor: a row plus a linear field index that runs across every channel
 /// (`channel * fields_per_channel + local field`). The local field order is note,
 /// instrument, volume, then `kind`/`param` of each effect column.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct PatternCursor {
     pub row: usize,
     pub field: usize,
+}
+
+/// Inclusive rectangle of pattern fields: rows `row0..=row1` and global field
+/// indices `field0..=field1`. A field is one **sub-column cell** (note,
+/// instrument, volume, effect kind, effect parameter); the global index runs
+/// across all channels, so a rectangle can span channel boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionBounds {
+    pub row0: usize,
+    pub row1: usize,
+    pub field0: usize,
+    pub field1: usize,
+}
+
+impl SelectionBounds {
+    /// Number of selected global field columns.
+    pub fn width(&self) -> usize {
+        self.field1.saturating_sub(self.field0) + 1
+    }
+
+    /// Number of selected rows.
+    pub fn height(&self) -> usize {
+        self.row1.saturating_sub(self.row0) + 1
+    }
+
+    /// Whether the rectangle is exactly one cell (a single field on one row).
+    pub fn is_single_cell(&self) -> bool {
+        self.width() == 1 && self.height() == 1
+    }
+}
+
+/// Cell-level selection: a fixed anchor cell and the moving cursor cell. The
+/// normalized rectangle comes from [`SelectionRect::bounds`], so dragging the
+/// cursor up/left of the anchor inverts the rectangle without special cases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionRect {
+    pub anchor: PatternCursor,
+    pub cursor: PatternCursor,
+}
+
+impl SelectionRect {
+    /// Build a selection from an anchor and the cursor edge.
+    pub fn new(anchor: PatternCursor, cursor: PatternCursor) -> Self {
+        Self { anchor, cursor }
+    }
+
+    /// Inclusive normalized bounds; an anchor/cursor swap yields the same box.
+    pub fn bounds(&self) -> SelectionBounds {
+        SelectionBounds {
+            row0: self.anchor.row.min(self.cursor.row),
+            row1: self.anchor.row.max(self.cursor.row),
+            field0: self.anchor.field.min(self.cursor.field),
+            field1: self.anchor.field.max(self.cursor.field),
+        }
+    }
+
+    /// Pure Shift+arrow step: keep `anchor` (creating it at `cursor` when the
+    /// selection was collapsed), move the cursor edge by `(delta_row,
+    /// delta_field)`, and clamp it to a `rows` × `fields` grid. Growing up/left
+    /// keeps the anchor fixed and moves the other edge, which normalizes to the
+    /// same rectangle as the opposite drag.
+    pub fn extended(
+        anchor: Option<PatternCursor>,
+        cursor: PatternCursor,
+        delta_row: isize,
+        delta_field: isize,
+        rows: usize,
+        fields: usize,
+    ) -> Self {
+        let anchor = anchor.unwrap_or(cursor);
+        let cursor = step_cell(cursor, delta_row, delta_field, rows, fields);
+        Self { anchor, cursor }
+    }
+}
+
+/// Move a pattern cell by `(delta_row, delta_field)`, clamped to a grid of
+/// `rows` rows and `fields` global field columns. Pure, so cursor and selection
+/// clamping share one definition.
+pub fn step_cell(
+    cursor: PatternCursor,
+    delta_row: isize,
+    delta_field: isize,
+    rows: usize,
+    fields: usize,
+) -> PatternCursor {
+    let rows = rows.max(1) as isize;
+    let fields = fields.max(1) as isize;
+    PatternCursor {
+        row: (cursor.row as isize + delta_row).clamp(0, rows - 1) as usize,
+        field: (cursor.field as isize + delta_field).clamp(0, fields - 1) as usize,
+    }
+}
+
+/// Read one sub-column field of a model row (`None` = empty field).
+fn read_pattern_field(row: &Row, local: usize) -> Option<u8> {
+    match crate::windows::pattern_geometry::field_kind_at(local) {
+        FieldKind::Note => row.note,
+        FieldKind::Instrument => row.instrument,
+        FieldKind::Volume => row.volume,
+        FieldKind::EffectKind(col) => row.effect_at(col).map(|effect| effect.kind),
+        FieldKind::EffectParam(col) => row.effect_at(col).map(|effect| effect.param),
+    }
+}
+
+/// Write one sub-column field of a model row.
+///
+/// Notes and volumes are clamped to their model domains so a cross-column paste
+/// cannot store an invalid value. Effect kind/parameter cells update only that
+/// half (creating a zero other half when the slot was empty); an empty effect
+/// cell clears the whole effect slot, matching Delete on either effect column.
+fn write_pattern_field(row: &mut Row, local: usize, value: Option<u8>) {
+    match crate::windows::pattern_geometry::field_kind_at(local) {
+        FieldKind::Note => row.note = value.map(|v| v.min(NOTE_PAUSE)),
+        FieldKind::Instrument => row.instrument = value,
+        FieldKind::Volume => row.volume = value.map(|v| v.min(15)),
+        FieldKind::EffectKind(col) => match value {
+            None => row.set_effect(col, None),
+            Some(kind) => {
+                let mut effect = row.effect_at(col).unwrap_or_default();
+                effect.kind = kind;
+                row.set_effect(col, Some(effect));
+            }
+        },
+        FieldKind::EffectParam(col) => match value {
+            None => row.set_effect(col, None),
+            Some(param) => {
+                let mut effect = row.effect_at(col).unwrap_or_default();
+                effect.param = param;
+                row.set_effect(col, Some(effect));
+            }
+        },
+    }
 }
 
 /// The kind of value a pattern field holds, resolved from its local index.
@@ -258,7 +390,7 @@ pub enum FieldKind {
 
 /// Current selection per window. The instrument/wavetable/sample indices are
 /// navigation state for the lists/editors; the pattern uses its own cursor and
-/// block anchor (see [`OliTrackerApp::cursor`] / [`OliTrackerApp::anchor`]).
+/// cell-selection anchor (see [`OliTrackerApp::cursor`] / [`OliTrackerApp::anchor`]).
 #[derive(Clone, Copy, Default)]
 pub struct Selection {
     pub instrument: usize,
@@ -436,10 +568,12 @@ pub struct OliTrackerApp {
     pub focus: EditFocus,
     /// Pattern-window cursor (row + linear field).
     pub cursor: PatternCursor,
-    /// Block-selection anchor as `(row, channel)`; `None` when collapsed.
-    pub anchor: Option<(usize, usize)>,
-    /// Copied cell block (rows of channels), filled by Copy/Cut.
-    pub clipboard: Vec<Vec<Row>>,
+    /// Cell-selection anchor (row + linear field); `None` when collapsed.
+    pub anchor: Option<PatternCursor>,
+    /// Copied rectangular block of sub-column cells: `clipboard[row][column]`
+    /// holds the field value (`None` = empty source cell) at that offset from
+    /// the copied block's top-left. Filled by Copy/Cut.
+    pub clipboard: Vec<Vec<Option<u8>>>,
     /// Base octave for piano note entry (`0..=7`).
     pub octave: u8,
     /// Whether keyboard data entry (notes/hex/OFF/Delete) is enabled. Toggled by
@@ -473,6 +607,10 @@ pub struct OliTrackerApp {
     /// Topmost visible row of the Orders list, in rows. Kept so the follow logic can
     /// tell whether the playing order is on screen (UI state, never saved).
     pub orders_top_row: usize,
+    /// Topmost visible scroll row of the Pattern grid (the two header rows count as
+    /// scroll rows 0 and 1), kept so the playback-follow logic can tell whether the
+    /// playing row is on screen. UI state, never saved.
+    pub pattern_top_row: usize,
 }
 
 /// Sentinel stored in [`OliTrackerApp::playhead`] when playback is not running.
@@ -534,6 +672,7 @@ impl Default for OliTrackerApp {
             audition_source: AuditionSource::Pattern,
             tabs: crate::windows::tabs::TabState::default(),
             orders_top_row: 0,
+            pattern_top_row: 0,
         }
     }
 }
@@ -918,6 +1057,10 @@ impl OliTrackerApp {
         self.cursor.row = self.cursor.row.min(len - 1);
         let total = self.total_fields();
         self.cursor.field = self.cursor.field.min(total - 1);
+        if let Some(anchor) = self.anchor.as_mut() {
+            anchor.row = anchor.row.min(len - 1);
+            anchor.field = anchor.field.min(total - 1);
+        }
         if self.song.orders.is_empty() {
             self.current_order = 0;
         } else {
@@ -980,35 +1123,48 @@ impl OliTrackerApp {
         lost
     }
 
-    /// Inclusive selection bounds `((row0, row1), (channel0, channel1))`. A
-    /// collapsed anchor yields the cursor's single cell.
-    pub fn selection_bounds(&self) -> ((usize, usize), (usize, usize)) {
-        let row = self.cursor.row;
-        let channel = self.cursor_channel();
-        match self.anchor {
-            Some((arow, ach)) => (
-                (row.min(arow), row.max(arow)),
-                (channel.min(ach), channel.max(ach)),
-            ),
-            None => ((row, row), (channel, channel)),
-        }
+    /// Normalized cell-level selection rectangle. A collapsed anchor yields the
+    /// cursor's single cell.
+    pub fn selection_rect(&self) -> SelectionRect {
+        SelectionRect::new(self.anchor.unwrap_or(self.cursor), self.cursor)
     }
 
-    /// Whether the selection currently spans more than one cell.
+    /// Inclusive selection bounds (rows and global field columns). A collapsed
+    /// anchor yields the cursor's single field cell.
+    pub fn selection_bounds(&self) -> SelectionBounds {
+        self.selection_rect().bounds()
+    }
+
+    /// Whether the selection currently spans more than one sub-column cell.
     pub fn has_block_selection(&self) -> bool {
-        let ((r0, r1), (c0, c1)) = self.selection_bounds();
-        r0 != r1 || c0 != c1
+        !self.selection_bounds().is_single_cell()
     }
 
-    /// Move the cursor by whole rows. `extend` grows a block selection.
+    /// Drop the selection highlight without moving the cursor (Escape or an
+    /// unshifted arrow; unshifted arrows then move the cursor as usual).
+    pub fn clear_selection(&mut self) {
+        self.anchor = None;
+    }
+
+    /// Grow the selection by one cell step (`delta_row`, `delta_field`), keeping
+    /// the anchor fixed. The first Shift+arrow creates the anchor at the old
+    /// cursor; the cursor edge is clamped to the pattern grid.
+    pub fn extend_selection(&mut self, delta_row: isize, delta_field: isize) {
+        let rows = self.song.pattern_length.max(1);
+        let fields = self.total_fields();
+        let rect =
+            SelectionRect::extended(self.anchor, self.cursor, delta_row, delta_field, rows, fields);
+        self.anchor = Some(rect.anchor);
+        self.cursor = rect.cursor;
+    }
+
+    /// Move the cursor by whole rows. `extend` grows a cell selection.
     pub fn move_row(&mut self, delta: isize, extend: bool) {
         if extend {
-            if self.anchor.is_none() {
-                self.anchor = Some((self.cursor.row, self.cursor_channel()));
-            }
-        } else {
-            self.anchor = None;
+            self.extend_selection(delta, 0);
+            return;
         }
+        self.anchor = None;
         let len = self.song.pattern_length.max(1) as isize;
         self.cursor.row = (self.cursor.row as isize + delta).clamp(0, len - 1) as usize;
     }
@@ -1036,29 +1192,14 @@ impl OliTrackerApp {
         self.cursor.field = f.clamp(0, total - 1) as usize;
     }
 
-    /// Move the cursor by whole channels (Shift+Left/Right block selection),
-    /// keeping the local field.
-    pub fn move_channel(&mut self, delta: isize, extend: bool) {
-        let local = self.cursor_local();
-        let channels = self.channel_count() as isize;
-        if extend {
-            if self.anchor.is_none() {
-                self.anchor = Some((self.cursor.row, self.cursor_channel()));
-            }
-        } else {
-            self.anchor = None;
-        }
-        let ch = (self.cursor_channel() as isize + delta).clamp(0, channels - 1) as usize;
-        self.cursor.field = ch * self.fields_per_channel() + local;
-    }
-
-    /// Place the cursor at `(row, field)`; `extend` keeps the current anchor.
+    /// Place the cursor at `(row, field)`; `extend` keeps the current anchor
+    /// (the old cursor becomes the anchor when the selection was collapsed).
     pub fn set_cursor(&mut self, row: usize, field: usize, extend: bool) {
         let len = self.song.pattern_length.max(1);
         let total = self.total_fields();
         if extend {
             if self.anchor.is_none() {
-                self.anchor = Some((self.cursor.row, self.cursor_channel()));
+                self.anchor = Some(self.cursor);
             }
         } else {
             self.anchor = None;
@@ -1185,10 +1326,11 @@ impl OliTrackerApp {
         }
     }
 
-    /// Clear the cursor field, or the selected block when one is active.
+    /// Clear the cursor field, or every selected sub-column cell when a cell
+    /// block is active.
     pub fn delete(&mut self) {
         if self.has_block_selection() {
-            self.clear_block();
+            self.clear_selected_fields();
             return;
         }
         match self.field_kind(self.cursor_local()) {
@@ -1201,64 +1343,63 @@ impl OliTrackerApp {
         }
     }
 
-    /// Copy the selected block (whole cells) into the clipboard.
+    /// Copy the selected rectangular block of sub-column cells into the
+    /// clipboard. A collapsed selection copies one cell.
     pub fn copy_selection(&mut self) {
-        let ((row0, row1), (ch0, ch1)) = self.selection_bounds();
-        let mut clip = Vec::with_capacity(row1 - row0 + 1);
-        for row in row0..=row1 {
-            let mut chan_row = Vec::with_capacity(ch1 - ch0 + 1);
-            for ch in ch0..=ch1 {
-                chan_row.push(self.row_at(row, ch).cloned().unwrap_or_default());
+        let bounds = self.selection_bounds();
+        let mut clip = Vec::with_capacity(bounds.height());
+        for row in bounds.row0..=bounds.row1 {
+            let mut field_row = Vec::with_capacity(bounds.width());
+            for field in bounds.field0..=bounds.field1 {
+                field_row.push(self.field_at(row, field));
             }
-            clip.push(chan_row);
+            clip.push(field_row);
         }
         self.clipboard = clip;
-        self.status = Some(format!("Copied {}x{}", row1 - row0 + 1, ch1 - ch0 + 1));
+        self.status = Some(format!("Copied {}x{}", bounds.height(), bounds.width()));
     }
 
-    /// Cut the selected block: copy then clear it.
+    /// Cut the selected sub-column cells: copy then clear them.
     pub fn cut_selection(&mut self) {
         self.copy_selection();
-        self.clear_block();
+        self.clear_selected_fields();
     }
 
-    /// Paste the clipboard with its top-left at the cursor, clipped to bounds.
+    /// Paste the clipboard with its top-left at the cursor, keeping the copied
+    /// rectangle's shape and clipping it at the pattern and field-grid edges.
     pub fn paste_clipboard(&mut self) {
         if self.clipboard.is_empty() {
             return;
         }
         let clip = self.clipboard.clone();
         let base_row = self.cursor.row;
-        let base_ch = self.cursor_channel();
+        let base_field = self.cursor.field;
         let len = self.song.pattern_length;
-        let channels = self.channel_count();
+        let fields = self.total_fields();
         self.push_undo();
-        for (di, chan_row) in clip.iter().enumerate() {
+        for (di, field_row) in clip.iter().enumerate() {
             let row = base_row + di;
             if row >= len {
                 break;
             }
-            for (dj, cell) in chan_row.iter().enumerate() {
-                let ch = base_ch + dj;
-                if ch >= channels {
+            for (dj, value) in field_row.iter().enumerate() {
+                let field = base_field + dj;
+                if field >= fields {
                     break;
                 }
-                if let Some(pat) = self.pattern_of(ch) {
-                    if let Some(target) = self.song.row_mut(ch, pat, row) {
-                        *target = cell.clone();
-                    }
-                }
+                self.write_field_at(row, field, *value);
             }
         }
         self.status = Some("Pasted".to_owned());
     }
 
-    /// Select the whole pattern (all rows and channels).
+    /// Select the whole cell grid (all rows, all channels, every sub-column).
     pub fn select_all(&mut self) {
-        self.anchor = Some((0, 0));
-        self.cursor.row = self.song.pattern_length.saturating_sub(1);
-        let last_ch = self.channel_count().saturating_sub(1);
-        self.cursor.field = last_ch * self.fields_per_channel();
+        self.anchor = Some(PatternCursor::default());
+        self.cursor = PatternCursor {
+            row: self.song.pattern_length.saturating_sub(1),
+            field: self.total_fields().saturating_sub(1),
+        };
         self.focus = EditFocus::Pattern;
     }
 
@@ -1266,6 +1407,33 @@ impl OliTrackerApp {
     fn row_at(&self, row: usize, ch: usize) -> Option<&Row> {
         let pat = self.pattern_of(ch)?;
         self.song.row(ch, pat, row)
+    }
+
+    /// Read one global sub-column field `(row, field)` of the shown order.
+    fn field_at(&self, row: usize, field: usize) -> Option<u8> {
+        let fpc = self.fields_per_channel();
+        let ch = field / fpc;
+        if ch >= self.channel_count() {
+            return None;
+        }
+        let cell = self.row_at(row, ch)?;
+        read_pattern_field(cell, field % fpc)
+    }
+
+    /// Write one global sub-column field `(row, field)` of the shown order.
+    fn write_field_at(&mut self, row: usize, field: usize, value: Option<u8>) {
+        let fpc = self.fields_per_channel();
+        let ch = field / fpc;
+        if ch >= self.channel_count() {
+            return;
+        }
+        let local = field % fpc;
+        let Some(pat) = self.pattern_of(ch) else {
+            return;
+        };
+        if let Some(cell) = self.song.row_mut(ch, pat, row) {
+            write_pattern_field(cell, local, value);
+        }
     }
 
     /// Apply a mutation to the cursor cell, snapshotting the song first.
@@ -1281,17 +1449,13 @@ impl OliTrackerApp {
         }
     }
 
-    /// Clear every whole cell in the current selection, snapshotting first.
-    fn clear_block(&mut self) {
-        let ((row0, row1), (ch0, ch1)) = self.selection_bounds();
+    /// Clear every selected sub-column field, snapshotting first.
+    fn clear_selected_fields(&mut self) {
+        let bounds = self.selection_bounds();
         self.push_undo();
-        for row in row0..=row1 {
-            for ch in ch0..=ch1 {
-                if let Some(pat) = self.pattern_of(ch) {
-                    if let Some(cell) = self.song.row_mut(ch, pat, row) {
-                        *cell = Row::default();
-                    }
-                }
+        for row in bounds.row0..=bounds.row1 {
+            for field in bounds.field0..=bounds.field1 {
+                self.write_field_at(row, field, None);
             }
         }
         self.status = Some("Cleared".to_owned());
@@ -2796,6 +2960,27 @@ mod tests {
         app.song.row(0, pat, row).unwrap().note
     }
 
+    /// Populate one channel row with every sub-column value.
+    fn set_row(
+        app: &mut OliTrackerApp,
+        ch: usize,
+        row: usize,
+        note: Option<u8>,
+        instrument: Option<u8>,
+        volume: Option<u8>,
+        effect: Option<(u8, u8)>,
+    ) {
+        let pat = app.pattern_of(ch).unwrap();
+        let cell = app.song.row_mut(ch, pat, row).unwrap();
+        cell.note = note;
+        cell.instrument = instrument;
+        cell.volume = volume;
+        cell.set_effect(
+            0,
+            effect.map(|(kind, param)| olitracker_core::song::Effect { kind, param }),
+        );
+    }
+
     #[test]
     fn enter_note_and_undo_redo() {
         let mut app = blank();
@@ -2892,8 +3077,8 @@ mod tests {
         let mut app = blank();
         let pat = app.pattern_of(0).unwrap();
         app.song.row_mut(0, pat, 0).unwrap().note = Some(60);
-        // Select rows 0..=1 on channel 0 and copy.
-        app.anchor = Some((0, 0));
+        // Select the note cell on rows 0..=1 and copy.
+        app.anchor = Some(PatternCursor { row: 0, field: 0 });
         app.cursor = PatternCursor { row: 1, field: 0 };
         app.copy_selection();
         // Paste at row 4.
@@ -2901,6 +3086,347 @@ mod tests {
         app.paste_clipboard();
         assert_eq!(note_at(&app, 4), Some(60));
         assert_eq!(note_at(&app, 5), None, "second clipboard row was empty");
+    }
+
+    // --- Cell-level selection math -----------------------------------------
+
+    fn cell(row: usize, field: usize) -> PatternCursor {
+        PatternCursor { row, field }
+    }
+
+    #[test]
+    fn selection_rect_grows_down_from_an_anchor() {
+        let start = cell(0, 0);
+        let rect = SelectionRect::extended(None, start, 1, 0, 64, 15);
+        assert_eq!(rect.anchor, start);
+        assert_eq!(rect.cursor, cell(1, 0));
+        assert_eq!(
+            rect.bounds(),
+            SelectionBounds {
+                row0: 0,
+                row1: 1,
+                field0: 0,
+                field1: 0
+            },
+            "Shift+Down from note-ch0 selects a one-column, two-row notes rectangle"
+        );
+        let rect = SelectionRect::extended(Some(rect.anchor), rect.cursor, 1, 0, 64, 15);
+        assert_eq!(
+            rect.bounds(),
+            SelectionBounds {
+                row0: 0,
+                row1: 2,
+                field0: 0,
+                field1: 0
+            },
+            "each further Shift+Down extends downward, anchor fixed"
+        );
+    }
+
+    #[test]
+    fn selection_rect_grows_right_then_down_to_a_2x2_block() {
+        let start = cell(0, 0);
+        let right = SelectionRect::extended(None, start, 0, 1, 64, 15);
+        assert_eq!(right.anchor, start);
+        assert_eq!(right.cursor, cell(0, 1));
+        assert_eq!(
+            right.bounds(),
+            SelectionBounds {
+                row0: 0,
+                row1: 0,
+                field0: 0,
+                field1: 1
+            }
+        );
+        let block = SelectionRect::extended(Some(right.anchor), right.cursor, 1, 0, 64, 15);
+        assert_eq!(block.anchor, start);
+        assert_eq!(block.cursor, cell(1, 1));
+        assert_eq!(
+            block.bounds(),
+            SelectionBounds {
+                row0: 0,
+                row1: 1,
+                field0: 0,
+                field1: 1
+            },
+            "Shift+Right then Shift+Down is a 2-column x 2-row note+instrument rect"
+        );
+        assert_eq!((block.bounds().width(), block.bounds().height()), (2, 2));
+    }
+
+    #[test]
+    fn selection_rect_grows_left_and_up_with_the_anchor_fixed() {
+        let start = cell(3, 4);
+        let left = SelectionRect::extended(None, start, 0, -1, 10, 15);
+        assert_eq!(left.anchor, start);
+        assert_eq!(left.cursor, cell(3, 3));
+        let left2 = SelectionRect::extended(Some(left.anchor), left.cursor, 0, -1, 10, 15);
+        assert_eq!(
+            left2.bounds(),
+            SelectionBounds {
+                row0: 3,
+                row1: 3,
+                field0: 2,
+                field1: 4
+            }
+        );
+        let up = SelectionRect::extended(Some(left2.anchor), left2.cursor, -1, 0, 10, 15);
+        assert_eq!(up.anchor, start);
+        assert_eq!(up.cursor, cell(2, 2));
+        assert_eq!(
+            up.bounds(),
+            SelectionBounds {
+                row0: 2,
+                row1: 3,
+                field0: 2,
+                field1: 4
+            }
+        );
+        // Moving up from a fresh cell anchors on the starting cell too.
+        let up_only = SelectionRect::extended(None, cell(5, 0), -1, 0, 10, 15);
+        assert_eq!(up_only.anchor, cell(5, 0));
+        assert_eq!(up_only.cursor, cell(4, 0));
+    }
+
+    #[test]
+    fn selection_rect_inversion_is_symmetric() {
+        let forward = SelectionRect::new(cell(1, 2), cell(4, 5));
+        let backward = SelectionRect::new(cell(4, 5), cell(1, 2));
+        assert_eq!(forward.bounds(), backward.bounds());
+        assert_eq!(
+            forward.bounds(),
+            SelectionBounds {
+                row0: 1,
+                row1: 4,
+                field0: 2,
+                field1: 5
+            }
+        );
+        // A drag that crosses both the anchor row and column normalizes fully.
+        let crossing = SelectionRect::new(cell(3, 6), cell(0, 3));
+        assert_eq!(
+            crossing.bounds(),
+            SelectionBounds {
+                row0: 0,
+                row1: 3,
+                field0: 3,
+                field1: 6
+            }
+        );
+    }
+
+    #[test]
+    fn selection_rect_clamps_at_the_grid_edges() {
+        // At the bottom-right corner, growing down/right stays on the last cell.
+        let last = cell(9, 14);
+        let down = SelectionRect::extended(None, last, 1, 0, 10, 15);
+        assert_eq!(down.cursor, last);
+        let right = SelectionRect::extended(None, last, 0, 1, 10, 15);
+        assert_eq!(right.cursor, last);
+        // At the top-left corner, growing up/left stays on the first cell.
+        let first = cell(0, 0);
+        let up_left = SelectionRect::extended(None, first, -1, -1, 10, 15);
+        assert_eq!(up_left.cursor, first);
+        // Growing toward an edge from an anchor clamps the moving edge only.
+        let edge = SelectionRect::extended(Some(cell(9, 13)), cell(9, 14), 0, 1, 10, 15);
+        assert_eq!(edge.anchor, cell(9, 13));
+        assert_eq!(edge.cursor, cell(9, 14));
+        assert_eq!(
+            edge.bounds(),
+            SelectionBounds {
+                row0: 9,
+                row1: 9,
+                field0: 13,
+                field1: 14
+            }
+        );
+        // Degenerate grid sizes are treated as one cell, never underflowing.
+        let degenerate = SelectionRect::extended(None, cell(5, 5), -1, 1, 0, 0);
+        assert_eq!(degenerate.cursor, PatternCursor::default());
+    }
+
+    #[test]
+    fn unshifted_move_clears_the_selection_but_escape_leaves_the_cursor() {
+        let mut app = blank();
+        app.cursor = cell(2, 1);
+        app.extend_selection(1, 0);
+        assert!(app.anchor.is_some());
+        assert!(app.has_block_selection());
+        app.clear_selection();
+        assert_eq!(app.anchor, None, "Escape clears only the selection");
+        assert_eq!(app.cursor, cell(3, 1), "Escape leaves the cursor where it is");
+        app.extend_selection(0, 1);
+        app.move_field(1, false);
+        assert_eq!(app.anchor, None, "an unshifted arrow clears the selection");
+        assert_eq!(app.cursor, cell(3, 3));
+        app.extend_selection(1, 0);
+        app.move_row(-1, false);
+        assert_eq!(app.anchor, None, "unshifted vertical arrows clear it too");
+        assert_eq!(app.cursor, cell(3, 3));
+    }
+
+    // --- Cell-level copy/paste ---------------------------------------------
+
+    #[test]
+    fn copy_only_notes_column_and_paste_leaves_other_fields_alone() {
+        let mut app = blank();
+        set_row(&mut app, 0, 0, Some(60), Some(0x12), Some(5), Some((0x0D, 0x03)));
+        set_row(&mut app, 0, 1, Some(62), Some(0x34), Some(6), Some((0xF0, 0x04)));
+        // Destinations carry different values in every field, so a whole-row or
+        // whole-channel paste would clobber them.
+        set_row(&mut app, 0, 4, Some(70), Some(0xAA), Some(1), Some((0x01, 0x02)));
+        set_row(&mut app, 0, 5, Some(71), Some(0xBB), Some(2), Some((0x03, 0x04)));
+        app.anchor = Some(cell(0, 0));
+        app.cursor = cell(1, 0);
+        app.copy_selection();
+        assert_eq!(
+            app.clipboard,
+            vec![vec![Some(60)], vec![Some(62)]],
+            "the clipboard is the selected 1-column block, not whole rows"
+        );
+        app.cursor = cell(4, 0);
+        app.paste_clipboard();
+        assert_eq!(app.field_at(4, 0), Some(60));
+        assert_eq!(app.field_at(5, 0), Some(62));
+        for row in [4usize, 5] {
+            assert_eq!(app.field_at(row, 1), Some(if row == 4 { 0xAA } else { 0xBB }));
+            assert_eq!(app.field_at(row, 2), Some(if row == 4 { 1 } else { 2 }));
+            assert_eq!(
+                app.field_at(row, 3),
+                Some(if row == 4 { 0x01 } else { 0x03 })
+            );
+            assert_eq!(
+                app.field_at(row, 4),
+                Some(if row == 4 { 0x02 } else { 0x04 })
+            );
+        }
+        assert_eq!(app.field_at(6, 0), None, "paste stays within the copied height");
+    }
+
+    #[test]
+    fn copy_2x2_rect_and_paste_keeps_its_shape() {
+        let mut app = blank();
+        set_row(&mut app, 0, 0, Some(60), Some(0x12), Some(5), Some((0x0D, 0x03)));
+        set_row(&mut app, 0, 1, Some(62), Some(0x34), Some(6), Some((0xF0, 0x04)));
+        set_row(&mut app, 0, 4, Some(70), Some(0xAA), Some(1), Some((0x01, 0x02)));
+        set_row(&mut app, 0, 5, Some(71), Some(0xBB), Some(2), Some((0x03, 0x04)));
+        // Select note+instrument on rows 0..=1, copy, paste at row 4.
+        app.anchor = Some(cell(0, 0));
+        app.cursor = cell(1, 1);
+        app.copy_selection();
+        assert_eq!(
+            app.clipboard,
+            vec![vec![Some(60), Some(0x12)], vec![Some(62), Some(0x34)]]
+        );
+        app.cursor = cell(4, 0);
+        app.paste_clipboard();
+        assert_eq!(app.field_at(4, 0), Some(60));
+        assert_eq!(app.field_at(4, 1), Some(0x12));
+        assert_eq!(app.field_at(5, 0), Some(62));
+        assert_eq!(app.field_at(5, 1), Some(0x34));
+        // The remaining sub-columns and the row below the rectangle are untouched.
+        assert_eq!(app.field_at(4, 2), Some(1));
+        assert_eq!(app.field_at(4, 3), Some(0x01));
+        assert_eq!(app.field_at(5, 2), Some(2));
+        assert_eq!(app.field_at(5, 3), Some(0x03));
+        assert_eq!(app.field_at(6, 0), None);
+    }
+
+    #[test]
+    fn single_cell_copy_paste_is_a_single_field_operation() {
+        let mut app = blank();
+        set_row(&mut app, 0, 0, Some(60), Some(0x12), Some(5), Some((0x0D, 0x03)));
+        set_row(&mut app, 0, 4, Some(70), Some(0xAA), Some(1), Some((0x01, 0x02)));
+        // Collapsed selection: one cell only.
+        app.cursor = cell(0, 0);
+        app.copy_selection();
+        assert_eq!(app.clipboard, vec![vec![Some(60)]]);
+        app.cursor = cell(4, 0);
+        app.paste_clipboard();
+        assert_eq!(app.field_at(4, 0), Some(60));
+        assert_eq!(app.field_at(4, 1), Some(0xAA));
+        assert_eq!(app.field_at(4, 2), Some(1));
+        assert_eq!(app.field_at(4, 3), Some(0x01));
+        assert_eq!(app.field_at(4, 4), Some(0x02));
+        assert_eq!(app.field_at(5, 0), None);
+    }
+
+    #[test]
+    fn effect_kind_and_value_copy_as_independent_subcolumns() {
+        let mut app = blank();
+        set_row(&mut app, 0, 0, Some(60), None, None, Some((0x0D, 0x03)));
+        set_row(&mut app, 0, 4, None, None, None, Some((0xF0, 0x09)));
+        // Copy only the fx value (local index 4) and paste over the destination's.
+        app.cursor = cell(0, 4);
+        app.copy_selection();
+        app.cursor = cell(4, 4);
+        app.paste_clipboard();
+        assert_eq!(app.field_at(4, 3), Some(0xF0), "fx kind preserved");
+        assert_eq!(app.field_at(4, 4), Some(0x03), "fx value replaced");
+        // Copy only the fx kind (local index 3) and paste over the destination's.
+        app.cursor = cell(0, 3);
+        app.copy_selection();
+        app.cursor = cell(4, 3);
+        app.paste_clipboard();
+        assert_eq!(app.field_at(4, 3), Some(0x0D), "fx kind replaced");
+        assert_eq!(app.field_at(4, 4), Some(0x03), "fx value preserved");
+    }
+
+    #[test]
+    fn paste_clips_the_rectangle_at_the_grid_edges() {
+        let mut app = blank();
+        set_row(&mut app, 0, 0, Some(60), Some(0x12), Some(5), Some((0x0D, 0x03)));
+        set_row(&mut app, 0, 1, Some(62), Some(0x34), Some(6), Some((0xF0, 0x04)));
+        app.anchor = Some(cell(0, 0));
+        app.cursor = cell(1, 1);
+        app.copy_selection();
+        let last_row = app.song.pattern_length - 1;
+        let last_field = app.total_fields() - 1;
+        set_row(&mut app, 2, last_row, None, None, None, Some((0x0D, 0x03)));
+        app.cursor = cell(last_row, last_field);
+        app.paste_clipboard();
+        // Only the top-left cell of the copied rect fits at the bottom-right.
+        assert_eq!(app.field_at(last_row, last_field), Some(60));
+        assert_eq!(
+            app.field_at(last_row, last_field - 1),
+            Some(0x0D),
+            "the destination effect kind was not part of the clip"
+        );
+        assert_eq!(
+            app.field_at(last_row - 1, last_field),
+            None,
+            "the second clipboard row was clipped away"
+        );
+    }
+
+    #[test]
+    fn delete_clears_only_the_selected_cells() {
+        let mut app = blank();
+        set_row(&mut app, 0, 0, Some(60), Some(0x12), Some(5), Some((0x0D, 0x03)));
+        set_row(&mut app, 0, 1, Some(62), Some(0x34), Some(6), Some((0xF0, 0x04)));
+        app.anchor = Some(cell(0, 0));
+        app.cursor = cell(1, 0);
+        app.delete();
+        assert_eq!(app.field_at(0, 0), None);
+        assert_eq!(app.field_at(1, 0), None);
+        assert_eq!(app.field_at(0, 1), Some(0x12), "instrument stays");
+        assert_eq!(app.field_at(1, 1), Some(0x34), "instrument stays");
+        assert_eq!(app.field_at(0, 2), Some(5), "volume stays");
+    }
+
+    #[test]
+    fn select_all_selects_every_field_cell_in_the_grid() {
+        let mut app = blank();
+        app.select_all();
+        let expected = SelectionBounds {
+            row0: 0,
+            row1: app.song.pattern_length - 1,
+            field0: 0,
+            field1: app.total_fields() - 1,
+        };
+        assert_eq!(app.selection_bounds(), expected);
+        assert!(app.has_block_selection());
+        assert_eq!(app.cursor, cell(expected.row1, expected.field1));
     }
 
     #[test]

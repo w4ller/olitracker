@@ -81,8 +81,15 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   (decision 11).
 - Undo/redo is snapshot-based at the song level (decision 13).
 - Keyboard is primary. Pattern key map (egui 0.27 / eframe 0.27):
-  - **Move:** Up/Down by row; Left/Right by field; Shift+Up/Down and
-    Shift+Left/Right extend a block selection.
+  - **Move / cell selection:** Up/Down by row; Left/Right by sub-column field
+    (note, instrument, volume, effect kind, effect parameter, then the next
+    channel). Shift+Up/Down/Left/Right extend a cell-level rectangular selection
+    over `(row, global field)` space: the anchor stays fixed and the cursor
+    follows the moving edge (Shift+Down on a note cell selects just that one
+    note column; Shift+Right then Shift+Down selects note+instrument over two
+    rows; Shift+Left/Up invert the same way, clamped at the grid edges). Escape
+    or any unshifted arrow clears the selection; unshifted arrows still move the
+    cursor exactly as before.
   - **Notes:** lower row `Z S X D C V G B H N J M` is the base octave; upper row
     `Q 2 W 3 E R 5 T 6 Y 7 U I` is one octave higher (`Q` = `C` of base+1). Base
     octave defaults to 3 (`Z` = `C-3`, `Q` = `C-4`).
@@ -119,8 +126,13 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
     keep their normal egui focus navigation. (egui 0.27 resolves the Tab focus
     move in `begin_pass`, before `update`, so the editor cancels it there rather
     than consuming the key.)
-  - **Clipboard:** Ctrl+C / Ctrl+X / Ctrl+V copy/cut/paste the block; Ctrl+A
-    selects all; Ctrl+Z / Ctrl+Y undo/redo. In egui 0.27 copy/cut/paste arrive as
+  - **Clipboard:** Ctrl+C / Ctrl+X / Ctrl+V copy/cut/paste only the selected
+    rectangular block of sub-column cells (a collapsed selection is a single
+    cell). Paste starts at the cursor, keeps the copied rectangle's shape and
+    clips at the pattern and field-grid edges; fx kind and fx value are separate
+    cells (a non-empty paste updates only its half, an empty one clears the
+    effect slot, matching Delete). Ctrl+A selects the whole grid; Ctrl+Z /
+    Ctrl+Y undo/redo. In egui 0.27 copy/cut/paste arrive as
     `Event::Copy`/`Event::Cut`/`Event::Paste`, not key events.
   - **Transport:** Enter toggles playback (Play from song start when stopped,
     Stop when playing). Esc is unassigned. The transport bar also has **Play
@@ -181,17 +193,35 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
 - **Actions:** cursor navigation; note/instrument/volume/effect entry (a typed
   note stamps the selected instrument + default volume, see conventions; the
   volume byte is one nibble, so a hex key sets it while instrument/effect bytes
-  shift); `OFF` / empty; row/block select, copy, paste, delete; **insert row** /
-  **delete row** via the `+row`/`-row` toolbar buttons (shift the rows, keep the
-  global length — `Song::insert_row`/`Song::delete_row`); effect-column count via
-  the `fx cols` control; column greying driven by the target profile;
-  play-from-cursor.
+  shift); `OFF` / empty; cell-block select, copy, paste, delete (only the
+  selected sub-column fields; a collapsed selection is a single-cell operation);
+  **insert row** / **delete row** via the `+row`/`-row` toolbar buttons (shift
+  the rows, keep the global length — `Song::insert_row`/`Song::delete_row`);
+  effect-column count via the `fx cols` control; column greying driven by the
+  target profile; play-from-cursor.
+- **Cell selection:** an anchor cell plus the cursor cell form a rectangular
+  block in `(row, global sub-column field)` space (the global field index runs
+  across all channels; fields are note, instrument, volume, and kind/param per
+  effect column). `SelectionRect::extended` is the pure anchor-fixed,
+  edge-clamped math (`SelectionRect::bounds` normalizes inverted drags) and
+  `OliTrackerApp::selection_bounds` returns the inclusive bounds. The painter
+  fills only the selected cell runs (never whole rows/channels, inter-channel
+  gaps unhighlighted) and the cursor fill remains one field cell.
 - **Playback follow:** while playing, the window follows the playing order by
   default (toolbar `follow` toggle) and each channel header shows that channel's
   pattern index (`CHn XX`). The sounding row is highlighted; turning follow off
   keeps the shown order fixed so a different order can be edited during playback.
   The playing-row/order highlight and the pattern header index both read the
   read-only `Engine::position()` playhead shared through an `AtomicUsize`.
+  While the playing row is highlighted the grid also keeps it visible
+  vertically: `follow_offset` is page-style (when the playing row leaves the
+  viewport the view jumps so the row is the first visible one, clamped to the
+  last full window, and row 0 returns to the top with the headers after a loop).
+  A manual wheel scroll stays where the user left it until the playing row
+  leaves the window, at which point follow snaps again; stopped playback leaves
+  the view put. `OliTrackerApp::pattern_top_row` (UI state, never saved) records
+  the top scroll row (headers are scroll rows 0 and 1) for the next follow
+  decision.
 - **Grid geometry (one source of truth, `ui::windows::pattern_geometry`):** the
   grid is a single fixed-size allocation painted with the `Painter` (never an
   auto-sized `Grid`), so the text length of a cell can never move a column.
@@ -511,9 +541,10 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
 The eframe frontend is split into modules (step 8a). `ui/src/main.rs` only starts
 eframe; state + layout live in `app`, each panel/menu in `windows`:
 
-- `app.rs` — `OliTrackerApp` (song, selection, placeholder undo stack, audio
-  stream/error, window visibility, file browser + remembered directories, export
-  folder, status, `tabs`, `orders_top_row`) and `update`, which builds the fixed
+- `app.rs` — `OliTrackerApp` (song, list/editor selection, cell-level pattern
+  selection + clipboard, placeholder undo stack, audio stream/error, window
+  visibility, file browser + remembered directories, export folder, status,
+  `tabs`, `orders_top_row`, `pattern_top_row`) and `update`, which builds the fixed
   panel layout (top menu + transport, left column, right editor panel, central
   pattern, bottom status) and delegates to the modules below. Also holds the
   unchanged cpal playback helpers, the atomic `.olt` save and
