@@ -817,6 +817,48 @@ impl Song {
         idx
     }
 
+    /// Swap two orders (rows of `orders`), for the move-order-up/down commands.
+    /// Returns `true` when both indices are in range and different; otherwise
+    /// nothing changes and it returns `false`. An order cell is just a pattern
+    /// index, so no pattern data moves (an order may still repeat another
+    /// order's pattern).
+    pub fn swap_orders(&mut self, a: usize, b: usize) -> bool {
+        if a == b || a >= self.orders.len() || b >= self.orders.len() {
+            return false;
+        }
+        self.orders.swap(a, b);
+        true
+    }
+
+    /// Deep-clone the pattern `src` of channel `ch` into a **new** pattern
+    /// appended to every channel's pool (channels are first padded so the pool
+    /// stays rectangular), returning the new pattern index. Returns `None` when
+    /// `ch` or `src` is out of range (never panics on edited indices). The copy
+    /// is independent: editing it never touches the source pattern.
+    pub fn clone_pattern_into(&mut self, ch: usize, src: usize) -> Option<usize> {
+        let src_ok = self
+            .patterns
+            .get(ch)
+            .map(|pool| src < pool.len())
+            .unwrap_or(false);
+        if !src_ok {
+            return None;
+        }
+        let idx = self.patterns.iter().map(Vec::len).max().unwrap_or(0);
+        let copy = self.patterns[ch][src].clone();
+        for (c, channel) in self.patterns.iter_mut().enumerate() {
+            while channel.len() < idx {
+                channel.push(Pattern::new(self.pattern_length));
+            }
+            if c == ch {
+                channel.push(copy.clone());
+            } else {
+                channel.push(Pattern::new(self.pattern_length));
+            }
+        }
+        Some(idx)
+    }
+
     /// Insert an empty row at `row` in **every channel's** pattern referenced at
     /// `order`, shifting later rows down. The global pattern length is preserved:
     /// the row pushed past the end is dropped (its non-empty count is returned, 0
@@ -1498,6 +1540,48 @@ mod tests {
             assert_eq!(song.patterns[ch][idx].rows.len(), song.pattern_length);
             assert!(song.patterns[ch][idx].rows.iter().all(Row::is_empty));
         }
+    }
+
+    #[test]
+    fn swap_orders_swaps_rows_and_refuses_out_of_range() {
+        let mut song = Song::new(Target::Th3V03);
+        song.orders = vec![[0, 1, 2], [3, 4, 5], [6, 7, 8]];
+        assert!(song.swap_orders(0, 2));
+        assert_eq!(song.orders, vec![[6, 7, 8], [3, 4, 5], [0, 1, 2]]);
+        // A self-swap or an out-of-range index is a no-op that reports false.
+        assert!(!song.swap_orders(1, 1));
+        assert!(!song.swap_orders(0, 3));
+        assert!(!song.swap_orders(3, 0));
+        assert_eq!(song.orders, vec![[6, 7, 8], [3, 4, 5], [0, 1, 2]]);
+    }
+
+    #[test]
+    fn clone_pattern_into_appends_an_independent_copy() {
+        let mut song = Song::new(Target::Th3V03);
+        song.set_pattern_length(4);
+        song.patterns[1][0].rows[2].note = Some(42);
+        let before = song.patterns[1].len();
+
+        let idx = song
+            .clone_pattern_into(1, 0)
+            .expect("pattern 0 exists on channel 1");
+        assert_eq!(idx, before);
+        // Every channel gets the new pool slot and stays rectangular.
+        for ch in 0..3 {
+            assert_eq!(song.patterns[ch].len(), before + 1, "channel {ch}");
+            assert_eq!(song.patterns[ch][idx].rows.len(), song.pattern_length);
+        }
+        // The copy carries the source data; the other channels get empty patterns.
+        assert_eq!(song.patterns[1][idx].rows[2].note, Some(42));
+        assert!(song.patterns[0][idx].rows.iter().all(Row::is_empty));
+        // Deep copy: editing the clone never touches the source.
+        song.patterns[1][idx].rows[2].note = Some(60);
+        assert_eq!(song.patterns[1][0].rows[2].note, Some(42));
+
+        // Out-of-range channel or source is refused without touching the pools.
+        assert_eq!(song.clone_pattern_into(9, 0), None);
+        assert_eq!(song.clone_pattern_into(1, 99), None);
+        assert_eq!(song.patterns[1].len(), before + 1);
     }
 
     #[test]
