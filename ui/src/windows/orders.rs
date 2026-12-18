@@ -49,11 +49,13 @@ pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
     // Snapshot orders so we can mutate `app` while iterating the grid.
     let orders = app.song.orders.clone();
     let current = app.current_order;
-    let cursor = app.order_cursor;
     let focus_orders = app.focus == EditFocus::Orders;
+    let channels = app.channel_count();
+    // The highlighted cell follows the shared cursor: the shown order (row) and
+    // the pattern-view cursor's channel (column) — see [`highlighted_cell`].
+    let cursor = highlighted_cell(orders.len(), current, app.cursor_channel(), channels);
     // Order currently playing back, if any (shared with the audio callback).
     let playing_order = app.playing_position().map(|(order, _)| order);
-    let channels = app.channel_count();
 
     // Rows visible at the current panel height: the area is user-resizable (see
     // [`crate::windows::columns::left`]), so this changes when the separator is
@@ -146,7 +148,7 @@ fn grid(
                     if resp.clicked() {
                         super::surrender_focus(ui.ctx());
                         app.focus = EditFocus::Orders;
-                        app.order_cursor = (o, ch);
+                        app.set_cursor_channel(ch);
                         app.select_order(o);
                     }
                 }
@@ -154,6 +156,23 @@ fn grid(
                 ui.end_row();
             }
         });
+}
+
+/// The orders cell the shared cursor points at: the shown order (row) and the
+/// pattern-view cursor's channel (column), both clamped into the grid.
+///
+/// The orders window highlights this one cell and the hex entry edits it, so the
+/// two windows share a single cursor (the pattern-view cursor's channel picks the
+/// orders column). Pure, so the link is testable without a frame.
+pub fn highlighted_cell(
+    order_count: usize,
+    current_order: usize,
+    cursor_channel: usize,
+    channels: usize,
+) -> (usize, usize) {
+    let row = current_order.min(order_count.saturating_sub(1));
+    let col = cursor_channel.min(channels.saturating_sub(1));
+    (row, col)
 }
 
 /// Smallest scroll offset **in rows** that brings `target` inside a window of
@@ -214,7 +233,18 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::ensure_visible;
+    use super::{ensure_visible, highlighted_cell};
+
+    #[test]
+    fn the_highlighted_cell_follows_the_shown_order_and_cursor_channel() {
+        // Row = shown order, column = pattern-view cursor channel.
+        assert_eq!(highlighted_cell(4, 2, 1, 3), (2, 1));
+        assert_eq!(highlighted_cell(8, 0, 2, 3), (0, 2));
+        // Out-of-range inputs are clamped into the grid instead of panicking.
+        assert_eq!(highlighted_cell(4, 9, 7, 3), (3, 2));
+        assert_eq!(highlighted_cell(0, 5, 1, 3), (0, 1));
+        assert_eq!(highlighted_cell(4, 0, 0, 0), (0, 0));
+    }
 
     #[test]
     fn a_visible_target_is_left_alone() {

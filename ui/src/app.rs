@@ -1728,31 +1728,46 @@ impl OliTrackerApp {
             return;
         }
         self.current_order = order.min(self.song.orders.len() - 1);
-        self.order_cursor.0 = self.current_order;
+        self.order_cursor = (self.current_order, self.cursor_channel());
         self.anchor = None;
     }
 
-    /// Move the orders edit cursor by rows (also switches the shown order).
+    /// Move the orders cursor by rows (also switches the shown order).
     pub fn order_move_row(&mut self, delta: isize) {
         let n = self.song.orders.len().max(1) as isize;
-        let o = (self.order_cursor.0 as isize + delta).clamp(0, n - 1) as usize;
-        self.order_cursor.0 = o;
+        let o = (self.current_order as isize + delta).clamp(0, n - 1) as usize;
         self.current_order = o;
+        self.order_cursor = (o, self.cursor_channel());
         self.anchor = None;
     }
 
-    /// Move the orders edit cursor across channels.
+    /// Put the pattern-view cursor on channel `ch` (keeping its row and local
+    /// field). The orders highlight and edit column follow this channel, so
+    /// clicking an order cell or moving across orders channels moves the
+    /// pattern cursor's channel too.
+    pub fn set_cursor_channel(&mut self, ch: usize) {
+        let n = self.channel_count().max(1);
+        let ch = ch.min(n - 1);
+        let local = self.cursor_local();
+        self.cursor.field = (ch * self.fields_per_channel() + local).min(self.total_fields() - 1);
+        self.anchor = None;
+    }
+
+    /// Move the orders cursor across channels (moves the shared pattern-view
+    /// cursor, so the highlighted orders column follows).
     pub fn order_move_channel(&mut self, delta: isize) {
         let n = self.channel_count().max(1) as isize;
-        let ch = (self.order_cursor.1 as isize + delta).clamp(0, n - 1) as usize;
+        let ch = (self.cursor_channel() as isize + delta).clamp(0, n - 1) as usize;
+        self.set_cursor_channel(ch);
         self.order_cursor.1 = ch;
     }
 
-    /// Enter one hex nibble into the cursor order cell's pattern index, clamped to
-    /// an existing pattern for that channel.
+    /// Enter one hex nibble into the highlighted order cell's pattern index,
+    /// clamped to an existing pattern for that channel. The cell is
+    /// `(current_order, cursor_channel())`, the same cell the grid highlights.
     pub fn enter_order_hex(&mut self, digit: u8) {
         let digit = digit & 0x0F;
-        let (order, ch) = self.order_cursor;
+        let (order, ch) = (self.current_order, self.cursor_channel());
         if ch >= self.channel_count() {
             return;
         }
@@ -1778,7 +1793,7 @@ impl OliTrackerApp {
         self.push_undo();
         self.song.orders.push([0, 0, 0]);
         self.current_order = self.song.orders.len() - 1;
-        self.order_cursor = (self.current_order, 0);
+        self.order_cursor = (self.current_order, self.cursor_channel());
         self.status = Some("Added order".to_owned());
     }
 
@@ -1791,7 +1806,7 @@ impl OliTrackerApp {
         self.push_undo();
         self.song.orders.insert(order + 1, copy);
         self.current_order = order + 1;
-        self.order_cursor = (self.current_order, 0);
+        self.order_cursor = (self.current_order, self.cursor_channel());
         self.status = Some("Duplicated order".to_owned());
     }
 
@@ -1804,16 +1819,16 @@ impl OliTrackerApp {
         self.push_undo();
         self.song.orders.remove(order);
         self.current_order = order.min(self.song.orders.len() - 1);
-        self.order_cursor = (self.current_order, 0);
+        self.order_cursor = (self.current_order, self.cursor_channel());
         self.status = Some("Removed order".to_owned());
     }
 
-    /// Create a new pattern (appended to every channel) and point the cursor
-    /// order cell at it.
+    /// Create a new pattern (appended to every channel) and point the
+    /// highlighted order cell at it.
     pub fn create_pattern(&mut self) {
         self.push_undo();
         let idx = self.song.add_pattern();
-        let (order, ch) = self.order_cursor;
+        let (order, ch) = (self.current_order, self.cursor_channel());
         if let Some(o) = self.song.orders.get_mut(order) {
             o[ch] = idx as u8;
         }
@@ -3828,10 +3843,31 @@ mod tests {
     #[test]
     fn enter_order_hex_clamps_to_existing_patterns() {
         let mut app = blank();
-        // Only pattern 0 exists for each channel here.
-        app.order_cursor = (0, 1);
-        app.enter_order_hex(0x5); // 0x05 clamps to the only pattern, 0
-        assert_eq!(app.song.orders[0][1], 0);
+        // Give every channel a second pattern so the clamp target is non-zero.
+        app.song.add_pattern();
+        app.set_cursor_channel(1);
+        assert_eq!(app.cursor_channel(), 1);
+        // (0 << 4) | 5 = 5 clamps to the last existing pattern (1).
+        app.enter_order_hex(0x5);
+        assert_eq!(app.song.orders[0][1], 1);
+        assert_eq!(app.song.orders[0][0], 0, "the cursor channel is the edited cell");
+    }
+
+    #[test]
+    fn orders_column_follows_the_pattern_cursor_channel() {
+        let mut app = blank();
+        app.cursor = PatternCursor { row: 3, field: 1 };
+        app.set_cursor_channel(2);
+        assert_eq!(app.cursor_channel(), 2);
+        assert_eq!(app.cursor.row, 3, "the row is kept");
+        assert_eq!(app.cursor_local(), 1, "the local field is kept");
+
+        // Arrow keys in the orders window move the shared channel cursor.
+        app.order_move_channel(-1);
+        assert_eq!(app.cursor_channel(), 1);
+        assert_eq!(app.order_cursor, (0, 1));
+        app.order_move_channel(1);
+        assert_eq!(app.cursor_channel(), 2);
     }
 
     #[test]
