@@ -950,6 +950,43 @@
         Speed panel, `speed.rs` code-layout note; radio tooltips in
         `windows/speed.rs`.
 
+- [x] **Furnace-style order management** — UI + two std-only model helpers; no
+      TH3 layout, timing, player, `.olt` format or exporter change.
+      - **Model:** `Song::swap_orders(a, b) -> bool` and
+        `Song::clone_pattern_into(ch, src) -> Option<usize>` (`core/src/song.rs`).
+      - **Shared cursor:** the orders highlight/edited cell is
+        `(current_order, cursor_channel())` via the pure, unit-tested
+        `windows::orders::highlighted_cell`; clicking a cell / Left-Right move
+        the pattern cursor channel (`set_cursor_channel`), `enter_order_hex`
+        and `create_pattern` edit that cell (`order_cursor` kept in sync).
+      - **Commands:** `move_order(±1)` (swap, no-op without undo at the ends),
+        `duplicate_order_at_end()` (shallow), `deep_clone_order()` (per-channel
+        pattern copies, new order below; right-click on a row or cell, no
+        confirmation); buttons `up`, `down`, `dup end`; `Alt+Up`/`Alt+Down`
+        matched before plain arrows.
+      - **Modes** (session state only, defaults `ClickToChange` / `One`):
+        `OrderEditMode::{ClickToChange, TypeNoScroll, TypeScrollHorizontal,
+        TypeScrollVertical}` and `OrderChangeMode::{One, EntireRow}` combo
+        boxes; Click to change = left +1 / Shift+left −1 on the shown order's
+        cell; entire row applies typed values and nudges to every channel
+        (clamped per channel).
+      - **Two-digit entry:** `OliTrackerApp::order_typed` buffers the high
+        nibble; the second digit commits `(hi << 4) | digit`, clamped to
+        existing patterns and never above `0xFF` (one undo step), then advances
+        per edit mode. Gated on `EditFocus::Orders` and skipped behind a text
+        field, file browser, `confirm` or `save_changes`; half-typed nibbles are
+        dropped on focus loss/mode switch/cursor moves.
+      - Tests: core +2 (`swap_orders_swaps_rows_and_refuses_out_of_range`,
+        `clone_pattern_into_appends_an_independent_copy`); UI +12 (highlight
+        cell, column link, move/dup/clone, Alt vs plain arrows, mode defaults,
+        two-digit buffer/clamp/0xFF, each scroll mode, entire-row, gating by
+        focus/modal/browser/text field). Gates: UI 189 → 201 passed / 0 failed /
+        1 ignored; core lib 73 → 75; every other core target green; only the two
+        pre-existing external `songs_conformance` failures remain (read-only
+        `olitracker3v_asm` manifest drift); build all-targets warning-free.
+      - Docs: `docs/UI_SPEC.md` Orders window, code-layout, step narrative;
+        `memory-bank/activeContext.md` section; this entry + smoke-test item.
+
 ## In progress
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
 - [ ] User smoke test of the UI audio preview (`cargo run -p olitracker-ui`).
@@ -980,6 +1017,17 @@
       from order 00, Play order past the shown order) and leave the radio
       alone; Enter still stops while playing and does nothing behind the
       save-changes modal.
+- [ ] User smoke test of **Furnace-style order management**: the orders grid
+      highlights `(shown order, pattern cursor channel)` (clicking a cell moves
+      the pattern cursor to that channel; the green playing row stays on top);
+      `up` / `down` and `Alt+Up` / `Alt+Down` swap the selected order (no-op at
+      the ends), `dup end` appends a shallow copy, right-click on a row/cell
+      deep-clones the order into fresh patterns (no dialog, Undo restores);
+      typing two hex digits sets the pattern index (clamped, one undo); the two
+      combo boxes switch the edit mode (Click to change / don't scroll / scroll
+      horizontally / scroll vertically) and change mode (one / entire row),
+      defaulting to Click to change / one; typing is ignored behind the file
+      browser, a modal or a focused field.
 
 ## Backlog
 

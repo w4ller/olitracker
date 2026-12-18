@@ -205,11 +205,61 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
 - **Purpose:** arrange patterns per channel per order.
 - **Data read/written:** `song.orders` — one column per channel, one pattern
   index per channel (decision 5).
-- **Actions:** add/remove/reorder orders, edit a pattern index (hex), insert a new
-  pattern, play from order. Channel count comes from the target profile
+- **Actions:** add/duplicate/duplicate-at-end/remove orders, move the selected
+  order up or down, edit a pattern index (two-digit hex), insert a new pattern,
+  deep-clone an order. Channel count comes from the target profile
   (decision 11). The order row (and its cells) currently sounding during playback
   is highlighted green (shared `Engine::position()` playhead) and the follow
   scrolls that order into view when it leaves the visible rows.
+- **Shared cursor (Furnace-style link):** the highlighted cell is
+  `(current_order, cursor_channel())` — the shown order row and the pattern-view
+  cursor's channel — computed by the pure `windows::orders::highlighted_cell`
+  (clamped into the grid, unit-tested). The blue cursor cell is drawn only while
+  the Orders window owns the keyboard (`EditFocus::Orders`); the green playing
+  row stays on top. Clicking an order cell puts the pattern cursor on that column
+  (`OliTrackerApp::set_cursor_channel`); Left/Right (`order_move_channel`) move
+  the same channel cursor, while Up/Down (`order_move_row`) switch the shown
+  order (and the pattern window's order). Hex entry edits this shared cell.
+- **Buttons (above the grid):** `+ order`, `dup` (insert a shallow copy right
+  after the selected order), `remove`, `+ pattern` (append a new pattern and
+  point the highlighted cell at it), `up` / `down` (move the selected order one
+  row, swapping it with its neighbour — also **Alt+Up / Alt+Down** in the grid),
+  `dup end` (append a shallow copy of the selected order to the end of the song).
+  Every command pushes one undo snapshot and keeps the moved/copied order
+  selected; a move past either end is a no-op with no undo step.
+- **Deep clone:** **right-click** on an order row or cell deep-clones that order
+  (no confirmation dialog): every channel's referenced pattern is copied into a
+  fresh independent pattern (`core::song::Song::clone_pattern_into`, which pads
+  the other channels with empty patterns so the pools stay rectangular), the new
+  order is inserted right below the source and selected. A cell whose pattern
+  cannot be cloned (out-of-range index or the 256-pattern ceiling) keeps its
+  original index. One undo snapshot.
+- **Order edit mode** (combo box, session state only — never saved in `.olt`,
+  never dirty, never undone; default **Click to change**):
+  - **Click to change** — left-click on the shown order's cell adds 1
+    (Shift+left-click subtracts 1), clamped to an existing pattern / 0; clicking
+    another order's cell only selects that order first. Hex typing still works
+    and does not scroll.
+  - **Select and type (don't scroll)** — type two hex digits; the cursor stays.
+  - **Select and type (scroll horizontally)** — after the second digit move to
+    the next channel, wrapping to CH1.
+  - **Select and type (scroll vertically)** — after the second digit move to the
+    next order, clamped at the last order.
+- **Order change mode** (combo box, session state only; default **one**):
+  - **one** — an edit (typed value or click nudge) touches only the highlighted
+    channel's cell.
+  - **entire row** — the same edit (typed value or ±1) is applied to every
+    channel's cell of the order row, each clamped to its own channel's existing
+    patterns.
+- **Two-digit hex entry:** the first nibble is buffered in
+  `OliTrackerApp::order_typed` (no write, no undo step yet); the second commits
+  `(hi << 4) | digit`, clamped to the last existing pattern of each edited
+  channel and never above `0xFF`. One undo snapshot per committed entry. Moving
+  the cursor, switching order, changing the edit mode, leaving the Orders focus
+  or a dialog opening drops a half-typed nibble. Typing is gated on
+  `EditFocus::Orders` and ignored while a text field/DragValue has focus or the
+  file browser, "save changes?" modal or yes/no confirmation is open (the same
+  guard as the transport keys).
 - **Not copied from Furnace:** per-order tempo/name columns and multiple
   subsongs (out of scope).
 
@@ -674,7 +724,10 @@ eframe; state + layout live in `app`, each panel/menu in `windows`:
   the *link tabs* toggle) and the shared tab-bar renderer; pure selection logic
   with unit tests (step 8g).
 - `windows/orders.rs`, `windows/pattern.rs`, `windows/lists.rs` — main windows
-  (`orders::ensure_visible` is the unit-tested follow math).
+  (`orders::ensure_visible` is the unit-tested follow math, and
+  `orders::highlighted_cell` is the pure shared-cursor cell; the orders window
+  also owns the order edit/change mode combo boxes and the `Alt+Up/Down` /
+  right-click handlers).
 - `windows/instrument_editor.rs`, `windows/wavetable_editor.rs`,
   `windows/sample_editor.rs` — the three editors (one per tab of the right panel).
 - `windows/export_popup.rs` — TH3 export popup (with the folder picker).
@@ -725,4 +778,16 @@ so `.olt` content, the TH3 layouts and the exported `.bin` bytes are unchanged
 (the export folder is UI state). The unsaved-changes guard adds the `dirty` flag,
 the "save changes?" modal and the window-close interception / dirty title sync
 in `frame` (see the section above); no `.olt`, TH3, timing or player change.
+
+Furnace-style **order management** adds: the shared-cursor highlight (row =
+`current_order`, column = `cursor_channel()`), the `up`/`down` (Alt+Up/Alt+Down)
+order moves and `dup end` (shallow copy at the end), right-click deep clone
+(per-channel pattern copies through `Song::clone_pattern_into`, no confirmation),
+and the two session-only order settings (four **order edit modes** with a
+two-digit nibble buffer in `OliTrackerApp::order_typed`, and the **order change
+mode** one / entire row) in `windows/orders.rs`. Model helpers added:
+`Song::swap_orders` and `Song::clone_pattern_into`. Existing order typing now
+uses two digits, clamps to existing patterns, never exceeds `0xFF`, and is
+gated behind no dialog/browser/text field; no TH3 layout, timing, player,
+`.olt` format or exporter change.
 

@@ -1063,3 +1063,51 @@ byte for byte; `git am` also works once the user's work-in-progress is committed
   ignored excluding the two pre-existing external `songs_conformance` failures.
 - Docs: `docs/UI_SPEC.md` transport shortcuts, Speed panel, `speed.rs`
   code-layout; `memory-bank/progress.md` entries + smoke-test item.
+
+## Furnace-style order management (done)
+
+- **Model (`core/src/song.rs`, std-only):** `Song::swap_orders(a, b) -> bool`
+  (swaps two order rows, refuses out-of-range/self-swap) and
+  `Song::clone_pattern_into(ch, src) -> Option<usize>` (deep-copies a channel's
+  pattern into a fresh pattern appended to every channel, padding pools to stay
+  rectangular; out-of-range returns `None`). No layout/timing/player change.
+- **Shared cursor (`ui/src/windows/orders.rs` + `ui/src/app.rs`):** the orders
+  highlight/edited cell is `(current_order, cursor_channel())`, computed by the
+  pure, unit-tested `orders::highlighted_cell` (clamped). Clicking an order cell
+  calls `set_cursor_channel(ch)`; `order_move_channel` moves the shared pattern
+  cursor channel; `enter_order_hex`/`create_pattern` edit the shared cell;
+  `order_cursor` stays as the synced mirror. Blue cursor only while
+  `EditFocus::Orders`, green playing row on top.
+- **Commands:** `move_order(±1)` (swap with neighbour, no-op without undo at the
+  ends), `duplicate_order_at_end()` (shallow copy appended + selected),
+  `deep_clone_order()` (every valid channel's referenced pattern cloned through
+  `clone_pattern_into`, new order inserted below, cells that cannot be cloned
+  keep their index; one undo snapshot each). Buttons `up`/`down`/`dup end`,
+  `Alt+Up`/`Alt+Down` (matched before plain arrows because egui `consume_key`
+  ignores extra Alt) and right-click on an order row/cell = deep clone (no
+  dialog).
+- **Modes (session state only, defaults `ClickToChange` / `One`, reset by
+  `reset_edit_state`, never saved/dirty/undone):** `OrderEditMode` (Click to
+  change; Select and type (don't scroll); (scroll horizontally) wraps channels;
+  (scroll vertically) advances/clamps orders) and `OrderChangeMode` (one /
+  entire row, applied to typed values and click nudges, clamped per channel).
+  Click to change: left click +1, Shift+left −1 on the shown order's cell.
+- **Two-digit buffer:** `OliTrackerApp::order_typed: Option<u8>` holds the high
+  nibble (no write/undo); the second digit writes `(hi << 4) | digit`, clamped
+  to the existing patterns per channel and never above `0xFF`, one undo step,
+  then advance per edit mode. Cursor moves, order ops, mode switches, focus loss
+  and dialogs drop the half-typed nibble. `handle_input` now also skips while a
+  text field is focused or `confirm`/`save_changes` is open (browser already
+  did).
+- Tests: core +2 (`swap_orders_swaps_rows_and_refuses_out_of_range`,
+  `clone_pattern_into_appends_an_independent_copy`); UI +12 (highlight cell,
+  column link, move/dup/clone, Alt vs plain arrows, mode defaults, two-digit
+  buffer/clamp/0xFF, each scroll mode, entire-row, gating by focus/modal/
+  browser/text field). UI 189 → 201 passed / 0 failed / 1 ignored; core lib
+  73 → 75; all core targets green except the two pre-existing external
+  `songs_conformance` failures (read-only `olitracker3v_asm` manifest drift);
+  build all-targets warning-free.
+- Commits: `core: add order swap and pattern deep-clone helpers`,
+  `ui: orders highlight and edit column follow the pattern cursor channel`,
+  `ui: move, duplicate-at-end and deep-clone order commands`,
+  `ui: order edit/change modes and two-digit order entry`, docs commit.
