@@ -13,15 +13,45 @@
 use eframe::egui;
 
 use super::{take_hex, take_key, take_key_mod};
-use crate::app::{EditFocus, OliTrackerApp};
+use crate::app::{EditFocus, OliTrackerApp, OrderChangeMode, OrderEditMode};
 
 /// Background of the orders edit cursor cell.
 const CURSOR_BG: egui::Color32 = egui::Color32::from_rgb(52, 82, 132);
 /// Background of the order row that is currently playing.
 const PLAY_BG: egui::Color32 = egui::Color32::from_rgb(28, 66, 38);
 
+/// The four order edit modes, in the combo-box order (Furnace's order).
+const ORDER_EDIT_MODES: [OrderEditMode; 4] = [
+    OrderEditMode::ClickToChange,
+    OrderEditMode::TypeNoScroll,
+    OrderEditMode::TypeScrollHorizontal,
+    OrderEditMode::TypeScrollVertical,
+];
+
+/// Label shown for an [`OrderEditMode`] (Furnace's names).
+fn edit_mode_label(mode: OrderEditMode) -> &'static str {
+    match mode {
+        OrderEditMode::ClickToChange => "Click to change",
+        OrderEditMode::TypeNoScroll => "Select and type (don't scroll)",
+        OrderEditMode::TypeScrollHorizontal => "Select and type (scroll horizontally)",
+        OrderEditMode::TypeScrollVertical => "Select and type (scroll vertically)",
+    }
+}
+
+/// Label shown for an [`OrderChangeMode`] (Furnace's names).
+fn change_mode_label(mode: OrderChangeMode) -> &'static str {
+    match mode {
+        OrderChangeMode::One => "one",
+        OrderChangeMode::EntireRow => "entire row",
+    }
+}
+
 /// Render the orders grid into the given UI (top half of the left column).
 pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
+    // A half-typed index belongs to the orders window: dropping focus abandons it.
+    if app.focus != EditFocus::Orders {
+        app.order_typed = None;
+    }
     handle_input(app, ui.ctx());
     ui.heading("Orders");
 
@@ -59,11 +89,47 @@ pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         {
             app.duplicate_order_at_end();
         }
+
+        // Order edit mode and order change mode: session-only settings (never
+        // saved, never dirty, never undone), modelled on Furnace's two order
+        // buttons. Compact combo boxes so the active mode is readable.
+        let edit_combo = egui::ComboBox::from_id_source("order_edit_mode")
+            .selected_text(edit_mode_label(app.order_edit_mode))
+            .width(170.0)
+            .show_ui(ui, |ui| {
+                for mode in ORDER_EDIT_MODES {
+                    if ui
+                        .selectable_value(&mut app.order_edit_mode, mode, edit_mode_label(mode))
+                        .changed()
+                    {
+                        app.order_typed = None;
+                    }
+                }
+            });
+        edit_combo.response.on_hover_text(
+            "Order edit mode (session only): click-to-change or select-and-type, \
+             with optional cursor scroll after the second hex digit.",
+        );
+        let change_combo = egui::ComboBox::from_id_source("order_change_mode")
+            .selected_text(change_mode_label(app.order_change_mode))
+            .width(90.0)
+            .show_ui(ui, |ui| {
+                for mode in [OrderChangeMode::One, OrderChangeMode::EntireRow] {
+                    ui.selectable_value(&mut app.order_change_mode, mode, change_mode_label(mode));
+                }
+            });
+        change_combo.response.on_hover_text(
+            "Order change mode (session only): change only the highlighted cell \
+             or every channel of the order row.",
+        );
     });
     ui.label(
-        egui::RichText::new("click a row to show it · hex in a cell (Ins/Delete)")
-            .small()
-            .weak(),
+        egui::RichText::new(
+            "click a row to show it · click/type a cell · right-click deep-clones · \
+             Alt+Up/Down moves",
+        )
+        .small()
+        .weak(),
     );
     ui.separator();
 
@@ -175,9 +241,18 @@ fn grid(
                         .add(egui::Label::new(rt).selectable(false).sense(egui::Sense::click()));
                     if resp.clicked() {
                         super::surrender_focus(ui.ctx());
+                        let was_shown = app.current_order == o;
                         app.focus = EditFocus::Orders;
                         app.set_cursor_channel(ch);
                         app.select_order(o);
+                        // "Click to change": a click on the shown order's cell
+                        // nudges it (+1, Shift+click -1). Clicking another row
+                        // only selects it, so the first click never edits by
+                        // accident (the same as Furnace).
+                        if was_shown && app.order_edit_mode == OrderEditMode::ClickToChange {
+                            let delta = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
+                            app.nudge_order(o, ch, delta);
+                        }
                     }
                     if resp.secondary_clicked() {
                         // Right-click on an order cell: deep-clone that order.
@@ -233,12 +308,21 @@ pub fn ensure_visible(top: usize, visible: usize, target: usize, total: usize) -
     Some(want.min(max_top))
 }
 
-/// Process keyboard editing for the orders window (only when it has focus).
+/// Process keyboard editing for the orders window (only when it has focus and
+/// no dialog or text field owns the keyboard).
 fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
-    if app.focus != EditFocus::Orders || ctx.wants_keyboard_input() {
+    if app.focus != EditFocus::Orders {
         return;
     }
-    if app.browser.is_some() {
+    // Never edit behind a text field, the file browser or a modal (the "save
+    // changes?" and yes/no confirmation dialogs own the keyboard while open).
+    // A half-typed index is abandoned so it can never combine with a later digit.
+    if ctx.wants_keyboard_input()
+        || app.browser.is_some()
+        || app.confirm.is_some()
+        || app.save_changes.is_some()
+    {
+        app.order_typed = None;
         return;
     }
     // Alt+Up/Alt+Down move the selected order; plain Up/Down move the cursor.

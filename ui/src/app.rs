@@ -534,6 +534,38 @@ pub enum EnterPlayMode {
     Order,
 }
 
+/// How an order-row edit applies: to the highlighted cell alone or to every
+/// channel of the order row (Furnace's "order change mode").
+///
+/// Session state only: never saved in `.olt`, never part of [`Song`], never in
+/// the undo stack, and switching it never marks the song dirty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderChangeMode {
+    /// Change only the highlighted channel's cell.
+    One,
+    /// Change every channel's cell in the order row.
+    EntireRow,
+}
+
+/// How the orders window accepts edits (Furnace's "order edit mode").
+///
+/// Session state only, like [`OrderChangeMode`]. Typing two hex digits always
+/// enters a pattern index; the mode decides whether (and where) the cursor
+/// advances after the second digit, and [`OrderEditMode::ClickToChange`] also
+/// lets a click nudge the value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderEditMode {
+    /// Left-click on the highlighted cell adds 1 (Shift+left subtracts 1);
+    /// typing still enters two digits without moving the cursor.
+    ClickToChange,
+    /// Select and type: two hex digits, the cursor stays put.
+    TypeNoScroll,
+    /// Select and type: two hex digits, then move to the next channel (wraps).
+    TypeScrollHorizontal,
+    /// Select and type: two hex digits, then move to the next order (clamped).
+    TypeScrollVertical,
+}
+
 /// The application. Field visibility is crate-internal so the `windows` modules
 /// can read/write state directly.
 pub struct OliTrackerApp {
@@ -679,7 +711,18 @@ pub struct OliTrackerApp {
     /// the pattern toolbar.
     pub follow_playback: bool,
     /// Orders window cursor `(order, channel)` for hex pattern-index entry.
+    /// Always kept in sync with `(current_order, cursor_channel())`, which is
+    /// the cell the orders grid actually highlights and edits.
     pub order_cursor: (usize, usize),
+    /// How an order-row edit applies: the highlighted cell or the entire row.
+    /// Session state only (never saved in `.olt`, never an undo step).
+    pub order_change_mode: OrderChangeMode,
+    /// How the orders window accepts edits (click to change / select and type
+    /// with optional cursor scroll). Session state only.
+    pub order_edit_mode: OrderEditMode,
+    /// Pending high nibble of a two-digit order pattern-index entry; `None`
+    /// when no edit is half-typed. Session state only.
+    pub order_typed: Option<u8>,
     /// Live playback position packed as `order << 16 | row`, or [`PLAYHEAD_IDLE`].
     /// Order/row of the pattern row currently sounding, for the UI playhead.
     pub playhead: Arc<AtomicUsize>,
@@ -761,6 +804,9 @@ impl Default for OliTrackerApp {
             current_order: 0,
             follow_playback: true,
             order_cursor: (0, 0),
+            order_change_mode: OrderChangeMode::One,
+            order_edit_mode: OrderEditMode::ClickToChange,
+            order_typed: None,
             playhead: Arc::new(AtomicUsize::new(PLAYHEAD_IDLE)),
             export_tempo_mode: TempoMode::Legacy,
             audition_source: AuditionSource::Pattern,
@@ -1235,6 +1281,9 @@ impl OliTrackerApp {
         self.current_order = 0;
         self.follow_playback = true;
         self.order_cursor = (0, 0);
+        self.order_change_mode = OrderChangeMode::One;
+        self.order_edit_mode = OrderEditMode::ClickToChange;
+        self.order_typed = None;
         self.edit_mode = true;
         self.pattern_len_edit = self.song.pattern_length as u32;
         self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);
@@ -1730,6 +1779,7 @@ impl OliTrackerApp {
         self.current_order = order.min(self.song.orders.len() - 1);
         self.order_cursor = (self.current_order, self.cursor_channel());
         self.anchor = None;
+        self.order_typed = None;
     }
 
     /// Move the orders cursor by rows (also switches the shown order).
@@ -1739,6 +1789,7 @@ impl OliTrackerApp {
         self.current_order = o;
         self.order_cursor = (o, self.cursor_channel());
         self.anchor = None;
+        self.order_typed = None;
     }
 
     /// Put the pattern-view cursor on channel `ch` (keeping its row and local
@@ -1751,6 +1802,7 @@ impl OliTrackerApp {
         let local = self.cursor_local();
         self.cursor.field = (ch * self.fields_per_channel() + local).min(self.total_fields() - 1);
         self.anchor = None;
+        self.order_typed = None;
     }
 
     /// Move the orders cursor across channels (moves the shared pattern-view
@@ -1762,29 +1814,91 @@ impl OliTrackerApp {
         self.order_cursor.1 = ch;
     }
 
-    /// Enter one hex nibble into the highlighted order cell's pattern index,
-    /// clamped to an existing pattern for that channel. The cell is
-    /// `(current_order, cursor_channel())`, the same cell the grid highlights.
-    pub fn enter_order_hex(&mut self, digit: u8) {
-        let digit = digit & 0x0F;
-        let (order, ch) = (self.current_order, self.cursor_channel());
-        if ch >= self.channel_count() {
-            return;
-        }
-        let max = self
-            .song
+    /// Highest valid pattern index for channel `ch`, capped at 255 because an
+    /// order cell is a `u8`.
+    fn max_pattern_index(&self, ch: usize) -> u8 {
+        self.song
             .patterns
             .get(ch)
-            .map(|p| p.len())
-            .unwrap_or(1)
-            .saturating_sub(1);
-        let Some(cur) = self.song.orders.get(order).map(|o| o[ch]) else {
+            .map(|pool| pool.len().saturating_sub(1))
+            .unwrap_or(0)
+            .min(u8::MAX as usize) as u8
+    }
+
+    /// Channels an order edit touches: the highlighted one, or every channel
+    /// when [`OrderChangeMode::EntireRow`] is selected.
+    fn order_edit_channels(&self, ch: usize) -> Vec<usize> {
+        match self.order_change_mode {
+            OrderChangeMode::One => vec![ch],
+            OrderChangeMode::EntireRow => (0..self.channel_count()).collect(),
+        }
+    }
+
+    /// Write a pattern index into the highlighted order cell(s), clamped to an
+    /// existing pattern per channel and never above 0xFF. Applies to one channel
+    /// or the whole row per [`OrderChangeMode`]. One undo snapshot; an
+    /// out-of-range order or channel is a no-op.
+    pub fn write_order_value(&mut self, order: usize, ch: usize, value: u8) -> bool {
+        if order >= self.song.orders.len() || ch >= self.channel_count() {
+            return false;
+        }
+        self.push_undo();
+        for c in self.order_edit_channels(ch) {
+            let clamped = value.min(self.max_pattern_index(c));
+            if let Some(o) = self.song.orders.get_mut(order) {
+                o[c] = clamped;
+            }
+        }
+        true
+    }
+
+    /// Nudge the order's pattern index by `delta` (for the click-to-change edit
+    /// mode), clamped between 0 and the last existing pattern per channel.
+    /// Applies to one channel or the whole row per [`OrderChangeMode`]. One undo
+    /// snapshot; an out-of-range order or channel is a no-op.
+    pub fn nudge_order(&mut self, order: usize, ch: usize, delta: i8) -> bool {
+        if order >= self.song.orders.len() || ch >= self.channel_count() {
+            return false;
+        }
+        self.push_undo();
+        for c in self.order_edit_channels(ch) {
+            let cur = self.song.orders.get(order).map(|o| o[c]).unwrap_or(0) as i16;
+            let max = self.max_pattern_index(c) as i16;
+            let next = (cur + delta as i16).clamp(0, max) as u8;
+            if let Some(o) = self.song.orders.get_mut(order) {
+                o[c] = next;
+            }
+        }
+        true
+    }
+
+    /// Enter one hex nibble into the highlighted order cell. Digits collect in
+    /// [`Self::order_typed`] as the high nibble, then the second digit writes
+    /// `hi << 4 | digit` (clamped to an existing pattern, never above 0xFF) and
+    /// advances the cursor per [`OrderEditMode`].
+    ///
+    /// Callers gate this on `EditFocus::Orders` (no modal, browser or text field).
+    pub fn enter_order_hex(&mut self, digit: u8) {
+        let digit = digit & 0x0F;
+        let Some(hi) = self.order_typed else {
+            // First digit: buffer the high nibble until the second arrives.
+            self.order_typed = Some(digit);
             return;
         };
-        let value = (((cur as usize) << 4) | digit as usize).min(max) as u8;
-        self.push_undo();
-        if let Some(o) = self.song.orders.get_mut(order) {
-            o[ch] = value;
+        self.order_typed = None;
+        let value = (hi << 4) | digit;
+        let order = self.current_order;
+        let ch = self.cursor_channel();
+        if !self.write_order_value(order, ch, value) {
+            return;
+        }
+        match self.order_edit_mode {
+            OrderEditMode::ClickToChange | OrderEditMode::TypeNoScroll => {}
+            OrderEditMode::TypeScrollHorizontal => {
+                let n = self.channel_count().max(1);
+                self.set_cursor_channel((ch + 1) % n);
+            }
+            OrderEditMode::TypeScrollVertical => self.order_move_row(1),
         }
     }
 
@@ -1794,6 +1908,7 @@ impl OliTrackerApp {
         self.song.orders.push([0, 0, 0]);
         self.current_order = self.song.orders.len() - 1;
         self.order_cursor = (self.current_order, self.cursor_channel());
+        self.order_typed = None;
         self.status = Some("Added order".to_owned());
     }
 
@@ -1807,6 +1922,7 @@ impl OliTrackerApp {
         self.song.orders.insert(order + 1, copy);
         self.current_order = order + 1;
         self.order_cursor = (self.current_order, self.cursor_channel());
+        self.order_typed = None;
         self.status = Some("Duplicated order".to_owned());
     }
 
@@ -1820,6 +1936,7 @@ impl OliTrackerApp {
         self.song.orders.remove(order);
         self.current_order = order.min(self.song.orders.len() - 1);
         self.order_cursor = (self.current_order, self.cursor_channel());
+        self.order_typed = None;
         self.status = Some("Removed order".to_owned());
     }
 
@@ -1840,6 +1957,7 @@ impl OliTrackerApp {
         self.song.swap_orders(order, target);
         self.current_order = target;
         self.order_cursor = (target, self.cursor_channel());
+        self.order_typed = None;
         self.status = Some(format!("Moved order {order:02X} -> {target:02X}"));
     }
 
@@ -1854,6 +1972,7 @@ impl OliTrackerApp {
         self.song.orders.push(copy);
         self.current_order = self.song.orders.len() - 1;
         self.order_cursor = (self.current_order, self.cursor_channel());
+        self.order_typed = None;
         self.status = Some("Duplicated order at end".to_owned());
     }
 
@@ -1884,6 +2003,7 @@ impl OliTrackerApp {
         self.song.orders.insert(order + 1, cloned);
         self.current_order = order + 1;
         self.order_cursor = (self.current_order, self.cursor_channel());
+        self.order_typed = None;
         self.status = Some("Deep-cloned order".to_owned());
     }
 
@@ -1896,6 +2016,7 @@ impl OliTrackerApp {
         if let Some(o) = self.song.orders.get_mut(order) {
             o[ch] = idx as u8;
         }
+        self.order_typed = None;
         self.status = Some(format!("New pattern {idx:02X}"));
     }
 
@@ -3912,6 +4033,7 @@ mod tests {
         app.set_cursor_channel(1);
         assert_eq!(app.cursor_channel(), 1);
         // (0 << 4) | 5 = 5 clamps to the last existing pattern (1).
+        app.enter_order_hex(0x0);
         app.enter_order_hex(0x5);
         assert_eq!(app.song.orders[0][1], 1);
         assert_eq!(app.song.orders[0][0], 0, "the cursor channel is the edited cell");
@@ -4037,6 +4159,193 @@ mod tests {
         press_frame(&mut app, &ctx, egui::Key::ArrowDown);
         assert_eq!(app.current_order, 1);
         assert_eq!(app.song.orders, orders, "plain ArrowDown does not reorder");
+    }
+
+    #[test]
+    fn order_modes_default_to_click_to_change_and_one() {
+        let mut app = blank();
+        assert_eq!(app.order_edit_mode, OrderEditMode::ClickToChange);
+        assert_eq!(app.order_change_mode, OrderChangeMode::One);
+        assert_eq!(app.order_typed, None);
+
+        // Session state: switching a mode is not an undo step and never dirties.
+        app.order_edit_mode = OrderEditMode::TypeScrollVertical;
+        app.order_change_mode = OrderChangeMode::EntireRow;
+        assert_eq!(app.undo.depth(), 0);
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn two_digit_order_entry_buffers_the_high_nibble_then_commits() {
+        let mut app = blank();
+        for _ in 0..18 {
+            app.song.add_pattern(); // patterns 0x00..=0x12
+        }
+        app.set_cursor_channel(0);
+        app.enter_order_hex(0x1);
+        assert_eq!(app.order_typed, Some(1), "first digit is buffered");
+        assert_eq!(app.song.orders[0][0], 0, "nothing is written yet");
+        assert_eq!(app.undo.depth(), 0, "no undo step for a half-typed value");
+        app.enter_order_hex(0x2);
+        assert_eq!(app.song.orders[0][0], 0x12);
+        assert_eq!(app.order_typed, None);
+        assert_eq!(app.undo.depth(), 1, "one snapshot for the whole entry");
+    }
+
+    #[test]
+    fn two_digit_order_entry_clamps_to_existing_patterns_and_ff() {
+        let mut app = blank();
+        // Only pattern 0 exists: 0x12 clamps to 0.
+        app.enter_order_hex(0x1);
+        app.enter_order_hex(0x2);
+        assert_eq!(app.song.orders[0][0], 0);
+
+        // A full pool accepts 0xFF exactly and never goes above the u8 ceiling.
+        let mut app = blank();
+        for _ in 0..260 {
+            app.song.add_pattern();
+        }
+        app.enter_order_hex(0xF);
+        app.enter_order_hex(0xF);
+        assert_eq!(app.song.orders[0][0], 0xFF);
+        app.nudge_order(0, 0, 1);
+        assert_eq!(app.song.orders[0][0], 0xFF);
+    }
+
+    #[test]
+    fn order_edit_modes_advance_the_cursor_after_the_second_digit() {
+        fn type_value(app: &mut OliTrackerApp, hi: u8, lo: u8) {
+            app.enter_order_hex(hi);
+            app.enter_order_hex(lo);
+        }
+
+        // TypeNoScroll: the cursor stays on the edited channel.
+        let mut app = blank();
+        app.song.add_pattern();
+        app.order_edit_mode = OrderEditMode::TypeNoScroll;
+        app.set_cursor_channel(1);
+        type_value(&mut app, 0x0, 0x1);
+        assert_eq!(app.song.orders[0][1], 1);
+        assert_eq!(app.cursor_channel(), 1);
+
+        // TypeScrollHorizontal: next channel, wrapping from the last to 0.
+        let mut app = blank();
+        app.song.add_pattern();
+        app.order_edit_mode = OrderEditMode::TypeScrollHorizontal;
+        app.set_cursor_channel(0);
+        type_value(&mut app, 0x0, 0x1);
+        assert_eq!(app.cursor_channel(), 1, "moved to the next channel");
+        app.set_cursor_channel(2);
+        type_value(&mut app, 0x0, 0x1);
+        assert_eq!(app.cursor_channel(), 0, "wraps to the first channel");
+
+        // TypeScrollVertical: next order, clamped at the last order.
+        let mut app = blank();
+        app.song.add_pattern();
+        app.song.orders = vec![[0, 0, 0], [0, 0, 0]];
+        app.order_edit_mode = OrderEditMode::TypeScrollVertical;
+        type_value(&mut app, 0x0, 0x1);
+        assert_eq!(app.song.orders[0][0], 1);
+        assert_eq!(app.current_order, 1, "moved to the next order");
+        type_value(&mut app, 0x0, 0x1);
+        assert_eq!(app.current_order, 1, "clamped at the last order");
+    }
+
+    #[test]
+    fn entire_row_change_mode_edits_every_channel_of_the_order() {
+        let mut app = blank();
+        app.song.add_pattern(); // pattern 1 on every channel
+        app.order_change_mode = OrderChangeMode::EntireRow;
+
+        // A typed value applies to every channel of the order row.
+        app.set_cursor_channel(1);
+        app.enter_order_hex(0x0);
+        app.enter_order_hex(0x1);
+        assert_eq!(app.song.orders[0], [1, 1, 1]);
+
+        // Click nudges apply to every channel too, clamped per channel.
+        app.set_cursor_channel(0);
+        app.nudge_order(0, 0, 1);
+        assert_eq!(app.song.orders[0], [1, 1, 1], "clamped at the last pattern");
+        app.nudge_order(0, 0, -1);
+        assert_eq!(app.song.orders[0], [0, 0, 0]);
+
+        // Change mode "one": only the highlighted channel changes.
+        app.order_change_mode = OrderChangeMode::One;
+        app.set_cursor_channel(2);
+        app.nudge_order(0, 2, 1);
+        assert_eq!(app.song.orders[0], [0, 0, 1]);
+    }
+
+    #[test]
+    fn order_typing_is_gated_by_focus_modals_browser_and_text_fields() {
+        let ctx = egui::Context::default();
+        // Every channel gets patterns 0x00..=0x12 so typing 0x12 is visible.
+        let fresh = || {
+            let mut app = blank();
+            for _ in 0..18 {
+                app.song.add_pattern();
+            }
+            app.focus = EditFocus::Orders;
+            app
+        };
+
+        // Focus Orders, nothing in the way: two hex keys write 0x12.
+        let mut app = fresh();
+        run_frame(&mut app, &ctx, vec![]);
+        press_frame(&mut app, &ctx, egui::Key::Num1);
+        assert_eq!(app.order_typed, Some(1));
+        press_frame(&mut app, &ctx, egui::Key::Num2);
+        assert_eq!(app.song.orders[0][0], 0x12);
+
+        // Focus elsewhere (the pattern grid): the orders window ignores typing.
+        let mut app = fresh();
+        app.focus = EditFocus::Pattern;
+        run_frame(&mut app, &ctx, vec![]);
+        press_frame(&mut app, &ctx, egui::Key::Num1);
+        press_frame(&mut app, &ctx, egui::Key::Num2);
+        assert_eq!(app.song.orders[0][0], 0);
+        assert_eq!(app.order_typed, None);
+
+        // A modal yes/no confirmation keeps the keyboard.
+        let mut app = fresh();
+        app.confirm = Some(ConfirmDialog {
+            title: "Confirm".into(),
+            message: "Sure?".into(),
+            action: ConfirmAction::SetEffectColumns(1),
+        });
+        run_frame(&mut app, &ctx, vec![]);
+        press_frame(&mut app, &ctx, egui::Key::Num1);
+        press_frame(&mut app, &ctx, egui::Key::Num2);
+        assert_eq!(app.song.orders[0][0], 0, "no typing behind a modal");
+
+        // The "save changes?" modal too.
+        let mut app = fresh();
+        app.push_undo(); // dirty
+        app.request_discard(BlockedDiscard::New);
+        assert!(app.save_changes.is_some());
+        run_frame(&mut app, &ctx, vec![]);
+        press_frame(&mut app, &ctx, egui::Key::Num1);
+        press_frame(&mut app, &ctx, egui::Key::Num2);
+        assert_eq!(app.song.orders[0][0], 0, "no typing behind save changes");
+
+        // The file browser.
+        let mut app = fresh();
+        app.request_discard(BlockedDiscard::Open); // clean song: opens at once
+        assert!(app.browser.is_some());
+        run_frame(&mut app, &ctx, vec![]);
+        press_frame(&mut app, &ctx, egui::Key::Num1);
+        press_frame(&mut app, &ctx, egui::Key::Num2);
+        assert_eq!(app.song.orders[0][0], 0, "no typing behind the browser");
+
+        // A focused text field. Focus is requested right before the first press
+        // (an empty frame would drop it again, as no widget owns the fake id).
+        let mut app = fresh();
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("fake_text_field")));
+        press_frame(&mut app, &ctx, egui::Key::Num1);
+        assert_eq!(app.order_typed, None, "the text field keeps the digit");
+        press_frame(&mut app, &ctx, egui::Key::Num2);
+        assert_eq!(app.song.orders[0][0], 0, "no typing behind a text field");
     }
 
     #[test]
