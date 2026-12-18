@@ -12,7 +12,7 @@
 
 use eframe::egui;
 
-use super::{take_hex, take_key};
+use super::{take_hex, take_key, take_key_mod};
 use crate::app::{EditFocus, OliTrackerApp};
 
 /// Background of the orders edit cursor cell.
@@ -37,6 +37,27 @@ pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         }
         if ui.button("+ pattern").clicked() {
             app.create_pattern();
+        }
+        if ui
+            .small_button("up")
+            .on_hover_text("Move the selected order up (Alt+Up).")
+            .clicked()
+        {
+            app.move_order(-1);
+        }
+        if ui
+            .small_button("down")
+            .on_hover_text("Move the selected order down (Alt+Down).")
+            .clicked()
+        {
+            app.move_order(1);
+        }
+        if ui
+            .button("dup end")
+            .on_hover_text("Copy the selected order to the end of the song.")
+            .clicked()
+        {
+            app.duplicate_order_at_end();
         }
     });
     ui.label(
@@ -133,6 +154,13 @@ fn grid(
                     app.focus = EditFocus::Orders;
                     app.select_order(o);
                 }
+                if ord_resp.secondary_clicked() {
+                    // Right-click on the order row: deep-clone it below.
+                    super::surrender_focus(ui.ctx());
+                    app.focus = EditFocus::Orders;
+                    app.select_order(o);
+                    app.deep_clone_order();
+                }
                 for ch in 0..channels {
                     let idx = order.get(ch).copied().unwrap_or(0);
                     let mut rt = egui::RichText::new(format!("{idx:02X}")).monospace();
@@ -150,6 +178,14 @@ fn grid(
                         app.focus = EditFocus::Orders;
                         app.set_cursor_channel(ch);
                         app.select_order(o);
+                    }
+                    if resp.secondary_clicked() {
+                        // Right-click on an order cell: deep-clone that order.
+                        super::surrender_focus(ui.ctx());
+                        app.focus = EditFocus::Orders;
+                        app.set_cursor_channel(ch);
+                        app.select_order(o);
+                        app.deep_clone_order();
                     }
                 }
 
@@ -205,10 +241,16 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
     if app.browser.is_some() {
         return;
     }
-    if take_key(ctx, egui::Key::ArrowUp) {
+    // Alt+Up/Alt+Down move the selected order; plain Up/Down move the cursor.
+    // The Alt combos are matched first because egui's `consume_key` ignores extra
+    // Alt/Shift modifiers (a plain `take_key(ArrowUp)` would otherwise eat them).
+    if take_key_mod(ctx, egui::Modifiers::ALT, egui::Key::ArrowUp) {
+        app.move_order(-1);
+    } else if take_key_mod(ctx, egui::Modifiers::ALT, egui::Key::ArrowDown) {
+        app.move_order(1);
+    } else if take_key(ctx, egui::Key::ArrowUp) {
         app.order_move_row(-1);
-    }
-    if take_key(ctx, egui::Key::ArrowDown) {
+    } else if take_key(ctx, egui::Key::ArrowDown) {
         app.order_move_row(1);
     }
     if take_key(ctx, egui::Key::ArrowLeft) {

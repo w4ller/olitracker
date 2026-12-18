@@ -1823,6 +1823,70 @@ impl OliTrackerApp {
         self.status = Some("Removed order".to_owned());
     }
 
+    /// Move the selected order by `delta` rows (swapping it with its neighbour)
+    /// and keep it selected. A move past either end is a no-op with no undo step.
+    pub fn move_order(&mut self, delta: isize) {
+        let order = self.current_order;
+        let n = self.song.orders.len();
+        if order >= n || delta == 0 {
+            return;
+        }
+        let target = order as isize + delta;
+        if target < 0 || target as usize >= n {
+            return;
+        }
+        let target = target as usize;
+        self.push_undo();
+        self.song.swap_orders(order, target);
+        self.current_order = target;
+        self.order_cursor = (target, self.cursor_channel());
+        self.status = Some(format!("Moved order {order:02X} -> {target:02X}"));
+    }
+
+    /// Copy the selected order to the end of the song (shallow: the cells keep
+    /// pointing at the same patterns) and select the copy.
+    pub fn duplicate_order_at_end(&mut self) {
+        let order = self.current_order;
+        let Some(copy) = self.song.orders.get(order).copied() else {
+            return;
+        };
+        self.push_undo();
+        self.song.orders.push(copy);
+        self.current_order = self.song.orders.len() - 1;
+        self.order_cursor = (self.current_order, self.cursor_channel());
+        self.status = Some("Duplicated order at end".to_owned());
+    }
+
+    /// Deep-clone the selected order: every channel's referenced pattern is
+    /// copied into a fresh pattern (other channels are padded with empty ones),
+    /// the new order is inserted right after the source and selected.
+    ///
+    /// A cell whose pattern cannot be cloned (out-of-range index, or a pool
+    /// already at the 256-pattern ceiling) keeps its original index, so the new
+    /// order never points at a pattern that does not exist. One undo snapshot.
+    pub fn deep_clone_order(&mut self) {
+        let order = self.current_order;
+        let Some(row) = self.song.orders.get(order).copied() else {
+            return;
+        };
+        self.push_undo();
+        let mut cloned = row;
+        for ch in 0..self.channel_count() {
+            let Some(src) = self.song.order_pattern(order, ch) else {
+                continue;
+            };
+            if let Some(idx) = self.song.clone_pattern_into(ch, src) {
+                if idx <= u8::MAX as usize {
+                    cloned[ch] = idx as u8;
+                }
+            }
+        }
+        self.song.orders.insert(order + 1, cloned);
+        self.current_order = order + 1;
+        self.order_cursor = (self.current_order, self.cursor_channel());
+        self.status = Some("Deep-cloned order".to_owned());
+    }
+
     /// Create a new pattern (appended to every channel) and point the
     /// highlighted order cell at it.
     pub fn create_pattern(&mut self) {
@@ -3871,6 +3935,111 @@ mod tests {
     }
 
     #[test]
+    fn move_order_swaps_neighbours_and_clamps_at_the_ends() {
+        let mut app = blank();
+        app.song.orders = vec![[0, 0, 0], [1, 1, 1], [2, 2, 2]];
+        app.current_order = 1;
+
+        app.move_order(-1);
+        assert_eq!(app.current_order, 0);
+        assert_eq!(app.song.orders, vec![[1, 1, 1], [0, 0, 0], [2, 2, 2]]);
+
+        // Already at the top: no-op, no undo step.
+        let depth = app.undo.depth();
+        app.move_order(-1);
+        assert_eq!(app.current_order, 0);
+        assert_eq!(app.undo.depth(), depth, "a blocked move pushes no undo");
+
+        // One step per call: 0 -> 1, then undo restores the previous arrangement.
+        app.move_order(1);
+        assert_eq!(app.current_order, 1);
+        assert_eq!(app.song.orders, vec![[0, 0, 0], [1, 1, 1], [2, 2, 2]]);
+        app.undo_edit();
+        assert_eq!(app.song.orders, vec![[1, 1, 1], [0, 0, 0], [2, 2, 2]]);
+    }
+
+    #[test]
+    fn duplicate_order_at_end_appends_a_shallow_copy() {
+        let mut app = blank();
+        app.song.add_pattern(); // pattern 1 on every channel
+        app.song.orders = vec![[1, 0, 0], [0, 1, 0]];
+        app.current_order = 0;
+
+        app.duplicate_order_at_end();
+        assert_eq!(app.song.orders, vec![[1, 0, 0], [0, 1, 0], [1, 0, 0]]);
+        assert_eq!(app.current_order, 2, "the copy is selected");
+        assert_eq!(app.song.orders[2], app.song.orders[0]);
+        assert_eq!(app.song.patterns[0].len(), 2, "no new pattern is made");
+    }
+
+    #[test]
+    fn deep_clone_order_creates_independent_patterns_per_channel() {
+        let mut app = blank();
+        app.song.add_pattern(); // pattern 1 on every channel
+        let src0 = app.song.orders[0][0] as usize;
+        app.song.row_mut(0, src0, 2).unwrap().note = Some(40);
+        app.song.row_mut(1, 0, 2).unwrap().note = Some(50);
+        let before = app.song.patterns[0].len();
+        let channels = app.channel_count();
+
+        app.deep_clone_order();
+
+        assert_eq!(app.song.orders.len(), 2, "the clone is inserted below");
+        assert_eq!(app.current_order, 1);
+        for ch in 0..channels {
+            assert_eq!(
+                app.song.patterns[ch].len(),
+                before + channels,
+                "one fresh pattern per channel, channel {ch}"
+            );
+            let idx = app.song.orders[1][ch] as usize;
+            assert!(idx >= before, "channel {ch} points at a fresh pattern");
+        }
+        // The clone carries the source data...
+        let new0 = app.song.orders[1][0] as usize;
+        let new1 = app.song.orders[1][1] as usize;
+        assert_eq!(app.song.row(0, new0, 2).unwrap().note, Some(40));
+        assert_eq!(app.song.row(1, new1, 2).unwrap().note, Some(50));
+        // ...and editing it never touches the source.
+        app.song.row_mut(0, new0, 2).unwrap().note = Some(60);
+        assert_eq!(app.song.row(0, src0, 2).unwrap().note, Some(40));
+
+        // One undo step restores both the order list and the pattern pools.
+        assert_eq!(app.undo.depth(), 1, "one snapshot for the whole clone");
+        app.undo_edit();
+        assert_eq!(app.song.orders.len(), 1);
+        assert_eq!(app.song.patterns[0].len(), before);
+    }
+
+    #[test]
+    fn alt_arrows_reorder_orders_while_plain_arrows_move_the_cursor() {
+        let ctx = egui::Context::default();
+        let mut app = blank();
+        app.focus = EditFocus::Orders;
+        app.song.orders = vec![[0, 0, 0], [1, 1, 1], [2, 2, 2]];
+        app.current_order = 1;
+        run_frame(&mut app, &ctx, vec![]);
+
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![key_event_mod(egui::Key::ArrowUp, egui::Modifiers::ALT)],
+        );
+        assert_eq!(app.current_order, 0, "Alt+Up moved the order up");
+        assert_eq!(
+            app.song.orders,
+            vec![[1, 1, 1], [0, 0, 0], [2, 2, 2]],
+            "the rows swapped"
+        );
+
+        // Plain arrows still move the cursor only, not the order rows.
+        let orders = app.song.orders.clone();
+        press_frame(&mut app, &ctx, egui::Key::ArrowDown);
+        assert_eq!(app.current_order, 1);
+        assert_eq!(app.song.orders, orders, "plain ArrowDown does not reorder");
+    }
+
+    #[test]
     fn commit_pattern_length_preserves_rows_and_undo_restores() {
         let mut app = blank(); // Song::new -> 64 rows
         // 64 -> 16 (all empty): nothing lost, deferred buffer synced.
@@ -4354,12 +4523,17 @@ mod tests {
     }
 
     fn key_event(key: egui::Key) -> egui::Event {
+        key_event_mod(key, egui::Modifiers::default())
+    }
+
+    /// A key-press event with explicit modifiers (e.g. Alt+Arrow).
+    fn key_event_mod(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::Key {
             key,
             physical_key: None,
             pressed: true,
             repeat: false,
-            modifiers: egui::Modifiers::default(),
+            modifiers,
         }
     }
 
