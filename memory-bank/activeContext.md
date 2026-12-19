@@ -1220,3 +1220,49 @@ byte for byte; `git am` also works once the user's work-in-progress is committed
   warning-free; `gen_profiles.py --check --source vendor` OK; `calibrate.py`
   exit 0; `git diff --check` clean.
 - Docs: `docs/DECISIONS.md` 19, `docs/UI_SPEC.md` Pattern window playback line.
+
+## Tempo changes (0xF0) in preview playback (done)
+
+- **Symptom:** the exporter wrote 0xF0 tempo-table events and all three players
+  honor them (`oliv3_CheckTempo` from `oliv3_NextRow`, `oliv3_ResetTempo` on
+  wrap), but the preview `Engine::next_row` always used `song.bpm` (`TODO(fx)`).
+- **0x04/0x05 evidence (before the fix):** `main_pcm_loop.asm` (InitTempo 683,
+  CheckTempo 744 `CMPD nextTempoRow` 749 / spr store 762, `JSR CheckTempo` 795,
+  ResetTempo 440-450 called at 434/521, currentRow++ 1100-1102, dispatch
+  `LDU samplesPerRow` 288) and `main_simple.asm` (InitTempo 447, CheckTempo 508
+  cmp 513 / store 526, `JSR CheckTempo` 561, ResetTempo 276-286 called at 269,
+  currentRow++ 666-668, `LDU` 272) carry the same structure as `main.asm`
+  (InitTempo 476, CheckTempo 537, call 588, ResetTempo 304, currentRow++ 813,
+  `LDU` 300): no contradiction.
+- **Fix (`core/src/engine.rs`):** `build_tempo_events` precomputes
+  `(absolute_row, samples_per_row)` events in `with_start` with ONE walk in play
+  order over `order_lengths` (decision 19): row 0 seeded with `song.bpm` (a row-0
+  `0xF0` overwrites it like the exporter), each column-0 `0xF0` on channel 0 with
+  param 1..=255 emits `samples_per_row_mode(param, song.tempo_mode)` at its own
+  absolute row, rows after a break are not walked and the break row itself is
+  skipped (inert), plus the reset-on-wrap sentinel at `total_rows` carrying
+  event 0's tempo. `order_starts` (prefix sums of `order_lengths`) maps a
+  `(order,row)` position to absolute rows; `next_row` sets `row_ticks_left =
+  tempo_spr(order, row)`, so a `0xF0` applies from its own row, persists across
+  orders, resets on wrap to order 0 and re-enters a `loop_order` at its order's
+  entry tempo. `row_has_break` shared with `effective_order_length`; no row
+  rescan. Row duration is the integer `spr` DAC ticks on the continuous
+  `cycle_acc` (no mid-row tick re-sync). No exporter, th3, timing constant,
+  player or `.bin`/snapshot change.
+- **Tests (`core/tests/tempo_f0.rs`, 14):** mid-order change (row r owns the new
+  spr, rows < r unchanged, same spr as the exporter table); row-0 0xF0 (whole
+  order + wrap); ch1/ch2 ignored; 0x00 inert; column >= 1 inert; persistence
+  across orders + reset on wrap; `loop_order` entry tempo; 0xF0 after / on a
+  break row inert (and pinned: the exporter table does carry the break-row
+  event); finish frame + DAC equality with a hand-split two-order song; mute
+  invariance of timeline/finish frame; TempoMode::Exact plumb-through; 48 kHz
+  continuous tick-grid phase; V06 pin on the imported tempo table (rows 0-1
+  spr 60, rows 2-3 spr 120, wrap re-arms event 0; `with_start` covering event).
+  9 of 14 fail before the fix (inert pins + V06 pin guard existing behaviour).
+- Gates: `cargo test --workspace --locked` green except the two pre-existing
+  external `songs_conformance` failures; `cargo build --workspace --all-targets
+  --locked` warning-free; `gen_profiles.py --check --source vendor` OK;
+  `calibrate.py` exit 0; `git diff --check` clean; no `.bin` byte changed.
+- Docs: `docs/DECISIONS.md` 20 (and 19's out-of-scope note updated),
+  `docs/UI_SPEC.md` playback bullet; UI label/player-BPM readout unchanged
+  (follow-up: follow 0xF0 at the playhead).

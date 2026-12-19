@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use crate::freq;
 use crate::song::{
-    quantize_wavetable, resolved_sample_data, Song, Target, TempoMode, Th3V06Assets, EFFECT_BREAK,
-    NOTE_PAUSE, WAVE_LEN,
+    quantize_wavetable, resolved_sample_data, Song, Target, TempoMode, Th3V06Assets, EFFECT_BPM,
+    EFFECT_BREAK, NOTE_PAUSE, WAVE_LEN,
 };
 use crate::variant::VariantCycles;
 use crate::volume::VOLUME_TABLE;
@@ -691,31 +691,100 @@ impl V06Playback {
     }
 }
 
+/// True when `row` of `order` carries a column-0 [`EFFECT_BREAK`] on any of the
+/// 3 channels (the row [`effective_order_length`] truncates the order at).
+/// The parameter is ignored (`0D05` == `0D00`) and extra effect columns are
+/// storage/editor only, matching the exporter (decision 3). A missing pattern or
+/// row never carries a break.
+fn row_has_break(song: &Song, order: &[u8; 3], row: usize) -> bool {
+    order.iter().enumerate().any(|(ch, &pidx)| {
+        song.patterns
+            .get(ch)
+            .and_then(|patterns| patterns.get(pidx as usize))
+            .and_then(|pat| pat.rows.get(row))
+            .and_then(|cell| cell.primary_effect())
+            .map(|e| e.kind)
+            == Some(EFFECT_BREAK)
+    })
+}
+
+/// Column-0 effect of channel 0 at `(pattern, row)` as `(kind, param)`, if any.
+/// `0xF0` is honored only in this exact spot, like the exporter's
+/// `build_tempo_table` and the players.
+fn channel0_effect(song: &Song, pattern: u8, row: usize) -> Option<(u8, u8)> {
+    song.patterns
+        .get(0)
+        .and_then(|patterns| patterns.get(pattern as usize))
+        .and_then(|pat| pat.rows.get(row))
+        .and_then(|cell| cell.primary_effect())
+        .map(|e| (e.kind, e.param))
+}
+
 /// Effective number of rows an order plays, computed exactly like the exporters'
 /// `playLength` (`th3::build_patterns`): the first row carrying [`EFFECT_BREAK`]
 /// (`0x0D`) in the **first effect column** of any of the 3 channels ends the
 /// order, so it lasts `break_row + 1` rows; without a break it is
 /// `song.pattern_length` (at least 1).
-///
-/// The effect parameter is ignored (`0D05` == `0D00`) and extra effect columns
-/// are storage/editor only, matching the exporter (decision 3). A missing
-/// pattern or row never carries a break.
 fn effective_order_length(song: &Song, order: &[u8; 3]) -> usize {
     for row in 0..song.pattern_length {
-        let break_here = order.iter().enumerate().any(|(ch, &pidx)| {
-            song.patterns
-                .get(ch)
-                .and_then(|patterns| patterns.get(pidx as usize))
-                .and_then(|pat| pat.rows.get(row))
-                .and_then(|cell| cell.primary_effect())
-                .map(|e| e.kind)
-                == Some(EFFECT_BREAK)
-        });
-        if break_here {
+        if row_has_break(song, order, row) {
             return row + 1;
         }
     }
     song.pattern_length.max(1)
+}
+
+/// Precompute the tempo map in absolute played-row space as `(absolute_row,
+/// samples_per_row)` events, mirroring the players' tempo table and
+/// `oliv3_CheckTempo` (decision 20).
+///
+/// One walk in play order over `order_lengths` (decision 19): each order lasts
+/// its break-truncated length and a `0xF0` in column 0 of channel 0 with
+/// parameter `1..=255` sets the tempo **from its own row on** (the players'
+/// `oliv3_CheckTempo` runs at the top of `oliv3_NextRow` for the row about to be
+/// loaded). The value is [`Timing::samples_per_row_mode`] with the song's
+/// [`TempoMode`], the same integer the exporter writes into the tempo table.
+/// The first event (row 0) is seeded with the song BPM; a `0xF0` on row 0
+/// overwrites it, exactly like the exporter overwrites `table[0]`. The last
+/// event is the **reset-on-wrap sentinel** at `total_rows`, carrying event 0's
+/// tempo again: `oliv3_ResetTempo` resets `oliv3_currentRow` to 0 and re-arms
+/// event 0 on song wrap.
+///
+/// `0x00`, channels 1/2 and columns `>= 1` are inert. A `0xF0` after the break
+/// row is never walked (`order_lengths` truncates the order) and a `0xF0` **on**
+/// the break row is skipped too (decision 20); the exporter's table may carry
+/// that event — the difference is intentional.
+fn build_tempo_events(song: &Song, timing: &Timing, order_lengths: &[usize]) -> Vec<(u32, u32)> {
+    let initial = timing.samples_per_row_mode(song.bpm as u32, song.tempo_mode);
+    let mut events: Vec<(u32, u32)> = vec![(0, initial)];
+    let mut abs: u32 = 0;
+    for (o, &order) in song.orders.iter().enumerate() {
+        let len = order_lengths
+            .get(o)
+            .copied()
+            .unwrap_or(song.pattern_length)
+            .max(1);
+        for row in 0..len {
+            if row_has_break(song, &order, row) {
+                continue;
+            }
+            if let Some((kind, param)) = channel0_effect(song, order[0], row) {
+                if kind == EFFECT_BPM && param != 0 {
+                    let at = abs.saturating_add(row as u32);
+                    let spr = timing.samples_per_row_mode(param as u32, song.tempo_mode);
+                    if events.last().map(|&(r, _)| r) == Some(at) {
+                        events.last_mut().expect("the map always has event 0").1 = spr;
+                    } else {
+                        events.push((at, spr));
+                    }
+                }
+            }
+        }
+        abs = abs.saturating_add(len as u32);
+    }
+    let first = events.first().map(|&(_, spr)| spr).unwrap_or(initial);
+    events.push((abs, first));
+    events
 }
 
 /// Playback engine. It owns a shared snapshot of the [`Song`] (`Arc`), so the
@@ -746,6 +815,17 @@ pub struct Engine {
     /// [`effective_order_length`]): a `0x0D` break ends its order after the break
     /// row, so the wrap in `next_row` jumps to the next order, row 0.
     order_lengths: Vec<usize>,
+    /// Absolute played-row index of row 0 of every order: the prefix sums of
+    /// [`Self::order_lengths`]. Maps an `(order, row)` position to the absolute
+    /// row space of [`Self::tempo_events`].
+    order_starts: Vec<u32>,
+    /// Tempo map precomputed once at construction with one walk in play order
+    /// over [`Self::order_lengths`] (see [`build_tempo_events`], decision 20):
+    /// `(absolute_row, samples_per_row)` events, row 0 first and the
+    /// reset-on-wrap sentinel last. `next_row` only looks the loaded row up, so
+    /// a `0xF0` applies from its own row, persists across orders and resets on
+    /// wrap like `oliv3_CheckTempo`/`oliv3_ResetTempo`.
+    tempo_events: Vec<(u32, u32)>,
     row_ticks_left: u32,
     cycle_acc: f64,
     dac: u8,
@@ -853,6 +933,19 @@ impl Engine {
             .iter()
             .map(|order| effective_order_length(&song, order))
             .collect();
+        // Absolute played-row index of row 0 of every order (prefix sums of the
+        // break-truncated lengths), used to look a position up in the tempo map.
+        let mut order_starts: Vec<u32> = Vec::with_capacity(order_lengths.len());
+        let mut abs = 0u32;
+        for &len in &order_lengths {
+            order_starts.push(abs);
+            abs = abs.saturating_add(len as u32);
+        }
+        // Tempo map: one walk in play order over `order_lengths` (decision 20).
+        let tempo_events = match timing.as_ref() {
+            Some(t) => build_tempo_events(&song, t, &order_lengths),
+            None => Vec::new(),
+        };
         // Clamp the requested start into the song's actual bounds. A break makes
         // the order shorter, so the row is clamped to the rows the order plays.
         let order = if song.orders.is_empty() {
@@ -897,6 +990,8 @@ impl Engine {
             order,
             row,
             order_lengths,
+            order_starts,
+            tempo_events,
             row_ticks_left: 0,
             cycle_acc: 0.0,
             dac: 0,
@@ -1266,6 +1361,31 @@ impl Engine {
         }
     }
 
+    /// `samples_per_row` for row `row` of order `order`, from the precomputed
+    /// tempo map (decision 20). The position maps to its absolute played row
+    /// through [`Self::order_starts`]; the lookup takes the last tempo event at
+    /// or before that row. Because the map is keyed by position, a `0xF0`
+    /// persists across orders, a wrap to order 0 lands on absolute row 0 (the
+    /// reset-on-wrap sentinel / `oliv3_ResetTempo` re-arming event 0) and a
+    /// `loop_order` wrap lands on that order's entry tempo.
+    fn tempo_spr(&self, order: usize, row: usize) -> u32 {
+        let abs = self
+            .order_starts
+            .get(order)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(row as u32);
+        let idx = self.tempo_events.partition_point(|&(r, _)| r <= abs);
+        match self.tempo_events.get(idx.saturating_sub(1)) {
+            Some(&(_, spr)) => spr,
+            None => self
+                .timing
+                .as_ref()
+                .map(|t| t.samples_per_row_mode(self.song.bpm as u32, self.song.tempo_mode))
+                .unwrap_or(1),
+        }
+    }
+
     /// Rows order `order` actually plays: its effective length precomputed at
     /// construction (a `0x0D` break shortens it, like the exporters' `playLength`).
     fn order_length(&self, order: usize) -> usize {
@@ -1326,13 +1446,11 @@ impl Engine {
         // length is precomputed at construction (see [`effective_order_length`]),
         // so the break row sounds like any other and the wrap below jumps to the
         // next order, row 0 — the same audible result as the exported
-        // `playLength`. TODO(fx): honor BPM changes (0xF0) via a tempo table.
-        let timing = self
-            .timing
-            .as_ref()
-            .expect("legacy targets always have a Timing");
-        self.row_ticks_left =
-            timing.samples_per_row_mode(self.song.bpm as u32, self.song.tempo_mode);
+        // `playLength`. The row's length is the precomputed tempo-map value for
+        // this position (0xF0, decision 20) — its own row's `samples_per_row`,
+        // the same integer the exporter stores; the DAC tick phase is the
+        // continuous `cycle_acc` in `next_dac`, never re-synchronised mid-row.
+        self.row_ticks_left = self.tempo_spr(self.order, self.row);
         self.row += 1;
         if self.row >= self.order_length(self.order) {
             self.row = 0;

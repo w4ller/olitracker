@@ -259,4 +259,39 @@ byte-identical.
     the break to the order's last played row. The song model, the exporters and
     every `.bin`/snapshot byte are unchanged. 0x06 keeps no break logic of its
     own: `V06Playback` already walks the imported `playLength`s. (0xF0 tempo
-    changes during playback remain out of scope.)
+    changes during playback are honored as of decision 20.)
+
+20. **Tempo changes (`0xF0`) are honored by the preview engine, mirroring the
+    players.** All three release players carry the same tempo machinery:
+    `oliv3_NextRow` calls `oliv3_CheckTempo` for the row about to be loaded;
+    `CheckTempo` compares the absolute played-row counter `oliv3_currentRow`
+    with `oliv3_nextTempoRow` (`CMPD`/`BNE`) and loads the event's
+    `samplesPerRow` (`main.asm` 537/588/541, `main_pcm_loop.asm` 744/795/748,
+    `main_simple.asm` 508/561/512); `oliv3_ResetTempo` clears the counter,
+    re-points `tempoPtr` at event 0 and re-runs `oliv3_InitTempo` on song wrap
+    (`main.asm` 304, `main_pcm_loop.asm` 440, `main_simple.asm` 276), and
+    `oliv3_currentRow` increments at the end of `NextRow` (`main.asm` 813,
+    `main_pcm_loop.asm` 1100, `main_simple.asm` 666). A `0xF0` in **column 0 of
+    channel 0** with parameter `1..=255` sets the row time **from its own row
+    on** (`samples_per_row_mode(param, song.tempo_mode)` — the same integer the
+    exporter stores, so what is heard equals what is exported); `0x00`,
+    channels 1/2 and columns `>= 1` are inert. `Engine::with_start` precomputes
+    the whole map once with ONE walk in play order over the break-truncated
+    `order_lengths` (decision 19), as `absoluteRow -> samples_per_row` events
+    plus the reset-on-wrap sentinel (`total_rows` -> event 0's tempo);
+    `next_row` looks the loaded row up, so the tempo persists across orders,
+    wrapping to order 0 restores event 0 (a `0xF0` on row 0 is event 0, as the
+    exporter overwrites `table[0]`) and a `loop_order` wrap re-enters at that
+    order's entry tempo. A `0xF0` after the break row is never walked and a
+    `0xF0` on the break row is skipped too (both inert); the exporter's table
+    may carry the break-row event — the difference is intentional.
+
+    *Consequence:* row duration is exactly the event's integer `samples_per_row`
+    DAC ticks; the DAC tick phase is the single continuous `cycle_acc` and is
+    never re-synchronised at a row boundary (row boundaries land on the global
+    tick grid, the host-rate conversion accumulates fractionally). `Timing`,
+    `samples_per_row_mode`, the exporters and every `.bin`/snapshot byte are
+    unchanged. 0x06 keeps its own path: `V06Playback` already reads the imported
+    `(absoluteRow, spr)` tempo table (pinned, no new logic). The Speed panel's
+    "player ≈ BPM" label still reads `song.bpm` and does not follow `0xF0`
+    changes at the playhead — a follow-up.

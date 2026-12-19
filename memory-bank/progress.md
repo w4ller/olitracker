@@ -1013,6 +1013,35 @@
         changed. Docs: `docs/DECISIONS.md` 19, `docs/UI_SPEC.md` pattern window
         playback bullet, `memory-bank/activeContext.md` section.
 
+- [x] **Tempo changes (0xF0) in preview playback** — engine only; no song model,
+      exporter, timing, player or `.bin`/snapshot change.
+      - **Evidence:** all three players share the tempo machinery (`oliv3_NextRow`
+        -> `oliv3_CheckTempo`, `CMPD nextTempoRow` + `samplesPerRow` load,
+        `oliv3_ResetTempo` on song wrap): `main.asm` 537/541/588, 304, 813;
+        `main_pcm_loop.asm` 744/748/795, 440, 1100; `main_simple.asm`
+        508/512/561, 276, 666.
+      - **Fix (`core/src/engine.rs`):** `build_tempo_events` precomputes
+        `(absoluteRow, spr)` events in `with_start` with one walk in play order
+        over `order_lengths` (row 0 seeded from `song.bpm`, a row-0 F0 replaces
+        it; break rows skipped, rows after a break never walked; reset-on-wrap
+        sentinel at `total_rows` = event 0). `order_starts` maps `(order,row)`
+        to absolute rows; `next_row` uses `tempo_spr(order, row)` (row r owns its
+        new spr, persistence across orders, wrap reset, `loop_order` entry
+        tempo). `row_has_break` shared with `effective_order_length`. Continuous
+        `cycle_acc` untouched (no mid-row re-sync).
+      - **Tests (`core/tests/tempo_f0.rs`, +14):** mid-order, row 0 + wrap,
+        ch1/ch2, 0x00, column >= 1, persistence + wrap reset, loop_order entry,
+        F0 after/on break inert (and differs from exporter table), finish frame
+        == equivalent two-order song, mute invariance, Exact mode, 48 kHz
+        continuous tick grid, V06 imported tempo-table pin. 9 of 14 fail before
+        the fix.
+      - Gates: workspace green except the two pre-existing external
+        `songs_conformance` failures; build --all-targets warning-free;
+        `gen_profiles.py --check --source vendor` OK; `calibrate.py` exit 0;
+        `git diff --check` clean. Docs: `docs/DECISIONS.md` 20,
+        `docs/UI_SPEC.md` playback bullet, `memory-bank/activeContext.md`
+        section; UI BPM label follow-up noted.
+
 ## In progress
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
 - [ ] User smoke test of the UI audio preview (`cargo run -p olitracker-ui`).

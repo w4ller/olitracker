@@ -366,6 +366,14 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   pattern follow) jumps to the next order, row 0. The parameter is ignored,
   extra columns are storage/editor only (decision 19), and **Play order** loops
   the shortened order.
+- **BPM changes (`0xF0`) in playback:** the preview engine honors a column-0
+  `0xF0` on channel 0 (parameter `1..=255`) from its own row on, with the same
+  integer `samples_per_row` the exporter writes: the tempo persists across
+  orders, resets to the song's initial tempo on wrap and restores an order's
+  entry tempo when **Play order** loops it (decision 20). `0x00`, channels 1/2,
+  extra columns and a `0xF0` on or after a break row are inert. The Speed
+  panel's "player ≈ BPM" label is unchanged: it still derives from `song.bpm`,
+  not from `0xF0` events at the playhead (follow-up).
 - **Effect columns:** `song.effect_columns` is resized with
   `Song::set_effect_columns`; reducing it drops the tail columns, so the UI first
   asks `Song::effects_lost_if_reduced_to` how many non-empty effects would be lost
