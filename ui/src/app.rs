@@ -2056,6 +2056,38 @@ impl OliTrackerApp {
             return;
         };
         self.push_undo();
+        let cloned = self.deep_clone_row(order, row);
+        self.song.orders.insert(order + 1, cloned);
+        self.current_order = order + 1;
+        self.order_cursor = (self.current_order, self.cursor_channel());
+        self.order_typed = None;
+        self.status = Some("Deep-cloned order".to_owned());
+    }
+
+    /// Deep-clone the selected order and **append** the copy to the end of the
+    /// song (the `⇓` button's right-click variant). Same per-channel cloning as
+    /// [`Self::deep_clone_order`] — only the new order's position differs — and
+    /// the appended copy is selected. One undo snapshot.
+    pub fn deep_clone_order_at_end(&mut self) {
+        let order = self.current_order;
+        let Some(row) = self.song.orders.get(order).copied() else {
+            return;
+        };
+        self.push_undo();
+        let cloned = self.deep_clone_row(order, row);
+        self.song.orders.push(cloned);
+        self.current_order = self.song.orders.len() - 1;
+        self.order_cursor = (self.current_order, self.cursor_channel());
+        self.order_typed = None;
+        self.status = Some("Deep-cloned order at end".to_owned());
+    }
+
+    /// The cloned order row for a deep clone of `order`: each channel's
+    /// referenced pattern is copied into a fresh pattern through
+    /// `Song::clone_pattern_into` and the cell points at the copy. A cell whose
+    /// pattern cannot be cloned keeps its original index. The caller pushes the
+    /// undo snapshot and places the row.
+    fn deep_clone_row(&mut self, order: usize, row: [u8; 3]) -> [u8; 3] {
         let mut cloned = row;
         for ch in 0..self.channel_count() {
             let Some(src) = self.song.order_pattern(order, ch) else {
@@ -2067,11 +2099,7 @@ impl OliTrackerApp {
                 }
             }
         }
-        self.song.orders.insert(order + 1, cloned);
-        self.current_order = order + 1;
-        self.order_cursor = (self.current_order, self.cursor_channel());
-        self.order_typed = None;
-        self.status = Some("Deep-cloned order".to_owned());
+        cloned
     }
 
     /// Create a new pattern (appended to every channel) and point the
@@ -3050,16 +3078,20 @@ impl OliTrackerApp {
     /// Whether a note key may start a preview voice right now.
     ///
     /// Note keys only audition where they would also write a note: **outside the
-    /// pattern grid** (lists, instrument/wavetable/sample editors — those keep
-    /// auditioning exactly as before) and **inside it only on the note column**. On
-    /// a hex column `C`, `D`, `E`, `B`, `2`, `3`, `5`, `6`, `7` are hex digits: they
-    /// must enter the digit and stay silent (and with EDIT OFF they do nothing at
-    /// all). The decision itself lives in the pure
+    /// pattern grid** (the lists, the instrument/wavetable/sample editors, Orders
+    /// and a hidden pattern window keep auditioning exactly as before) and
+    /// **inside it only on the note column**. The **keyboard owner** decides, not
+    /// the audition source: `audition_source` only picks *which* instrument /
+    /// volume sounds (`List` = the selected list item, `Pattern` = the cursor
+    /// cell), while `windows::pattern::handle_input` edits the grid whenever the
+    /// grid has focus — so with a list/editor audition source the grid still
+    /// takes the key, and a hex column must stay silent. On a hex column `C`,
+    /// `D`, `E`, `B`, `2`, `3`, `5`, `6`, `7` are hex digits: they must enter the
+    /// digit and stay silent (and with EDIT OFF they do nothing at all). The
+    /// decision itself lives in the pure
     /// [`crate::windows::pattern::key_target`].
     fn key_auditions(&self, key: egui::Key) -> bool {
-        let pattern_owns_keys = self.focus == EditFocus::Pattern
-            && self.windows.pattern
-            && self.audition_source == AuditionSource::Pattern;
+        let pattern_owns_keys = self.focus == EditFocus::Pattern && self.windows.pattern;
         if !pattern_owns_keys {
             return true;
         }
@@ -3074,13 +3106,18 @@ impl OliTrackerApp {
     ///
     /// Works with EDIT OFF (keys play but never write) and EDIT ON (keys play
     /// *and* the pattern editor writes them), in any window, but never while a
-    /// text field or dialog holds the keyboard. Key repeats are ignored, and the
+    /// text field, the file browser or a modal dialog (yes/no confirmation, "save
+    /// changes?") holds the keyboard. Key repeats are ignored, and the
     /// events are **not** consumed, so pattern note entry still sees them. Keys the
     /// pattern grid would route to hex entry never audition
     /// ([`Self::key_auditions`]); a key-up always releases its voice, whatever the
     /// cursor column did in between.
     fn handle_audition_keys(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() || self.browser.is_some() {
+        if ctx.wants_keyboard_input()
+            || self.browser.is_some()
+            || self.confirm.is_some()
+            || self.save_changes.is_some()
+        {
             return;
         }
         // A lost window focus swallows the key-ups: stop whatever is still held
@@ -4856,12 +4893,6 @@ mod tests {
     fn note_keys_keep_auditioning_outside_the_pattern_grid() {
         use egui::Key;
         let hex_field = 1; // instrument column
-        // A list/editor is the audition source (instrument, wavetable and sample
-        // editors and the lists): keys keep playing whatever the grid cursor says.
-        let mut app = grid_app(hex_field, true);
-        app.audition_source = AuditionSource::List;
-        assert!(app.key_auditions(Key::C));
-
         // Orders has the keyboard: the pattern cursor column is irrelevant.
         let mut app = grid_app(hex_field, true);
         app.focus = EditFocus::Orders;
@@ -4871,6 +4902,179 @@ mod tests {
         let mut app = grid_app(hex_field, true);
         app.windows.pattern = false;
         assert!(app.key_auditions(Key::C));
+    }
+
+    #[test]
+    fn a_list_audition_source_does_not_lift_the_hex_column_gate() {
+        // Clicking a list item or an editor makes the selected instrument the
+        // audition source, but it does not take the keyboard away from the
+        // pattern grid: typing still edits the grid, so the preview must follow
+        // the cursor column (the audition source only picks *what* sounds).
+        let mut app = grid_app(1, true); // instrument column
+        app.audition_source = AuditionSource::List;
+        assert!(
+            !app.key_auditions(egui::Key::C),
+            "the instrument column is a hex column even with a list audition source"
+        );
+        // On the note column the same key still auditions (the selected
+        // instrument); only the column gate decides.
+        let mut app = grid_app(0, true);
+        app.audition_source = AuditionSource::List;
+        assert!(app.key_auditions(egui::Key::C));
+    }
+
+    // --- Keyboard preview through the desktop frame path -------------------
+    //
+    // The preview must follow the same column routing as the pattern editor:
+    // `windows::pattern::handle_input` writes a hex digit on the instrument,
+    // volume and effect columns, so those key presses must not start a voice.
+    // The audition source only picks *which* instrument/volume sounds. Signal:
+    // a device-less `AudioShared` (`fake_audio`) installed as `audio`, so an
+    // audition leaves an active voice in the preview bank (`PreviewBank`).
+
+    /// An app whose pattern grid owns the keyboard, driven through full frames
+    /// with a fake (device-less) preview bank and the cursor on `field`.
+    fn preview_app(audition_source: AuditionSource, field: usize) -> (OliTrackerApp, egui::Context) {
+        let mut app = blank();
+        app.focus = EditFocus::Pattern;
+        app.windows.pattern = true;
+        app.audition_source = audition_source;
+        app.edit_mode = true;
+        app.cursor = cell(0, field);
+        app.audio = Some(fake_audio(&app.song));
+        (app, egui::Context::default())
+    }
+
+    /// Preview voices currently sounding in the fake preview bank.
+    fn active_voices(app: &OliTrackerApp) -> usize {
+        let shared = app.audio.as_ref().expect("fake audio");
+        shared.lock().expect("lock fake audio").voices.active_count()
+    }
+
+    #[test]
+    fn pattern_letter_key_previews_and_writes_only_on_the_note_column() {
+        // C is both a piano key (semitone 4) and hex 0xC.
+        let (mut app, ctx) = preview_app(AuditionSource::Pattern, 0);
+        press_frame(&mut app, &ctx, egui::Key::C);
+        assert_eq!(active_voices(&app), 1, "the note column auditions");
+        assert_eq!(
+            cell_at(&app, 0).note,
+            Some(app.octave * 12 + 4),
+            "and writes the note"
+        );
+    }
+
+    #[test]
+    fn hex_only_letter_keys_stay_silent_and_unwritten_on_the_note_column() {
+        // A and F are hex digits only: not piano keys, so the note column
+        // neither previews nor writes them.
+        for key in [egui::Key::A, egui::Key::F] {
+            let (mut app, ctx) = preview_app(AuditionSource::Pattern, 0);
+            press_frame(&mut app, &ctx, key);
+            assert_eq!(active_voices(&app), 0, "{key:?} is not a piano key");
+            assert_eq!(cell_at(&app, 0).note, None, "{key:?} writes no note");
+        }
+    }
+
+    #[test]
+    fn pattern_hex_columns_write_digits_and_never_start_a_preview() {
+        // Instrument, volume, effect kind and effect parameter: every letter key
+        // A..F is a digit there, and C/D/E/B are also piano keys — they must
+        // never sound, whatever the audition source.
+        let letters = [
+            (egui::Key::A, 0x0A),
+            (egui::Key::B, 0x0B),
+            (egui::Key::C, 0x0C),
+            (egui::Key::D, 0x0D),
+            (egui::Key::E, 0x0E),
+            (egui::Key::F, 0x0F),
+        ];
+        for source in [AuditionSource::Pattern, AuditionSource::List] {
+            for (key, digit) in letters {
+                for field in [1usize, 2, 3, 4] {
+                    let (mut app, ctx) = preview_app(source, field);
+                    press_frame(&mut app, &ctx, key);
+                    assert_eq!(
+                        active_voices(&app),
+                        0,
+                        "{source:?}: {key:?} on field {field} is a hex digit, not a preview"
+                    );
+                    let row = cell_at(&app, 0);
+                    assert_eq!(row.note, None, "{source:?}: field {field} writes no note");
+                    match app.field_kind(field) {
+                        FieldKind::Instrument => {
+                            assert_eq!(row.instrument, Some(digit), "{key:?} -> ins {digit:X}")
+                        }
+                        FieldKind::Volume => {
+                            assert_eq!(row.volume, Some(digit), "{key:?} -> vol {digit:X}")
+                        }
+                        FieldKind::EffectKind(_) => assert_eq!(
+                            row.effect_at(0).map(|e| e.kind),
+                            Some(digit),
+                            "{key:?} -> fx kind {digit:X}"
+                        ),
+                        FieldKind::EffectParam(_) => assert_eq!(
+                            row.effect_at(0).map(|e| e.param),
+                            Some(digit),
+                            "{key:?} -> fx param {digit:X}"
+                        ),
+                        FieldKind::Note => panic!("field {field} is not a hex column"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preview_is_silenced_by_text_field_browser_and_modals() {
+        // A focused text field owns the keyboard: no preview, no write.
+        let (mut app, ctx) = preview_app(AuditionSource::Pattern, 0);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("fake_text_field")));
+        press_frame(&mut app, &ctx, egui::Key::C);
+        assert_eq!(active_voices(&app), 0, "a text field keeps the key");
+        assert_eq!(cell_at(&app, 0).note, None, "and the grid writes nothing");
+
+        // The file browser owns the keyboard: no preview, no write.
+        let (mut app, ctx) = preview_app(AuditionSource::Pattern, 0);
+        app.request_discard(BlockedDiscard::Open); // clean song: opens at once
+        assert!(app.browser.is_some());
+        press_frame(&mut app, &ctx, egui::Key::C);
+        assert_eq!(active_voices(&app), 0, "the file browser keeps the key");
+        assert_eq!(cell_at(&app, 0).note, None, "and the grid writes nothing");
+
+        // The yes/no confirmation modal owns the keyboard: no preview.
+        let (mut app, ctx) = preview_app(AuditionSource::Pattern, 0);
+        app.confirm = Some(ConfirmDialog {
+            title: "Confirm".into(),
+            message: "Sure?".into(),
+            action: ConfirmAction::SetEffectColumns(1),
+        });
+        press_frame(&mut app, &ctx, egui::Key::C);
+        assert_eq!(active_voices(&app), 0, "the confirm modal silences the preview");
+
+        // The "save changes?" modal owns the keyboard: no preview.
+        let (mut app, ctx) = preview_app(AuditionSource::Pattern, 0);
+        app.push_undo(); // dirty
+        app.request_discard(BlockedDiscard::New);
+        assert!(app.save_changes.is_some());
+        press_frame(&mut app, &ctx, egui::Key::C);
+        assert_eq!(
+            active_voices(&app),
+            0,
+            "the save-changes modal silences the preview"
+        );
+
+        // Orders has the keyboard (focus Orders): the key row keeps auditioning
+        // as before — the column gate only applies while the pattern grid owns
+        // the keyboard.
+        let (mut app, ctx) = preview_app(AuditionSource::Pattern, 1);
+        app.focus = EditFocus::Orders;
+        press_frame(&mut app, &ctx, egui::Key::C);
+        assert_eq!(
+            active_voices(&app),
+            1,
+            "Orders keeps the pre-existing audition"
+        );
     }
 
     // --- Real-frame harness: the same order as `eframe::App::update` ------
@@ -6834,5 +7038,500 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
 
+    // --- Orders toolbar and mouse through real frames ----------------------
+    //
+    // These frames draw **only** the Orders window (the same `orders::show` the
+    // left column calls), so every label in the frame belongs to it and a test can
+    // find a widget by its text and click it. egui decides `clicked` /
+    // `secondary_clicked` on the frame that releases the button, using the widget
+    // rects of the frame before it, hence the move / press / release frames.
+
+    /// Every text egui painted this frame, with the rectangle it occupies (tooltip
+    /// texts included: they are ordinary text shapes on the tooltip layer).
+    fn collect_texts(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<(egui::Rect, String)>) {
+        for clipped in shapes {
+            collect_shape_texts(&clipped.shape, out);
+        }
+    }
+
+    fn collect_shape_texts(shape: &egui::Shape, out: &mut Vec<(egui::Rect, String)>) {
+        match shape {
+            egui::Shape::Text(text) => out.push((
+                egui::Rect::from_min_size(text.pos, text.galley.size()),
+                text.galley.text().to_owned(),
+            )),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_shape_texts(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// One frame drawing only the Orders window with `events`; returns the text
+    /// shapes it painted.
+    fn orders_frame(
+        app: &mut OliTrackerApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<(egui::Rect, String)> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(420.0, 600.0),
+            )),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                crate::windows::orders::show(app, ui);
+            });
+        });
+        let mut texts = Vec::new();
+        collect_texts(&out.shapes, &mut texts);
+        texts
+    }
+
+    /// Rectangle of the Orders-window widget whose label is exactly `label`.
+    fn orders_label(texts: &[(egui::Rect, String)], label: &str) -> egui::Rect {
+        texts
+            .iter()
+            .find(|(_, text)| text == label)
+            .unwrap_or_else(|| panic!("no orders widget labelled {label:?}"))
+            .0
+    }
+
+    /// The rects painted in order row `row` of the orders grid, left to right:
+    /// the `ord` label first, then one pattern cell per channel. The rows are
+    /// the labels below the `ord` header, grouped top to bottom.
+    fn orders_row_rects(
+        texts: &[(egui::Rect, String)],
+        channels: usize,
+        row: usize,
+    ) -> Vec<egui::Rect> {
+        let header = orders_label(texts, "ord");
+        let mut below: Vec<egui::Rect> = texts
+            .iter()
+            .filter(|(rect, _)| rect.center().y > header.center().y)
+            .map(|(rect, _)| *rect)
+            .collect();
+        below.sort_by(|a, b| a.center().y.partial_cmp(&b.center().y).unwrap());
+        let tolerance = below.first().map_or(1.0, |rect| rect.height()) * 0.5;
+        let mut rows: Vec<Vec<egui::Rect>> = Vec::new();
+        for rect in below {
+            match rows.last_mut() {
+                Some(group) if (rect.center().y - group[0].center().y).abs() < tolerance => {
+                    group.push(rect);
+                }
+                _ => rows.push(vec![rect]),
+            }
+        }
+        let mut cells = rows.get(row).expect("the grid paints that order row").clone();
+        cells.sort_by(|a, b| a.center().x.partial_cmp(&b.center().x).unwrap());
+        assert_eq!(
+            cells.len(),
+            channels + 1,
+            "the ord label then one cell per channel"
+        );
+        cells
+    }
+
+    /// Click `button` (with `modifiers`) at `pos` in the Orders window: a frame
+    /// that moves the pointer there (so the widget is under it), then a press
+    /// frame and a release frame.
+    fn click_orders_at(
+        app: &mut OliTrackerApp,
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+        modifiers: egui::Modifiers,
+    ) {
+        orders_frame(app, ctx, vec![egui::Event::PointerMoved(pos)]);
+        orders_frame(
+            app,
+            ctx,
+            vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                modifiers,
+            }],
+        );
+        orders_frame(
+            app,
+            ctx,
+            vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                modifiers,
+            }],
+        );
+    }
+
+    /// Click `button` (with `modifiers`) on the Orders-window widget labelled
+    /// `label` (a toolbar button).
+    fn click_orders(
+        app: &mut OliTrackerApp,
+        ctx: &egui::Context,
+        label: &str,
+        button: egui::PointerButton,
+        modifiers: egui::Modifiers,
+    ) {
+        let pos = orders_label(&orders_frame(app, ctx, vec![]), label).center();
+        click_orders_at(app, ctx, pos, button, modifiers);
+    }
+
+    /// Click `button` on the payload of orders grid `row`: `column` 0 is the
+    /// `ord` index label, 1..=channels are the pattern cells.
+    fn click_orders_grid(
+        app: &mut OliTrackerApp,
+        ctx: &egui::Context,
+        row: usize,
+        column: usize,
+        button: egui::PointerButton,
+        modifiers: egui::Modifiers,
+    ) {
+        let channels = app.channel_count();
+        // egui::Grid hides itself on its first frame while it measures the column
+        // widths, so the first frame only warms the grid up: the `ord` header and
+        // the rows are painted from the second frame on.
+        orders_frame(app, ctx, vec![]);
+        let texts = orders_frame(app, ctx, vec![]);
+        let pos = orders_row_rects(&texts, channels, row)[column].center();
+        click_orders_at(app, ctx, pos, button, modifiers);
+    }
+
+    /// An app with patterns `0..=1` on every channel and the orders table `orders`.
+    fn orders_app(orders: &[[u8; 3]]) -> OliTrackerApp {
+        let mut app = blank();
+        app.song.add_pattern(); // pattern 1 on every channel
+        app.song.orders = orders.to_vec();
+        app.current_order = 0;
+        app.focus = EditFocus::Orders;
+        app
+    }
+
+    /// The left-click / right-click pair used by the toolbar and grid tests.
+    const LEFT: egui::PointerButton = egui::PointerButton::Primary;
+    const RIGHT: egui::PointerButton = egui::PointerButton::Secondary;
+
+    #[test]
+    fn toolbar_and_grid_clicks_are_shallow_and_the_right_click_variants_deep_clone() {
+        let ctx = egui::Context::default();
+        let channels = blank().channel_count();
+        let pool_sizes = |app: &OliTrackerApp| -> Vec<usize> {
+            (0..channels).map(|ch| app.song.patterns[ch].len()).collect()
+        };
+
+        // `++` left-click: shallow duplicate right below, no new patterns.
+        let mut app = orders_app(&[[1, 0, 0], [0, 1, 0]]);
+        let before = pool_sizes(&app);
+        click_orders(&mut app, &ctx, "++", LEFT, egui::Modifiers::default());
+        assert_eq!(app.song.orders, vec![[1, 0, 0], [1, 0, 0], [0, 1, 0]]);
+        assert_eq!(app.current_order, 1, "the copy is selected");
+        assert_eq!(pool_sizes(&app), before, "a shallow copy makes no pattern");
+
+        // `++` right-click: deep clone right below (fresh pattern per channel).
+        let mut app = orders_app(&[[1, 0, 0], [0, 1, 0]]);
+        let before = pool_sizes(&app);
+        click_orders(&mut app, &ctx, "++", RIGHT, egui::Modifiers::default());
+        assert_eq!(app.song.orders.len(), 3, "the deep clone is inserted below");
+        assert_eq!(app.current_order, 1);
+        for ch in 0..channels {
+            assert_eq!(
+                app.song.patterns[ch].len(),
+                before[ch] + channels,
+                "channel {ch}: one clone per channel (the pools stay rectangular)"
+            );
+            assert_eq!(
+                app.song.orders[1][ch] as usize,
+                before[ch] + ch,
+                "channel {ch} points at its own fresh pattern"
+            );
+        }
+        assert_eq!(app.song.orders[2], [0, 1, 0], "the next order moved down");
+        assert_eq!(app.song.orders[0], [1, 0, 0], "the source order is untouched");
+
+        // `⇓` left-click: shallow copy at the end of the list.
+        let mut app = orders_app(&[[1, 0, 0], [0, 1, 0]]);
+        let before = pool_sizes(&app);
+        click_orders(&mut app, &ctx, "⇓", LEFT, egui::Modifiers::default());
+        assert_eq!(app.song.orders, vec![[1, 0, 0], [0, 1, 0], [1, 0, 0]]);
+        assert_eq!(app.current_order, 2, "the appended copy is selected");
+        assert_eq!(pool_sizes(&app), before, "a shallow copy makes no pattern");
+
+        // `⇓` right-click: deep clone appended at the end.
+        let mut app = orders_app(&[[1, 0, 0], [0, 1, 0]]);
+        let before = pool_sizes(&app);
+        click_orders(&mut app, &ctx, "⇓", RIGHT, egui::Modifiers::default());
+        assert_eq!(app.song.orders.len(), 3);
+        assert_eq!(app.current_order, 2, "the deep clone is appended and selected");
+        assert_eq!(app.song.orders[1], [0, 1, 0], "the other orders are kept");
+        for ch in 0..channels {
+            assert_eq!(
+                app.song.patterns[ch].len(),
+                before[ch] + channels,
+                "channel {ch}: one clone per channel (the pools stay rectangular)"
+            );
+            assert_eq!(
+                app.song.orders[2][ch] as usize,
+                before[ch] + ch,
+                "channel {ch} points at its own fresh pattern"
+            );
+        }
+    }
+
+    #[test]
+    fn pattern_cell_left_click_adds_one_and_right_click_subtracts_one() {
+        let ctx = egui::Context::default();
+
+        // Left-click on a cell adds 1, clamped to the last existing pattern.
+        let mut app = orders_app(&[[0, 0, 0], [1, 1, 1]]);
+        click_orders_grid(&mut app, &ctx, 0, 1, LEFT, egui::Modifiers::default());
+        assert_eq!(app.song.orders[0], [1, 0, 0], "left-click adds 1 to that cell");
+        assert_eq!(app.current_order, 0);
+        assert_eq!(app.cursor_channel(), 0, "the cursor follows the clicked cell");
+        assert!(app.focus == EditFocus::Orders, "the orders window takes focus");
+        assert_eq!(app.undo.depth(), 1);
+        click_orders_grid(&mut app, &ctx, 0, 1, LEFT, egui::Modifiers::default());
+        assert_eq!(app.song.orders[0], [1, 0, 0], "clamped at the last pattern");
+
+        // Right-click subtracts 1, clamped at pattern 0.
+        click_orders_grid(&mut app, &ctx, 0, 1, RIGHT, egui::Modifiers::default());
+        assert_eq!(app.song.orders[0], [0, 0, 0], "right-click subtracts 1");
+        click_orders_grid(&mut app, &ctx, 0, 1, RIGHT, egui::Modifiers::default());
+        assert_eq!(app.song.orders[0], [0, 0, 0], "clamped at pattern 0");
+
+        // Shift+left-click adds 1 like a plain left-click: the old -1 binding is
+        // gone, Shift no longer matters.
+        click_orders_grid(&mut app, &ctx, 0, 1, LEFT, egui::Modifiers::SHIFT);
+        assert_eq!(app.song.orders[0], [1, 0, 0], "Shift+left-click is still +1");
+
+        // A cell of another order is shown (and edited) by the same click: no
+        // "first click only selects" step. Channel 1 of row 1: 1 -> 0.
+        click_orders_grid(&mut app, &ctx, 1, 2, RIGHT, egui::Modifiers::default());
+        assert_eq!(app.song.orders[1], [1, 0, 1], "only the clicked cell changed");
+        assert_eq!(app.current_order, 1, "the clicked row is shown");
+        assert_eq!(app.cursor_channel(), 1);
+        click_orders_grid(&mut app, &ctx, 1, 2, LEFT, egui::Modifiers::default());
+        assert_eq!(app.song.orders[1], [1, 1, 1], "left-click adds 1 again");
+        click_orders_grid(&mut app, &ctx, 1, 1, LEFT, egui::Modifiers::default());
+        assert_eq!(app.song.orders[1], [1, 1, 1], "clamped at the last pattern");
+
+        // The "entire row" change mode applies to clicks like any other edit
+        // (the mode combos are untouched): the whole row moves by the click.
+        let mut app = orders_app(&[[0, 0, 0], [1, 1, 1]]);
+        app.order_change_mode = OrderChangeMode::EntireRow;
+        click_orders_grid(&mut app, &ctx, 1, 2, RIGHT, egui::Modifiers::default());
+        assert_eq!(app.song.orders[1], [0, 0, 0], "entire row -1");
+        assert_eq!(app.song.orders[0], [0, 0, 0], "the other row is untouched");
+    }
+
+    #[test]
+    fn right_click_on_the_ord_column_duplicates_below_and_the_grid_never_deep_clones() {
+        let ctx = egui::Context::default();
+        let channels = blank().channel_count();
+        let pool_sizes = |app: &OliTrackerApp| -> Vec<usize> {
+            (0..channels).map(|ch| app.song.patterns[ch].len()).collect()
+        };
+
+        // Right-click on the `ord` column of row 1: a shallow copy right below.
+        let mut app = orders_app(&[[1, 0, 0], [0, 1, 0]]);
+        let before = pool_sizes(&app);
+        click_orders_grid(&mut app, &ctx, 1, 0, RIGHT, egui::Modifiers::default());
+        assert_eq!(
+            app.song.orders,
+            vec![[1, 0, 0], [0, 1, 0], [0, 1, 0]],
+            "the copy goes right below the clicked row"
+        );
+        assert_eq!(app.current_order, 2, "the copy is selected");
+        assert_eq!(pool_sizes(&app), before, "a shallow copy makes no pattern");
+        assert_eq!(app.undo.depth(), 1, "one snapshot");
+
+        // Right-click on the `ord` column of row 0 duplicates row 0, not the
+        // shown order: the clicked row is selected first, then duplicated.
+        let mut app = orders_app(&[[1, 0, 0], [0, 1, 0]]);
+        app.current_order = 1;
+        click_orders_grid(&mut app, &ctx, 0, 0, RIGHT, egui::Modifiers::default());
+        assert_eq!(app.song.orders, vec![[1, 0, 0], [1, 0, 0], [0, 1, 0]]);
+        assert_eq!(app.current_order, 1, "the copy of the clicked row is shown");
+        assert_eq!(app.undo.depth(), 1);
+
+        // Right-click on a pattern cell only subtracts 1: no order is added and
+        // no pattern is cloned (the grid has no deep clone any more).
+        let mut app = orders_app(&[[1, 1, 0], [0, 1, 0]]);
+        let before = pool_sizes(&app);
+        click_orders_grid(&mut app, &ctx, 0, 2, RIGHT, egui::Modifiers::default());
+        assert_eq!(app.song.orders, vec![[1, 0, 0], [0, 1, 0]]);
+        assert_eq!(pool_sizes(&app), before, "no pattern was cloned");
+        assert_eq!(app.undo.depth(), 1);
+    }
+
+    #[test]
+    fn every_orders_toolbar_action_pushes_one_undo_and_dirties_while_remove_keeps_the_last_order() {
+        let ctx = egui::Context::default();
+        let three_orders = || {
+            let mut app = orders_app(&[[1, 0, 0], [0, 1, 0], [1, 1, 0]]);
+            app.current_order = 1; // the middle order: both move directions work
+            app
+        };
+
+        // The `-` button keeps the last remaining order: no edit, no undo.
+        let mut app = orders_app(&[[1, 0, 0]]);
+        click_orders(&mut app, &ctx, "-", LEFT, egui::Modifiers::default());
+        assert_eq!(app.song.orders, vec![[1, 0, 0]], "the last order stays");
+        assert_eq!(app.undo.depth(), 0, "a blocked remove pushes no undo");
+        assert!(!app.dirty, "a blocked remove does not dirty the song");
+
+        // One click, one undo snapshot, dirty — for every toolbar button and
+        // every mouse action in the grid.
+        let actions: Vec<(&str, Box<dyn Fn(&mut OliTrackerApp)>)> = vec![
+            (
+                "+",
+                Box::new(|app| click_orders(app, &ctx, "+", LEFT, egui::Modifiers::default())),
+            ),
+            (
+                "-",
+                Box::new(|app| click_orders(app, &ctx, "-", LEFT, egui::Modifiers::default())),
+            ),
+            (
+                "++",
+                Box::new(|app| click_orders(app, &ctx, "++", LEFT, egui::Modifiers::default())),
+            ),
+            (
+                "++ right-click",
+                Box::new(|app| click_orders(app, &ctx, "++", RIGHT, egui::Modifiers::default())),
+            ),
+            (
+                "↑",
+                Box::new(|app| click_orders(app, &ctx, "↑", LEFT, egui::Modifiers::default())),
+            ),
+            (
+                "↓",
+                Box::new(|app| click_orders(app, &ctx, "↓", LEFT, egui::Modifiers::default())),
+            ),
+            (
+                "⇓",
+                Box::new(|app| click_orders(app, &ctx, "⇓", LEFT, egui::Modifiers::default())),
+            ),
+            (
+                "⇓ right-click",
+                Box::new(|app| click_orders(app, &ctx, "⇓", RIGHT, egui::Modifiers::default())),
+            ),
+            (
+                "+ pattern",
+                Box::new(|app| {
+                    click_orders(app, &ctx, "+ pattern", LEFT, egui::Modifiers::default())
+                }),
+            ),
+            (
+                "cell left-click",
+                Box::new(|app| {
+                    click_orders_grid(app, &ctx, 1, 1, LEFT, egui::Modifiers::default())
+                }),
+            ),
+            (
+                "cell right-click",
+                Box::new(|app| {
+                    click_orders_grid(app, &ctx, 1, 1, RIGHT, egui::Modifiers::default())
+                }),
+            ),
+            (
+                "ord column right-click",
+                Box::new(|app| {
+                    click_orders_grid(app, &ctx, 1, 0, RIGHT, egui::Modifiers::default())
+                }),
+            ),
+        ];
+        for (name, act) in &actions {
+            let mut app = three_orders();
+            act(&mut app);
+            assert_eq!(app.undo.depth(), 1, "{name}: exactly one undo snapshot");
+            assert!(app.dirty, "{name}: the song is marked dirty");
+        }
+    }
+
+    #[test]
+    fn every_orders_toolbar_button_has_a_hover_tooltip() {
+        let ctx = egui::Context::default();
+        // The tooltip is asked for as soon as the pointer is over the button:
+        // no still-pointer wait or delay in the test frame.
+        ctx.style_mut(|style| {
+            style.interaction.show_tooltips_only_when_still = false;
+            style.interaction.tooltip_delay = 0.0;
+        });
+        let mut app = orders_app(&[[1, 0, 0], [0, 1, 0]]);
+
+        // One entry per button, in the required left-to-right toolbar order:
+        // (glyph, hover tooltip, whether the tooltip names a right-click
+        // variant of the button).
+        let buttons: [(&str, &str, bool); 7] = [
+            ("+", "Add a new order at the end of the song.", false),
+            (
+                "-",
+                "Remove the selected order (at least one order is kept).",
+                false,
+            ),
+            (
+                "++",
+                "Duplicate the selected order below (right-click: deep clone).",
+                true,
+            ),
+            ("↑", "Move the selected order up (Alt+Up).", false),
+            ("↓", "Move the selected order down (Alt+Down).", false),
+            (
+                "⇓",
+                "Copy the selected order to the end of the song (right-click: deep clone at end).",
+                true,
+            ),
+            (
+                "+ pattern",
+                "Append a new pattern and point the highlighted cell at it.",
+                false,
+            ),
+        ];
+
+        // Baseline frame: the pointer is nowhere, so no tooltip is painted.
+        let texts = orders_frame(&mut app, &ctx, vec![]);
+        for (label, hint, right_click) in buttons {
+            assert!(
+                texts.iter().all(|(_, text)| text != hint),
+                "{label}: the tooltip is only shown while hovering"
+            );
+            if right_click {
+                assert!(
+                    hint.contains("right-click"),
+                    "{label}: the tooltip mentions the right-click variant"
+                );
+            }
+        }
+
+        // The six order buttons sit left to right in the specified order.
+        let xs: Vec<f32> = ["+", "-", "++", "↑", "↓", "⇓"]
+            .iter()
+            .map(|label| orders_label(&texts, label).center().x)
+            .collect();
+        assert!(
+            xs.windows(2).all(|pair| pair[0] < pair[1]),
+            "toolbar order + - ++ ↑ ↓ ⇓ left to right: {xs:?}"
+        );
+
+        // Hovering each button in turn paints its tooltip. The tooltip is a
+        // brand-new egui area on the frame the pointer lands, and egui keeps a
+        // new area hidden for that one measuring frame; the next frame shows it.
+        for (label, hint, _) in buttons {
+            let pos = orders_label(&texts, label).center();
+            orders_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+            let still = orders_frame(&mut app, &ctx, vec![]);
+            assert!(
+                still.iter().any(|(_, text)| text == hint),
+                "{label}: hovering shows {hint:?}"
+            );
+        }
+    }
+}

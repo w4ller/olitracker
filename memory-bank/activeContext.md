@@ -496,10 +496,11 @@ start a preview voice (and looked like they ate the digit).
   `windows::hex_digit`), so hex entry is no longer gated by the note-key table.
 - **Audition gate.** `OliTrackerApp::key_auditions(key)` (same `key_target`) makes
   `handle_audition_keys` skip the note-on when the **pattern grid owns the keys**
-  (`focus == Pattern && windows.pattern && audition_source == Pattern`) and the
-  cursor is off the note column. Lists, instrument/wavetable/sample editors
-  (`audition_source == List`), Orders and a hidden pattern window keep auditioning.
-  Key-ups are untouched, so a voice started on the note column is always released.
+  (`focus == Pattern && windows.pattern` — the `audition_source == Pattern` clause
+  was a bug, see "Note preview gate" below) and the cursor is off the note column.
+  Lists, instrument/wavetable/sample editors (`audition_source == List`), Orders
+  and a hidden pattern window keep auditioning. Key-ups are untouched, so a voice
+  started on the note column is always released.
 - Unchanged: player, TH3, timing, `.bin`/snapshots, `Cargo.toml`/`Cargo.lock`.
   194 tests green (1 ignored hardware test), warning-free, +15 tests
   (7 `key_target`/key-map, 6 input-level through a real `egui::Context::run`, 2
@@ -1150,3 +1151,43 @@ byte for byte; `git am` also works once the user's work-in-progress is committed
   `songs_conformance` failures; `cargo build --workspace --all-targets --locked`
   clean; `gen_profiles --check` OK; `calibrate.py` exit 0; `git diff --check`
   clean. Docs: `docs/UI_SPEC.md` clipboard bullet.
+
+## Note preview gate: cursor column, not audition source (done)
+
+- **Symptom:** typing in the pattern grid previewed a note on **every** column
+  (instrument, volume, effect), not only on the note column, as soon as the
+  audition source was not `Pattern`.
+- **Cause:** no audition code changed in the orders/clipboard work. The weak
+  gate from `7e5ce60` — `key_auditions` only routed by cursor column when
+  `focus == Pattern && windows.pattern && audition_source == Pattern` — was
+  already wrong: `windows::pattern::handle_input` edits the grid whenever
+  `focus == Pattern && windows.pattern` (it ignores `audition_source`), while
+  clicking a list item or anywhere in the instrument/wavetable/sample editor
+  sets `audition_source = List` without taking the keyboard away from the grid
+  (the editors are now permanently visible in the right column, so the state is
+  reached just by picking an instrument). Keys then entered hex digits **and**
+  auditioned, because `key_auditions` returned `true` whenever the source was
+  `List`. Offending line: `ui/src/app.rs`, `key_auditions`'s
+  `&& self.audition_source == AuditionSource::Pattern`.
+- **Fix (minimal, `ui/src/app.rs::key_auditions` only):** drop the
+  `audition_source` clause — the pattern grid owns the keys when
+  `focus == EditFocus::Pattern && windows.pattern`, and the existing
+  `pattern::key_target(field_kind(cursor_local()), key, edit_mode) == KeyTarget::Note`
+  decides; `audition_source` only picks *which* instrument/volume/channel the
+  preview resolves. Guards: `handle_audition_keys` still returns early on
+  `wants_keyboard_input()` / open browser, and now also on an open
+  `confirm` / `save_changes` modal (the same modals `orders::handle_input` and
+  the clipboard handler already gate on; they used to let the preview sound
+  through). EditFocus and the Orders/hidden-pattern audition are unchanged.
+- **Tests (UI +5 → 214 passed / 0 failed / 1 ignored):** `key_auditions`-level
+  `a_list_audition_source_does_not_lift_the_hex_column_gate`; frame-level (full
+  `frame`, signal = `PreviewBank::active_count()` through a device-less
+  `fake_audio`) `pattern_letter_key_previews_and_writes_only_on_the_note_column`,
+  `pattern_hex_columns_write_digits_and_never_start_a_preview` (A..F × ins/vol/fx
+  kind/fx param × {Pattern, List} source), `hex_only_letter_keys_stay_silent_
+  and_unwritten_on_the_note_column`, `preview_is_silenced_by_text_field_browser_
+  and_modals` (also pins that Orders focus keeps auditioning). `note_keys_keep_
+  auditioning_outside_the_pattern_grid` lost
+  its `List` case (that was the bug). Two of the new tests fail before the fix.
+  `docs/UI_SPEC.md` audition source / keyboard audition / instrument editor text
+  corrected: the keyboard owner decides the column gate.

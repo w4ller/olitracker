@@ -53,7 +53,10 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   `.olt` file.
 - **Audition source** is unchanged: a click in a list or in any editor tab makes
   the selected list item the audition source; a click in the pattern grid makes
-  the pattern cursor the source (shown in the status bar).
+  the pattern cursor the source (shown in the status bar). The audition source
+  only picks **which** instrument/volume sounds: it never takes the keyboard
+  away from the pattern grid, so typing in the grid still follows the cursor
+  column (see **Column rule** / **Keyboard audition** below).
 - **View menu**: `Left column (orders + lists)`, `Editors
   (instrument/wavetable/sample)`, `Pattern`, `Speed / transport`, `Export`,
   `Reset layout`. The old standalone *Orders*, *Lists*, *Instrument editor*,
@@ -116,7 +119,14 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
     where they would also write a note: outside the pattern grid (lists,
     instrument/wavetable/sample editors — the audition source is then the selected
     list item) and inside it **only on the note column**. On a hex column the same
-    keys are silent. Octave keys, Tab, Backspace/Delete, arrows and the clipboard
+    keys are silent. The **keyboard owner** decides the gate, not the audition
+    source: while the pattern grid has focus it receives the keys
+    (`windows::pattern::handle_input`), so a hex column stays silent even when a
+    list/editor is the audition source — that source only picks the instrument,
+    volume and channel the preview resolves (`List` = selected item, `Pattern` =
+    cursor cell). Nothing auditions while a text field, the file browser or a
+    modal dialog (yes/no confirmation, "save changes?") owns the keyboard.
+    Octave keys, Tab, Backspace/Delete, arrows and the clipboard
     shortcuts are column independent; a key-up always releases the voice its
     key-down started, even if the cursor moved to another column meanwhile.
   - **Tab / focus:** while edit mode is ON and the pattern has the keyboard (no
@@ -400,9 +410,10 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   marks the instrument as the **audition source**, whose resolved
   instrument/volume is shown in the status bar; the keyboard auditions it
   polyphonically on the shared stream (step 8e). While this panel is the audition
-  source the key row keeps auditioning even if the pattern cursor sits on a hex
-  column (column routing only applies to the pattern grid — see **Column rule**
-  above).
+  source the key row auditions **the selected instrument** wherever the pattern
+  grid does not own the keyboard (Orders, lists, the editors); typing in the
+  pattern grid still follows the cursor column, so a hex column stays silent and
+  enters its digit (see **Column rule** / **Keyboard audition** above).
 - **Not copied from Furnace:** macros, envelopes, arpeggio tables, FM/other
   chip parameters.
 

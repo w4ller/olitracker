@@ -1,11 +1,14 @@
 //! Orders window (UI_SPEC "Orders window"): arrange patterns per channel.
 //!
 //! One column per channel, one pattern index per cell (hex). Clicking a row shows
-//! it in the pattern window; clicking a cell then typing hex edits its pattern
-//! index (clamped to an existing pattern). Buttons add / duplicate / remove an
-//! order and create a new pattern. All edits push an undo snapshot. The order (and
-//! its cells) currently sounding during playback is highlighted green, and the
-//! playing order is scrolled into view when it leaves the visible window (step 8g).
+//! it in the pattern window; left-clicking a pattern cell adds 1 (clamped to an
+//! existing pattern), right-clicking one subtracts 1, and typing hex edits the
+//! highlighted cell. Right-clicking the `ord` column duplicates that order below
+//! (shallow); the toolbar has `+` / `-` / `++` / `↑` / `↓` / `⇓` plus `+ pattern`,
+//! where the right-click on `++` deep-clones below and on `⇓` deep-clones at the
+//! end. All edits push an undo snapshot. The order (and its cells) currently
+//! sounding during playback is highlighted green, and the playing order is
+//! scrolled into view when it leaves the visible window (step 8g).
 //!
 //! This draws the **top half of the left column**; the split with the tabbed lists
 //! below (a draggable separator) is [`crate::windows::columns::left`].
@@ -46,6 +49,25 @@ fn change_mode_label(mode: OrderChangeMode) -> &'static str {
     }
 }
 
+/// Toolbar tooltips (English, Furnace-like wording). The two right-click
+/// variants name their deeper action; they are the only deep-clone entry points.
+const ADD_HINT: &str = "Add a new order at the end of the song.";
+const REMOVE_HINT: &str = "Remove the selected order (at least one order is kept).";
+const DUPLICATE_HINT: &str = "Duplicate the selected order below (right-click: deep clone).";
+const MOVE_UP_HINT: &str = "Move the selected order up (Alt+Up).";
+const MOVE_DOWN_HINT: &str = "Move the selected order down (Alt+Down).";
+const TO_END_HINT: &str =
+    "Copy the selected order to the end of the song (right-click: deep clone at end).";
+const CREATE_PATTERN_HINT: &str = "Append a new pattern and point the highlighted cell at it.";
+
+/// A small toolbar button whose label is a monospace arrow glyph. The default
+/// proportional font has no arrow glyphs (they would render as a box), the
+/// monospace font does — see `toolbar_glyphs_render_in_the_default_fonts`.
+fn arrow_button(ui: &mut egui::Ui, glyph: &str, hint: &str) -> egui::Response {
+    ui.add(egui::Button::new(egui::RichText::new(glyph).monospace()))
+        .on_hover_text(hint)
+}
+
 /// Render the orders grid into the given UI (top half of the left column).
 pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
     // A half-typed index belongs to the orders window: dropping focus abandons it.
@@ -56,38 +78,50 @@ pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
     ui.heading("Orders");
 
     ui.horizontal_wrapped(|ui| {
-        if ui.button("+ order").clicked() {
+        // `+` / `-` / `++` / `↑` / `↓` / `⇓` in this order, then `+ pattern`
+        // and the two mode combos. The right-click variants of `++` and `⇓` are
+        // the only deep-clone entry points (the grid right-click is the per-cell
+        // -1 / duplicate, see [`grid`]).
+        if ui
+            .button("+")
+            .on_hover_text(ADD_HINT)
+            .clicked()
+        {
             app.add_order();
         }
-        if ui.button("dup").clicked() {
-            app.duplicate_order();
-        }
-        if ui.button("remove").clicked() {
+        if ui
+            .button("-")
+            .on_hover_text(REMOVE_HINT)
+            .clicked()
+        {
             app.remove_order();
         }
-        if ui.button("+ pattern").clicked() {
-            app.create_pattern();
+        let duplicate = ui.button("++").on_hover_text(DUPLICATE_HINT);
+        if duplicate.clicked() {
+            app.duplicate_order();
         }
-        if ui
-            .small_button("up")
-            .on_hover_text("Move the selected order up (Alt+Up).")
-            .clicked()
-        {
+        if duplicate.secondary_clicked() {
+            app.deep_clone_order();
+        }
+        if arrow_button(ui, "↑", MOVE_UP_HINT).clicked() {
             app.move_order(-1);
         }
-        if ui
-            .small_button("down")
-            .on_hover_text("Move the selected order down (Alt+Down).")
-            .clicked()
-        {
+        if arrow_button(ui, "↓", MOVE_DOWN_HINT).clicked() {
             app.move_order(1);
         }
+        let to_end = arrow_button(ui, "⇓", TO_END_HINT);
+        if to_end.clicked() {
+            app.duplicate_order_at_end();
+        }
+        if to_end.secondary_clicked() {
+            app.deep_clone_order_at_end();
+        }
         if ui
-            .button("dup end")
-            .on_hover_text("Copy the selected order to the end of the song.")
+            .button("+ pattern")
+            .on_hover_text(CREATE_PATTERN_HINT)
             .clicked()
         {
-            app.duplicate_order_at_end();
+            app.create_pattern();
         }
 
         // Order edit mode and order change mode: session-only settings (never
@@ -125,8 +159,8 @@ pub fn show(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
     });
     ui.label(
         egui::RichText::new(
-            "click a row to show it · click/type a cell · right-click deep-clones · \
-             Alt+Up/Down moves",
+            "click a row to show it · left-click cell +1 / right-click cell -1 · \
+             right-click ord duplicates below · Alt+Up/Down moves",
         )
         .small()
         .weak(),
@@ -221,11 +255,13 @@ fn grid(
                     app.select_order(o);
                 }
                 if ord_resp.secondary_clicked() {
-                    // Right-click on the order row: deep-clone it below.
+                    // Right-click on the `ord` column: duplicate that order
+                    // below (shallow — the copy keeps pointing at the same
+                    // patterns). Deep clone lives on the toolbar only.
                     super::surrender_focus(ui.ctx());
                     app.focus = EditFocus::Orders;
                     app.select_order(o);
-                    app.deep_clone_order();
+                    app.duplicate_order();
                 }
                 for ch in 0..channels {
                     let idx = order.get(ch).copied().unwrap_or(0);
@@ -240,27 +276,23 @@ fn grid(
                     let resp = ui
                         .add(egui::Label::new(rt).selectable(false).sense(egui::Sense::click()));
                     if resp.clicked() {
+                        // Left-click on a pattern cell: show that order, point
+                        // the shared cursor at the cell and add 1 (clamped to an
+                        // existing pattern). Shift no longer subtracts.
                         super::surrender_focus(ui.ctx());
-                        let was_shown = app.current_order == o;
                         app.focus = EditFocus::Orders;
                         app.set_cursor_channel(ch);
                         app.select_order(o);
-                        // "Click to change": a click on the shown order's cell
-                        // nudges it (+1, Shift+click -1). Clicking another row
-                        // only selects it, so the first click never edits by
-                        // accident (the same as Furnace).
-                        if was_shown && app.order_edit_mode == OrderEditMode::ClickToChange {
-                            let delta = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
-                            app.nudge_order(o, ch, delta);
-                        }
+                        app.nudge_order(o, ch, 1);
                     }
                     if resp.secondary_clicked() {
-                        // Right-click on an order cell: deep-clone that order.
+                        // Right-click on a pattern cell: subtract 1 (clamped at
+                        // pattern 0). Never a deep clone — that is on the toolbar.
                         super::surrender_focus(ui.ctx());
                         app.focus = EditFocus::Orders;
                         app.set_cursor_channel(ch);
                         app.select_order(o);
-                        app.deep_clone_order();
+                        app.nudge_order(o, ch, -1);
                     }
                 }
 
@@ -360,6 +392,22 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{ensure_visible, highlighted_cell};
+    use eframe::egui;
+
+    #[test]
+    fn toolbar_glyphs_render_in_the_default_fonts() {
+        // The arrow buttons draw with the monospace family: egui's built-in
+        // proportional font has no arrows, so `↑`/`↓`/`⇓` there would be a box.
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let mono = egui::FontId::monospace(14.0);
+        for glyph in ["↑", "↓", "⇓"] {
+            assert!(
+                ctx.fonts(|f| f.has_glyph(&mono, glyph.chars().next().unwrap())),
+                "{glyph:?} is missing from the default monospace font"
+            );
+        }
+    }
 
     #[test]
     fn the_highlighted_cell_follows_the_shown_order_and_cursor_channel() {
