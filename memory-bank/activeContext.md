@@ -1111,3 +1111,42 @@ byte for byte; `git am` also works once the user's work-in-progress is committed
   `ui: orders highlight and edit column follow the pattern cursor channel`,
   `ui: move, duplicate-at-end and deep-clone order commands`,
   `ui: order edit/change modes and two-digit order entry`, docs commit.
+
+## Keyboard clipboard Ctrl+C/X/V restored (done)
+
+- **Root cause:** `copy_selection` stored the block only in `app.clipboard` and
+  never wrote the OS clipboard, and egui-winit 0.27 emits `Event::Paste` for
+  Ctrl+V only when the OS clipboard is non-empty (it reads it in
+  `on_keyboard_input`), so Ctrl+V produced no event at all while Edit > Paste
+  (reading `app.clipboard` directly) worked. `Event::Copy`/`Cut` were fine.
+- **Fix (`ui/src/app.rs`):** `copy_selection`/`cut_selection` also queue the
+  block as text (`os_clipboard: Option<String>`, session state), published by
+  `ctx.copy_text` at the end of `frame`; text form = one line per block row,
+  two-digit uppercase hex cells, `..` for empty (`clipboard_text` /
+  `parse_clipboard_text`, identical format for every copy path: Edit menu,
+  pattern toolbar, Ctrl+C/X). The global `Event::Paste(text)` handler parses the
+  text back into a block (non-hex text keeps the in-app block clipboard), then
+  calls `paste_clipboard`; `paste_clipboard` now leaves the cursor on the row
+  immediately below the pasted block (clamped to the last pattern row, field
+  kept) and collapses the block selection, so Edit > Paste, the toolbar and
+  Ctrl+V behave identically. Guards unchanged: `wants_keyboard_input()`,
+  browser / confirm / save-changes none, so focused text fields keep their own
+  copy/paste; Orders focus/Enter mode/`order_typed` untouched. No core/exporter/
+  `.olt`/asm change.
+- **Tests (UI +8 → 209 passed / 0 failed / 1 ignored):** `OsClipboard` models
+  the egui-winit bridge across frames; `ctrl_c_publishes_the_copied_block_to_
+  the_platform_clipboard`, `ctrl_x_cuts_to_the_platform_clipboard_and_ctrl_v_
+  restores_it`, `ctrl_c_then_ctrl_v_roundtrips_through_the_platform_clipboard`,
+  `ctrl_v_pastes_the_block_and_puts_the_cursor_one_row_below_it`,
+  `ctrl_v_of_a_single_cell_moves_the_cursor_down_one_row`, `ctrl_v_at_the_last_
+  row_clamps_the_cursor_to_the_grid`, `clipboard_text_roundtrips_and_rejects_
+  unrelated_text`, `keyboard_clipboard_is_gated_by_text_fields_and_dialogs`
+  (text field, file browser, save-changes modal, confirm modal, Orders focus +
+  Enter play + half-typed order). 5 of the 7 Ctrl tests fail before the fix;
+  `ctrl_v_at_the_last_row_clamps_the_cursor_to_the_grid` (the pre-fix cursor
+  never moved, which trivially satisfies the clamp), the helper roundtrip test
+  and the gating test pass both ways.
+- Gates: UI 209 green; workspace green excluding the two pre-existing external
+  `songs_conformance` failures; `cargo build --workspace --all-targets --locked`
+  clean; `gen_profiles --check` OK; `calibrate.py` exit 0; `git diff --check`
+  clean. Docs: `docs/UI_SPEC.md` clipboard bullet.

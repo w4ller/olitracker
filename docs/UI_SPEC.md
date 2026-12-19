@@ -128,11 +128,23 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
     than consuming the key.)
   - **Clipboard:** Ctrl+C / Ctrl+X / Ctrl+V copy/cut/paste only the selected
     rectangular block of sub-column cells (a collapsed selection is a single
-    cell). Paste starts at the cursor, keeps the copied rectangle's shape and
-    clips at the pattern and field-grid edges; fx kind and fx value are separate
-    cells (a non-empty paste updates only its half, an empty one clears the
-    effect slot, matching Delete). Ctrl+A selects the whole grid; Ctrl+Z /
-    Ctrl+Y undo/redo. In egui 0.27 copy/cut/paste arrive as
+    cell). Copy/Cut also publish the block as OS clipboard text — one line per
+    block row, two-digit uppercase hex cells, `..` for empty cells (e.g.
+    `3C 12` / `3E 34`) — through `ctx.copy_text` at the end of the frame:
+    egui-winit only emits `Event::Paste` for Ctrl+V when the OS clipboard is
+    non-empty. Ctrl+V parses that text back into a block (a block from another
+    instance or a text editor pastes too; `..`, `...` and `--` are empty cells;
+    text that is not a hex block keeps the in-app block clipboard). Paste starts
+    at the cursor, keeps the copied rectangle's shape and clips at the pattern
+    and field-grid edges; fx kind and fx value are separate cells (a non-empty
+    paste updates only its half, an empty one clears the effect slot, matching
+    Delete). The cursor then moves to the row immediately below the pasted block
+    (clamped to the last pattern row, field unchanged) and the block selection
+    collapses, so repeated pastes stack the block down the pattern. The Edit
+    menu, the toolbar buttons and Ctrl+C/X/V all call the same methods. Skipped
+    while a text field has egui keyboard focus or a dialog / the file browser is
+    open, so text copy/paste is never hijacked. Ctrl+A selects the whole grid;
+    Ctrl+Z / Ctrl+Y undo/redo. In egui 0.27 copy/cut/paste arrive as
     `Event::Copy`/`Event::Cut`/`Event::Paste`, not key events.
   - **Transport:** Enter toggles playback. When stopped it runs the action
     selected in the transport bar's **Enter plays:** radio group (the **shown

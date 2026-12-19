@@ -378,6 +378,56 @@ fn write_pattern_field(row: &mut Row, local: usize, value: Option<u8>) {
     }
 }
 
+/// Serialize a copied block as clipboard text: one line per block row, one
+/// two-digit uppercase hex token per cell (`..` for an empty cell), e.g.
+/// `3C 12` / `3E 34`. This is the text Copy/Cut publish on the OS clipboard
+/// and [`parse_clipboard_text`] reads back on `Event::Paste`, so a block
+/// round-trips through Ctrl+C/Ctrl+V (also across instances) and can be
+/// pasted from any text editor.
+fn clipboard_text(clipboard: &[Vec<Option<u8>>]) -> String {
+    clipboard
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| match cell {
+                    Some(v) => format!("{v:02X}"),
+                    None => "..".to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Parse clipboard text written by [`clipboard_text`] back into a block.
+/// Tokens are two-digit hex bytes; `..`, `...` (the grid's empty note) and
+/// `--` are empty cells. Blank lines are ignored, so a trailing newline is
+/// harmless. Returns `None` when any token is not a byte or placeholder, so
+/// unrelated text (a copied URL, say) never replaces the block clipboard.
+fn parse_clipboard_text(text: &str) -> Option<Vec<Vec<Option<u8>>>> {
+    let text = text.replace("\r\n", "\n");
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        let mut row = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            if matches!(token, ".." | "..." | "--") {
+                row.push(None);
+            } else if token.len() <= 2 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+                row.push(Some(u8::from_str_radix(token, 16).ok()?));
+            } else {
+                return None;
+            }
+        }
+        rows.push(row);
+    }
+    (!rows.is_empty()).then_some(rows)
+}
+
 /// The kind of value a pattern field holds, resolved from its local index.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FieldKind {
@@ -693,6 +743,14 @@ pub struct OliTrackerApp {
     /// holds the field value (`None` = empty source cell) at that offset from
     /// the copied block's top-left. Filled by Copy/Cut.
     pub clipboard: Vec<Vec<Option<u8>>>,
+    /// Text form of the block copied by Copy/Cut, published on the OS clipboard
+    /// (`ctx.copy_text`) at the end of the frame that set it. It keeps
+    /// [`OliTrackerApp::copy_selection`] / [`OliTrackerApp::cut_selection`]
+    /// context-free while every copy path (Edit menu, pattern toolbar, Ctrl+C/X)
+    /// refreshes the OS clipboard, which is what makes egui-winit emit
+    /// `Event::Paste` for Ctrl+V (it only does so when the clipboard is
+    /// non-empty). Session state only; never saved in `.olt`.
+    pub os_clipboard: Option<String>,
     /// Base octave for piano note entry (`0..=7`).
     pub octave: u8,
     /// Whether keyboard data entry (notes/hex/OFF/Delete) is enabled. Toggled by
@@ -798,6 +856,7 @@ impl Default for OliTrackerApp {
             cursor: PatternCursor::default(),
             anchor: None,
             clipboard: Vec::new(),
+            os_clipboard: None,
             octave: 3,
             edit_mode: true,
             pattern_len_edit,
@@ -1652,7 +1711,9 @@ impl OliTrackerApp {
     }
 
     /// Copy the selected rectangular block of sub-column cells into the
-    /// clipboard. A collapsed selection copies one cell.
+    /// clipboard. A collapsed selection copies one cell. The block is also
+    /// queued as text for the OS clipboard (`os_clipboard`), published at the
+    /// end of the frame so Ctrl+V (and other apps) can paste it.
     pub fn copy_selection(&mut self) {
         let bounds = self.selection_bounds();
         let mut clip = Vec::with_capacity(bounds.height());
@@ -1663,6 +1724,7 @@ impl OliTrackerApp {
             }
             clip.push(field_row);
         }
+        self.os_clipboard = Some(clipboard_text(&clip));
         self.clipboard = clip;
         self.status = Some(format!("Copied {}x{}", bounds.height(), bounds.width()));
     }
@@ -1675,6 +1737,9 @@ impl OliTrackerApp {
 
     /// Paste the clipboard with its top-left at the cursor, keeping the copied
     /// rectangle's shape and clipping it at the pattern and field-grid edges.
+    /// The cursor then lands on the row immediately below the pasted block
+    /// (clamped to the last pattern row) with its field unchanged, so repeated
+    /// pastes stack the block down the pattern.
     pub fn paste_clipboard(&mut self) {
         if self.clipboard.is_empty() {
             return;
@@ -1698,6 +1763,8 @@ impl OliTrackerApp {
                 self.write_field_at(row, field, *value);
             }
         }
+        self.cursor.row = (base_row + clip.len()).min(len.saturating_sub(1));
+        self.anchor = None;
         self.status = Some("Pasted".to_owned());
     }
 
@@ -3264,12 +3331,19 @@ impl OliTrackerApp {
 
             // Block clipboard: Ctrl+C/X/V arrive as Event::Copy/Cut/Paste in
             // egui 0.27 (not key events). They perform the same actions as the
-            // toolbar and Edit menu. Skipped when a text field has focus (guarded
-            // by wants_keyboard_input above), so text copy/paste is never hijacked.
+            // toolbar and Edit menu. Copy/Cut publish the block as text on the
+            // OS clipboard at the end of the frame (`os_clipboard`), which is
+            // what lets egui-winit turn the next Ctrl+V into `Event::Paste`;
+            // the pasted text is parsed back into a block here (so a block
+            // copied in another instance or pasted from a text editor works
+            // too), and falls back to the in-app clipboard for anything that is
+            // not a hex block. Skipped when a text field has focus (guarded by
+            // wants_keyboard_input above) or a dialog is open, so text
+            // copy/paste is never hijacked.
             let (copy, cut, paste) = ctx.input_mut(|i| {
                 let mut copy = false;
                 let mut cut = false;
-                let mut paste = false;
+                let mut paste: Option<String> = None;
                 i.events.retain(|e| match e {
                     egui::Event::Copy => {
                         copy = true;
@@ -3279,8 +3353,8 @@ impl OliTrackerApp {
                         cut = true;
                         false
                     }
-                    egui::Event::Paste(_) => {
-                        paste = true;
+                    egui::Event::Paste(text) => {
+                        paste.get_or_insert_with(|| text.clone());
                         false
                     }
                     _ => true,
@@ -3295,7 +3369,10 @@ impl OliTrackerApp {
                 self.focus = EditFocus::Pattern;
                 self.cut_selection();
             }
-            if paste {
+            if let Some(text) = paste {
+                if let Some(block) = parse_clipboard_text(&text) {
+                    self.clipboard = block;
+                }
                 self.focus = EditFocus::Pattern;
                 self.paste_clipboard();
             }
@@ -3397,6 +3474,16 @@ impl OliTrackerApp {
         if self.viewport_title.as_deref() != Some(title) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.to_owned()));
             self.viewport_title = Some(title.to_owned());
+        }
+
+        // Publish any block copied/cut this frame on the OS clipboard.
+        // egui-winit writes `platform_output.copied_text` to the OS clipboard
+        // after the frame and only turns Ctrl+V into `Event::Paste` when that
+        // clipboard is non-empty, so the Copy/Cut of the menu, the pattern
+        // toolbar and the keyboard all have to keep it filled for Ctrl+V to
+        // work at all.
+        if let Some(text) = self.os_clipboard.take() {
+            ctx.copy_text(text);
         }
     }
 }
@@ -4793,15 +4880,16 @@ mod tests {
     // menu/panels/editors, then the pattern window (where `handle_input` runs), so
     // they reproduce the desktop path instead of calling `handle_input` alone.
 
-    /// Run one **full frame** with `events`, drawing every panel.
-    /// Run one frame with `events` and return the viewport commands it sent.
+    /// Run one **full frame** with `events`, drawing every panel, and return
+    /// everything egui produced. `platform_output.copied_text` is the text
+    /// egui-winit writes to the OS clipboard after the frame.
     /// `close` delivers a window close request (X / Alt+F4) to the frame.
-    fn frame_commands(
+    fn frame_output(
         app: &mut OliTrackerApp,
         ctx: &egui::Context,
         events: Vec<egui::Event>,
         close: bool,
-    ) -> Vec<egui::ViewportCommand> {
+    ) -> egui::FullOutput {
         let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -4819,8 +4907,17 @@ mod tests {
                 .events
                 .push(egui::ViewportEvent::Close);
         }
-        let output = ctx.run(input, |ctx| app.frame(ctx));
-        output
+        ctx.run(input, |ctx| app.frame(ctx))
+    }
+
+    /// Run one frame with `events` and return the viewport commands it sent.
+    fn frame_commands(
+        app: &mut OliTrackerApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        close: bool,
+    ) -> Vec<egui::ViewportCommand> {
+        frame_output(app, ctx, events, close)
             .viewport_output
             .get(&egui::ViewportId::ROOT)
             .map(|viewport| viewport.commands.clone())
@@ -4855,6 +4952,343 @@ mod tests {
     fn cell_at(app: &OliTrackerApp, row: usize) -> olitracker_core::song::Row {
         let pat = app.pattern_of(0).unwrap();
         app.song.row(0, pat, row).unwrap().clone()
+    }
+
+    // --- Keyboard clipboard (Ctrl+C/X/V) through the desktop frame path -----
+    //
+    // egui-winit 0.27 turns Ctrl+C/X into `Event::Copy`/`Event::Cut`
+    // unconditionally, but Ctrl+V only becomes `Event::Paste(text)` when the OS
+    // clipboard holds non-empty text (`on_keyboard_input` reads the clipboard and
+    // returns without pushing an event when it is empty). After the frame,
+    // `platform_output.copied_text` is what egui-winit stores in the OS
+    // clipboard. `OsClipboard` models that bridge across frames so the tests
+    // exercise the same sequence as the desktop app: Ctrl+C frame -> OS clipboard
+    // -> Ctrl+V frame.
+
+    /// The OS clipboard as egui-winit keeps it between frames.
+    #[derive(Default)]
+    struct OsClipboard(String);
+
+    impl OsClipboard {
+        /// Store `copied_text` after a frame, exactly like
+        /// `egui_winit::State::handle_platform_output` (non-empty only).
+        fn sync(&mut self, output: &egui::FullOutput) {
+            if !output.platform_output.copied_text.is_empty() {
+                self.0 = output.platform_output.copied_text.clone();
+            }
+        }
+
+        /// The event egui-winit pushes for a Ctrl+V key press, if any.
+        fn paste_event(&self) -> Option<egui::Event> {
+            let contents = self.0.replace("\r\n", "\n");
+            if contents.is_empty() {
+                None
+            } else {
+                Some(egui::Event::Paste(contents))
+            }
+        }
+    }
+
+    /// Select a 2x2 note+instrument block on channel 0, rows 0..=1, in the grid.
+    fn two_by_two_selection(app: &mut OliTrackerApp) {
+        set_row(app, 0, 0, Some(60), Some(0x12), Some(5), Some((0x0D, 0x03)));
+        set_row(app, 0, 1, Some(62), Some(0x34), Some(6), Some((0xF0, 0x04)));
+        app.focus = EditFocus::Pattern;
+        app.anchor = Some(cell(0, 0));
+        app.cursor = cell(1, 1);
+    }
+
+    #[test]
+    fn ctrl_c_publishes_the_copied_block_to_the_platform_clipboard() {
+        let ctx = egui::Context::default();
+        let mut app = blank();
+        two_by_two_selection(&mut app);
+        run_frame(&mut app, &ctx, vec![]);
+        let out = frame_output(&mut app, &ctx, vec![egui::Event::Copy], false);
+        assert_eq!(
+            app.clipboard,
+            vec![vec![Some(60), Some(0x12)], vec![Some(62), Some(0x34)]],
+            "Ctrl+C still fills the in-app block clipboard"
+        );
+        assert!(
+            !out.platform_output.copied_text.is_empty(),
+            "Ctrl+C must publish the block as text on the OS clipboard: \
+             egui-winit only turns Ctrl+V into Event::Paste when it is non-empty"
+        );
+    }
+
+    #[test]
+    fn ctrl_x_cuts_to_the_platform_clipboard_and_ctrl_v_restores_it() {
+        let ctx = egui::Context::default();
+        let mut os = OsClipboard::default();
+        let mut app = blank();
+        two_by_two_selection(&mut app);
+        os.sync(&frame_output(&mut app, &ctx, vec![], false));
+        os.sync(&frame_output(&mut app, &ctx, vec![egui::Event::Cut], false));
+        assert_eq!(app.field_at(0, 0), None, "Ctrl+X clears the source note");
+        assert_eq!(app.field_at(0, 1), None, "Ctrl+X clears the source instrument");
+        assert_eq!(app.field_at(1, 0), None);
+        assert_eq!(app.field_at(1, 1), None);
+        assert_eq!(
+            app.cursor,
+            cell(1, 1),
+            "Ctrl+X leaves the cursor on the cut block"
+        );
+
+        // Move to another field and press Ctrl+V (desktop bridge).
+        app.anchor = None;
+        app.cursor = cell(10, 0);
+        let paste = os
+            .paste_event()
+            .expect("Ctrl+X published the block as OS clipboard text");
+        os.sync(&frame_output(&mut app, &ctx, vec![paste], false));
+        assert_eq!(app.field_at(10, 0), Some(60), "cut block restored at target");
+        assert_eq!(app.field_at(10, 1), Some(0x12));
+        assert_eq!(app.field_at(11, 0), Some(62));
+        assert_eq!(app.field_at(11, 1), Some(0x34));
+        assert_eq!(
+            app.cursor,
+            cell(12, 0),
+            "Ctrl+V lands the cursor one row past the pasted block"
+        );
+    }
+
+    #[test]
+    fn ctrl_c_then_ctrl_v_roundtrips_through_the_platform_clipboard() {
+        let ctx = egui::Context::default();
+        let mut os = OsClipboard::default();
+        let mut app = blank();
+        two_by_two_selection(&mut app);
+        os.sync(&frame_output(&mut app, &ctx, vec![], false));
+        os.sync(&frame_output(&mut app, &ctx, vec![egui::Event::Copy], false));
+        assert_eq!(
+            app.clipboard,
+            vec![vec![Some(60), Some(0x12)], vec![Some(62), Some(0x34)]],
+            "the selected block was copied"
+        );
+
+        // Move to another field and press Ctrl+V: the desktop bridge turns the
+        // OS clipboard into Event::Paste only because Copy published it.
+        app.anchor = None;
+        app.cursor = cell(10, 0);
+        let paste = os
+            .paste_event()
+            .expect("Ctrl+C published the copied block to the OS clipboard");
+        os.sync(&frame_output(&mut app, &ctx, vec![paste], false));
+        assert_eq!(app.field_at(10, 0), Some(60), "block col 0 at the target field");
+        assert_eq!(app.field_at(10, 1), Some(0x12), "block col 1 next to it");
+        assert_eq!(app.field_at(11, 0), Some(62));
+        assert_eq!(app.field_at(11, 1), Some(0x34));
+        assert_eq!(
+            app.cursor,
+            cell(12, 0),
+            "the cursor lands one row after the pasted block, on the target field"
+        );
+    }
+
+    #[test]
+    fn ctrl_v_pastes_the_block_and_puts_the_cursor_one_row_below_it() {
+        let ctx = egui::Context::default();
+        let mut app = blank();
+        two_by_two_selection(&mut app);
+        app.copy_selection();
+        // Move to another field (instrument column, row 4) and paste.
+        app.anchor = None;
+        app.cursor = cell(4, 1);
+        run_frame(&mut app, &ctx, vec![]);
+        // The block's instrument column lands in the target row's volume field,
+        // so keep those bytes inside the volume domain (0..=15) to avoid the
+        // model clamp asserting on a cross-column paste artefact.
+        run_frame(&mut app, &ctx, vec![egui::Event::Paste("3C 0C\n3E 0E".into())]);
+        // Columns are pasted relative to the target field (instrument column).
+        assert_eq!(app.field_at(4, 1), Some(60));
+        assert_eq!(app.field_at(4, 2), Some(0x0C));
+        assert_eq!(app.field_at(5, 1), Some(62));
+        assert_eq!(app.field_at(5, 2), Some(0x0E));
+        assert_eq!(
+            app.cursor,
+            cell(6, 1),
+            "two pasted rows: the cursor advances two rows, same field"
+        );
+    }
+
+    #[test]
+    fn ctrl_v_of_a_single_cell_moves_the_cursor_down_one_row() {
+        let ctx = egui::Context::default();
+        let mut app = blank();
+        set_row(&mut app, 0, 0, Some(60), Some(0x12), Some(5), Some((0x0D, 0x03)));
+        app.focus = EditFocus::Pattern;
+        app.cursor = cell(0, 0);
+        app.copy_selection();
+        app.cursor = cell(10, 1);
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![egui::Event::Paste("3C".into())]);
+        assert_eq!(
+            app.field_at(10, 1),
+            Some(60),
+            "the copied note cell pasted into the target instrument field"
+        );
+        assert_eq!(app.cursor, cell(11, 1), "one pasted row: one row down");
+    }
+
+    #[test]
+    fn ctrl_v_at_the_last_row_clamps_the_cursor_to_the_grid() {
+        let ctx = egui::Context::default();
+        let mut app = blank();
+        two_by_two_selection(&mut app);
+        app.copy_selection();
+        let last = app.song.pattern_length - 1;
+        app.anchor = None;
+        app.cursor = cell(last, 0);
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![egui::Event::Paste("3C 12\n3E 34".into())]);
+        assert_eq!(app.field_at(last, 0), Some(60), "the first row still lands");
+        assert_eq!(
+            app.field_at(last - 1, 0),
+            None,
+            "the second row is clipped away"
+        );
+        assert_eq!(
+            app.cursor,
+            cell(last, 0),
+            "the cursor never leaves the last pattern row"
+        );
+    }
+
+    #[test]
+    fn clipboard_text_roundtrips_and_rejects_unrelated_text() {
+        let block = vec![vec![Some(0x3C), None], vec![None, Some(0x34)]];
+        let text = clipboard_text(&block);
+        assert_eq!(text, "3C ..\n.. 34", "hex cells, `..` for empty cells");
+        assert_eq!(parse_clipboard_text(&text), Some(block.clone()));
+        // CRLF (a Windows text editor) and a trailing newline are tolerated,
+        // and the grid's `...` empty-note placeholder reads as an empty cell.
+        assert_eq!(
+            parse_clipboard_text("3c ..\r\n... 34\r\n"),
+            Some(block),
+            "case-insensitive hex, CRLF, trailing newline, `...` placeholder"
+        );
+        // Anything that is not a hex block is rejected, so unrelated text
+        // never replaces the in-app block clipboard.
+        assert_eq!(parse_clipboard_text("https://example.com"), None);
+        assert_eq!(parse_clipboard_text("3C hello"), None);
+        assert_eq!(parse_clipboard_text(""), None);
+    }
+
+    #[test]
+    fn keyboard_clipboard_is_gated_by_text_fields_and_dialogs() {
+        let shortcuts = || {
+            vec![
+                egui::Event::Copy,
+                egui::Event::Cut,
+                egui::Event::Paste("3C 12".into()),
+            ]
+        };
+        // The app every blocked case starts from: a filled source cell, a
+        // non-empty block clipboard, and the cursor on an empty cell.
+        let blocked_app = || {
+            let mut app = blank();
+            set_row(&mut app, 0, 0, Some(60), Some(0x12), Some(5), Some((0x0D, 0x03)));
+            app.focus = EditFocus::Pattern;
+            app.clipboard = vec![vec![Some(60), Some(0x12)]];
+            app.cursor = cell(4, 0);
+            app
+        };
+        let assert_untouched = |app: &OliTrackerApp, label: &str| {
+            assert_eq!(
+                app.clipboard,
+                vec![vec![Some(60), Some(0x12)]],
+                "{label}: the block clipboard is not replaced"
+            );
+            assert_eq!(
+                app.field_at(0, 0),
+                Some(60),
+                "{label}: Ctrl+X does not clear the source"
+            );
+            assert_eq!(
+                app.field_at(4, 0),
+                None,
+                "{label}: Ctrl+V does not paste into the grid"
+            );
+            assert_eq!(app.cursor, cell(4, 0), "{label}: the cursor does not move");
+        };
+
+        // 1. A focused text field keeps the clipboard events.
+        let ctx = egui::Context::default();
+        let mut app = blocked_app();
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("fake_text_field")));
+        let out = frame_output(&mut app, &ctx, shortcuts(), false);
+        assert_untouched(&app, "text field");
+        assert!(
+            out.platform_output.copied_text.is_empty(),
+            "text field: nothing is published to the OS clipboard"
+        );
+
+        // 2. The file browser owns the keyboard.
+        let ctx = egui::Context::default();
+        let mut app = blocked_app();
+        app.request_discard(BlockedDiscard::Open); // clean song: opens at once
+        assert!(app.browser.is_some());
+        let out = frame_output(&mut app, &ctx, shortcuts(), false);
+        assert_untouched(&app, "file browser");
+        assert!(out.platform_output.copied_text.is_empty());
+
+        // 3. The "save changes?" modal owns the keyboard.
+        let ctx = egui::Context::default();
+        let mut app = blocked_app();
+        app.push_undo(); // dirty
+        app.request_discard(BlockedDiscard::New);
+        assert!(app.save_changes.is_some());
+        let out = frame_output(&mut app, &ctx, shortcuts(), false);
+        assert_untouched(&app, "save changes modal");
+        assert!(out.platform_output.copied_text.is_empty());
+
+        // 4. The yes/no confirmation modal owns the keyboard.
+        let ctx = egui::Context::default();
+        let mut app = blocked_app();
+        app.confirm = Some(ConfirmDialog {
+            title: "Confirm".into(),
+            message: "Sure?".into(),
+            action: ConfirmAction::SetEffectColumns(1),
+        });
+        let out = frame_output(&mut app, &ctx, shortcuts(), false);
+        assert_untouched(&app, "confirm modal");
+        assert!(out.platform_output.copied_text.is_empty());
+
+        // 5. Orders focus with a half-typed order byte and an Enter play mode:
+        // the clipboard shortcuts never write an order byte, never start or stop
+        // playback and never change the Enter selection.
+        let ctx = egui::Context::default();
+        let mut app = blank();
+        app.song.orders = vec![[0, 0, 0]; 3];
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio(&app.song));
+        app.focus = EditFocus::Orders;
+        app.enter_play_mode = EnterPlayMode::Order;
+        app.order_typed = Some(1);
+        app.clipboard = vec![vec![Some(60)]];
+        app.cursor = cell(0, 0);
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Cut,
+                egui::Event::Copy,
+                egui::Event::Paste("11".into()),
+            ],
+        );
+        assert_eq!(
+            app.song.orders,
+            vec![[0, 0, 0]; 3],
+            "no order byte is written or pasted"
+        );
+        assert!(!app.playing, "the clipboard shortcuts never start playback");
+        assert_eq!(
+            app.enter_play_mode,
+            EnterPlayMode::Order,
+            "the Enter selection is untouched"
+        );
     }
 
     // (a) No earlier code consumes the digit: `handle_audition_keys` only reads the

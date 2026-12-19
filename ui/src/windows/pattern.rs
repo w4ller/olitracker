@@ -291,8 +291,9 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
     }
 
     // Ctrl+A selects all. Copy/Cut/Paste arrive as `Event::Copy`/`Cut`/`Paste`
-    // (not key events) in egui 0.27 and are handled globally in `update`, so they
-    // are not read here.
+    // (not key events) in egui 0.27 and are handled globally in
+    // `OliTrackerApp::frame` (shared with the Edit menu and the toolbar above),
+    // so they are not read here.
     let command = ctx.input(|i| i.modifiers.command);
     if command {
         if take_key_mod(ctx, egui::Modifiers::COMMAND, egui::Key::A) {
