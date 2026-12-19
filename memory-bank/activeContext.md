@@ -1191,3 +1191,32 @@ byte for byte; `git am` also works once the user's work-in-progress is committed
   its `List` case (that was the bug). Two of the new tests fail before the fix.
   `docs/UI_SPEC.md` audition source / keyboard audition / instrument editor text
   corrected: the keyboard owner decides the column gate.
+
+## Pattern break (0x0D) in preview playback (done)
+
+- **Symptom:** the exporter truncated an order's `playLength` at a column-0
+  `0x0D` on any channel, but the preview `Engine::next_row` ignored effects
+  (`TODO(fx)`), so playback ran the full global `pattern_length`.
+- **Fix (`core/src/engine.rs`):** `effective_order_length(song, order)` mirrors
+  `th3::build_patterns`: first row carrying `EFFECT_BREAK` in column 0
+  (`primary_effect`) of any of the 3 channels -> order lasts `row + 1`, else
+  `song.pattern_length`. `Engine::with_start` computes `order_lengths: Vec<usize>`
+  once (no per-row rescan) and clamps the start row to the shortened order;
+  `next_row` wraps at `self.order_length(self.order)`. Parameter ignored
+  (`0D05` == `0D00`); extra columns are storage/editor only (like the exporter,
+  decision 3). Break is an early order end: `loop_playback`, `loop_order` and
+  `finished` semantics unchanged. 0x06 gets no new logic: `V06Playback` already
+  walks the imported `playLength`s. No song model, exporter, timing or
+  `.bin`/snapshot change.
+- **Tests (`core/tests/pattern_break.rs`, 11):** break at row r of order o ->
+  `(o+1, 0)`; `0D05` == `0D00`; break at row 0 -> one row; break on one channel;
+  last order finishes (`loop_playback=false`) / wraps (`true`); column >= 1 not
+  honored; mute leaves the playhead sequence unchanged; finish frame identical to
+  a hand-truncated song; `loop_order` wraps at the break; `with_start` clamps a
+  row past the break; V06 pin on imported `playLength`s. 10 of 11 fail before the
+  fix (the V06 pin passes both ways by design).
+- Gates: workspace tests green except the two pre-existing external
+  `songs_conformance` failures; UI 220 passed / 1 ignored; build `--all-targets`
+  warning-free; `gen_profiles.py --check --source vendor` OK; `calibrate.py`
+  exit 0; `git diff --check` clean.
+- Docs: `docs/DECISIONS.md` 19, `docs/UI_SPEC.md` Pattern window playback line.

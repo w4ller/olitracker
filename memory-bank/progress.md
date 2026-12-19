@@ -987,6 +987,32 @@
       - Docs: `docs/UI_SPEC.md` Orders window, code-layout, step narrative;
         `memory-bank/activeContext.md` section; this entry + smoke-test item.
 
+- [x] **Pattern break (0x0D) in preview playback** — engine only; no song model,
+      exporter, timing or `.bin`/snapshot change.
+      - **Fix (`core/src/engine.rs`):** `effective_order_length` computes each
+        order's length like `th3::build_patterns`'s `playLength` (first row with
+        a column-0 `EFFECT_BREAK` on any of the 3 channels -> `r + 1`, else
+        `pattern_length`); `Engine::with_start` precomputes it once
+        (`order_lengths`, never rescanned in `next_row`) and clamps the start row
+        into the shortened order; `next_row` wraps on `order_length(order)`, so
+        `loop_playback`/`loop_order`/`finished` keep their meaning. Parameter
+        ignored (`0D05` == `0D00`), extra columns storage/editor only (decision
+        19). 0x06 untouched (`V06Playback` already uses the imported
+        `playLength`s).
+      - **Tests (`core/tests/pattern_break.rs`, +11):** break at row r of order o
+        -> `(o+1, 0)`; `0D05` == `0D00`; break at row 0 -> one row; break on one
+        channel; last order finishes (`loop_playback=false`) or wraps (`true`);
+        column >= 1 ignored; mute leaves the break flow identical; finish frame
+        == hand-truncated song; `loop_order` wraps at the break; `with_start`
+        clamps past the break; V06 pin on imported `playLength`s. 10 of 11 fail
+        before the fix (the V06 pin guards existing behaviour).
+      - Gates: full workspace tests green except the two pre-existing external
+        `songs_conformance` failures; UI 220 passed; build --all-targets
+        warning-free; `gen_profiles.py --check --source vendor` OK;
+        `calibrate.py` exit 0; `git diff --check` clean; no `.bin`/snapshot byte
+        changed. Docs: `docs/DECISIONS.md` 19, `docs/UI_SPEC.md` pattern window
+        playback bullet, `memory-bank/activeContext.md` section.
+
 ## In progress
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
 - [ ] User smoke test of the UI audio preview (`cargo run -p olitracker-ui`).
@@ -1081,4 +1107,3 @@
       or later — `0x06` is the experimental Thomson fx player).
 - [ ] Toolchain: move to rustc >= 1.85 (removes the pinned dependencies and
       allows eframe 0.29+ with `DragValue::range`).
-

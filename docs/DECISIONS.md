@@ -239,3 +239,24 @@ byte-identical.
     deliberately unusable, so a hand-authored 0x06 song is refused instead of
     being played with an invented table. `.olt` persists the tables in an
     optional `[th3_v06]` section.
+
+## Playback
+
+19. **Pattern break (`0x0D`) is honored by the preview engine, like the
+    exporter.** A row carrying `0x0D` in the **first effect column** of any
+    channel ends its order after that row sounds: the playhead then jumps to the
+    next order, row 0. The engine precomputes each order's effective length at
+    construction the way `th3::build_patterns` derives `playLength` (the first
+    row with a column-0 break on any of the three channels, so the order lasts
+    `break_row + 1` rows; no break = `song.pattern_length`), so `next_row` only
+    compares integers and the audible result matches the exported `playLength`.
+
+    *Consequence:* the effect parameter is ignored (`0D05` == `0D00`), extra
+    effect columns are storage/editor only (decision 3), and a break is an
+    **early order end**: `loop_playback` (`false` finishes after the break row,
+    `true` wraps to order 0), `loop_order` (repeats the shortened order) and
+    `finished` keep their meaning; `Engine::with_start` clamps a start row past
+    the break to the order's last played row. The song model, the exporters and
+    every `.bin`/snapshot byte are unchanged. 0x06 keeps no break logic of its
+    own: `V06Playback` already walks the imported `playLength`s. (0xF0 tempo
+    changes during playback remain out of scope.)

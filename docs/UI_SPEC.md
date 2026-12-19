@@ -360,6 +360,12 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   on New/Open/Import. Exports are unaffected: `th3::export` takes a `Song` and
   never sees the engine, so the `.bin` and its self-check stay byte-identical
   whatever the mute state.
+- **Pattern break (`0x0D`) in playback:** the preview engine plays each order for
+  its exported `playLength` — a column-0 `0x0D` on any channel ends the order
+  after that row sounds and the playhead (grid highlight, Orders highlight and
+  pattern follow) jumps to the next order, row 0. The parameter is ignored,
+  extra columns are storage/editor only (decision 19), and **Play order** loops
+  the shortened order.
 - **Effect columns:** `song.effect_columns` is resized with
   `Song::set_effect_columns`; reducing it drops the tail columns, so the UI first
   asks `Song::effects_lost_if_reduced_to` how many non-empty effects would be lost
@@ -813,4 +819,3 @@ mode** one / entire row) in `windows/orders.rs`. Model helpers added:
 uses two digits, clamps to existing patterns, never exceeds `0xFF`, and is
 gated behind no dialog/browser/text field; no TH3 layout, timing, player,
 `.olt` format or exporter change.
-

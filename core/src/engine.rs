@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use crate::freq;
 use crate::song::{
-    quantize_wavetable, resolved_sample_data, Song, Target, TempoMode, Th3V06Assets, NOTE_PAUSE,
-    WAVE_LEN,
+    quantize_wavetable, resolved_sample_data, Song, Target, TempoMode, Th3V06Assets, EFFECT_BREAK,
+    NOTE_PAUSE, WAVE_LEN,
 };
 use crate::variant::VariantCycles;
 use crate::volume::VOLUME_TABLE;
@@ -691,6 +691,33 @@ impl V06Playback {
     }
 }
 
+/// Effective number of rows an order plays, computed exactly like the exporters'
+/// `playLength` (`th3::build_patterns`): the first row carrying [`EFFECT_BREAK`]
+/// (`0x0D`) in the **first effect column** of any of the 3 channels ends the
+/// order, so it lasts `break_row + 1` rows; without a break it is
+/// `song.pattern_length` (at least 1).
+///
+/// The effect parameter is ignored (`0D05` == `0D00`) and extra effect columns
+/// are storage/editor only, matching the exporter (decision 3). A missing
+/// pattern or row never carries a break.
+fn effective_order_length(song: &Song, order: &[u8; 3]) -> usize {
+    for row in 0..song.pattern_length {
+        let break_here = order.iter().enumerate().any(|(ch, &pidx)| {
+            song.patterns
+                .get(ch)
+                .and_then(|patterns| patterns.get(pidx as usize))
+                .and_then(|pat| pat.rows.get(row))
+                .and_then(|cell| cell.primary_effect())
+                .map(|e| e.kind)
+                == Some(EFFECT_BREAK)
+        });
+        if break_here {
+            return row + 1;
+        }
+    }
+    song.pattern_length.max(1)
+}
+
 /// Playback engine. It owns a shared snapshot of the [`Song`] (`Arc`), so the
 /// whole engine can be moved into an audio callback thread. Call
 /// [`Engine::next_sample`] once per output frame.
@@ -714,6 +741,11 @@ pub struct Engine {
     channels: [Channel; 3],
     order: usize,
     row: usize,
+    /// Effective length of every order in `song.orders`, computed once at
+    /// construction like the exporters' `playLength` (see
+    /// [`effective_order_length`]): a `0x0D` break ends its order after the break
+    /// row, so the wrap in `next_row` jumps to the next order, row 0.
+    order_lengths: Vec<usize>,
     row_ticks_left: u32,
     cycle_acc: f64,
     dac: u8,
@@ -768,10 +800,13 @@ impl Engine {
     ///
     /// The start position is clamped into range (an out-of-range order/row falls
     /// back to the first order/row) so an edited song can never index out of
-    /// bounds. Playback starts at exactly that cell: previous rows are **not**
-    /// scanned/replayed, matching a tracker's "from here" audition. This only sets
-    /// the engine's initial cursor; it does not touch the song, the exporters or
-    /// the TH3 byte layout, so committed `.bin`/snapshots are unchanged.
+    /// bounds. A `0x0D` pattern break shortens its order (see
+    /// [`effective_order_length`]), so the row also clamps to the rows that order
+    /// actually plays. Playback starts at exactly that cell: previous rows are
+    /// **not** scanned/replayed, matching a tracker's "from here" audition. This
+    /// only sets the engine's initial cursor; it does not touch the song, the
+    /// exporters or the TH3 byte layout, so committed `.bin`/snapshots are
+    /// unchanged.
     pub fn with_start(
         song: Arc<Song>,
         host_rate: u32,
@@ -810,13 +845,27 @@ impl Engine {
             Target::Th3V06 => song.th3_v06.as_ref().map(|a| a.freq).unwrap_or([0u16; 97]),
             _ => try_freq_table(song.target).expect("every non-0x06 Target has a fixed table"),
         };
-        // Clamp the requested start into the song's actual bounds.
+        // Effective order lengths (a `0x0D` break ends its order, like the
+        // exporters' `playLength`). Computed once here so `next_row` only
+        // compares integers and never rescans the patterns.
+        let order_lengths: Vec<usize> = song
+            .orders
+            .iter()
+            .map(|order| effective_order_length(&song, order))
+            .collect();
+        // Clamp the requested start into the song's actual bounds. A break makes
+        // the order shorter, so the row is clamped to the rows the order plays.
         let order = if song.orders.is_empty() {
             0
         } else {
             start_order.min(song.orders.len() - 1)
         };
-        let row = start_row.min(song.pattern_length.saturating_sub(1));
+        let row_limit = order_lengths
+            .get(order)
+            .copied()
+            .unwrap_or(song.pattern_length)
+            .max(1);
+        let row = start_row.min(row_limit - 1);
         let v06 = if song.target == Target::Th3V06 {
             song.th3_v06
                 .as_ref()
@@ -847,6 +896,7 @@ impl Engine {
             channels: [Channel::default(); 3],
             order,
             row,
+            order_lengths,
             row_ticks_left: 0,
             cycle_acc: 0.0,
             dac: 0,
@@ -1216,6 +1266,16 @@ impl Engine {
         }
     }
 
+    /// Rows order `order` actually plays: its effective length precomputed at
+    /// construction (a `0x0D` break shortens it, like the exporters' `playLength`).
+    fn order_length(&self, order: usize) -> usize {
+        self.order_lengths
+            .get(order)
+            .copied()
+            .unwrap_or(self.song.pattern_length)
+            .max(1)
+    }
+
     /// Loads the current row into the channel state (inherit semantics for
     /// empty cells, like the players do) and schedules the next row.
     fn next_row(&mut self) {
@@ -1260,9 +1320,13 @@ impl Engine {
                 self.channels[ch].volume = vol.min(15);
             }
         }
-        // TODO(fx): honor pattern break (0x0D) and BPM changes (0xF0) via the
-        // tempo table. As in the exporters, only column 0
-        // (`cell.primary_effect()`) would be read; extra columns are storage only.
+        // Effects are read from column 0 only (`cell.primary_effect()`), like the
+        // exporters; extra columns are storage/editor only (decision 3). The
+        // pattern break (0x0D) is not inspected per row: each order's effective
+        // length is precomputed at construction (see [`effective_order_length`]),
+        // so the break row sounds like any other and the wrap below jumps to the
+        // next order, row 0 — the same audible result as the exported
+        // `playLength`. TODO(fx): honor BPM changes (0xF0) via a tempo table.
         let timing = self
             .timing
             .as_ref()
@@ -1270,7 +1334,7 @@ impl Engine {
         self.row_ticks_left =
             timing.samples_per_row_mode(self.song.bpm as u32, self.song.tempo_mode);
         self.row += 1;
-        if self.row >= self.song.pattern_length {
+        if self.row >= self.order_length(self.order) {
             self.row = 0;
             // The "play this order" audition wraps back to the looped order
             // instead of advancing to the next one.
