@@ -28,9 +28,12 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
                 ui.selectable_value(
                     &mut app.song.target,
                     Target::Th3V06,
-                    "TH3 0x06 (experimental, import-only)",
+                    "TH3 0x06 (experimental fx)",
                 )
-                .on_hover_text("Import a 0x06 .bin to play it; exporting 0x06 is refused.");
+                .on_hover_text(
+                    "Authored 0x06 previews with canonical tables (channel 2 is wavetable-only; \
+                     PCM kits come only from an imported .bin). Exporting 0x06 is refused.",
+                );
             });
 
         let bpm_resp = ui.add(

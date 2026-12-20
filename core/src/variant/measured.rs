@@ -70,7 +70,7 @@ pub const V05: VariantCycles = VariantCycles {
 };
 
 /// Measured cycles for Th3V06 (main_pcm_loop_fx06.lst: oliv3_MainLoop 200 cyc, oliv3_MainLoopWave 200 cyc,
-/// NextRow not measured (path enumeration exceeds the tool budget); 0x06 row length comes from the imported tempo table and Timing is deliberately absent).
+/// NextRow not measured (path enumeration exceeds the tool budget); the 0x06 row model lives in engine.rs and Timing mirrors 0x04 for authored songs).
 pub const V06: VariantCycles = VariantCycles {
     tick_cycles: 200.0,
     tick_cycles_wave: 200.0,

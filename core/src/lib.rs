@@ -4,7 +4,7 @@
 //! - [`freq`]: frequency tables and PCM increment math (mirrors the Furnace exporters)
 //! - [`volume`]: 16x22 volume attenuation table (bit-identical to `thomsonCommon.cpp`)
 //! - [`engine`]: 6-bit DAC synthesis engine (mirrors the 6809 players)
-//! - [`fx`]: TH3 0x06 record decode and per-tick FX (experimental, import/preview only)
+//! - [`fx`]: TH3 0x06 record decode and per-tick FX (experimental, imported or authored)
 //! - [`metronome`]: ideal row clock (musical tempo) on the CPU-cycle timebase
 //! - [`preview`]: polyphonic keyboard-audition voices on the same DAC budget
 //! - [`sample_edit`]: source-resolution sample edits (trim/cut/reverse/fades…)

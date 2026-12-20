@@ -38,9 +38,11 @@ inspector already depend on that pairing. Therefore:
 branch `th3-06-fx`) uses it. Its layout is documented as *experimental* in
 [TH3_FORMAT.md](TH3_FORMAT.md). It is neither frozen nor an export target:
 olitracker implements a **read-only importer and preview** (`Target::Th3V06`,
-a `VariantProfile`, the tick simulator in `core::fx`, and the imported tables
-in `Song::th3_v06`) but **no exporter** — `th3::export(Th3V06)` refuses it.
-The next free ID is therefore `0x07`.
+a `VariantProfile`, the tick simulator in `core::fx`, imported tables in
+`Song::th3_v06` when present, and canonical synthesized assets for an authored
+song) but **no exporter** — `th3::export(Th3V06)` refuses it. Authored 0x06 is
+channel 2 wavetable-only; PCM kits exist only via import. The next free ID is
+therefore `0x07`.
 
 ## Adding a machine (example: Tandy Colour Computer)
 
@@ -66,7 +68,7 @@ so nobody "extends" 0x03/0x04/0x05 for it.
 | `0x03`  | implemented            | implemented               | yes (cpal) |
 | `0x04`  | implemented            | implemented               | yes (cpal) |
 | `0x05`  | implemented            | implemented               | yes (cpal) |
-| `0x06`  | refused (experimental) | import/preview only       | yes (imported .bin, experimental) |
+| `0x06`  | refused (experimental) | preview-only (imported or authored) | yes (experimental; imported tables verbatim + authored canonical) |
 
 All three exporters are implemented and byte-level tested (structure size,
 committed-file snapshots, Legacy/Exact tempo-table-only diff) in

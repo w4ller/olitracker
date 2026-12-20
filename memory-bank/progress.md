@@ -1042,6 +1042,48 @@
         `docs/UI_SPEC.md` playback bullet, `memory-bank/activeContext.md`
         section; UI BPM label follow-up noted.
 
+- [x] **Hand-authored 0x06 preview: canonical tables + synthesized assets**
+      — engine/UI/docs only; imported 0x06 stays byte-verbatim and
+      `th3::export(Th3V06)` remains refused.
+      - **Core (`core/src/engine.rs`):** `authored_v06_assets` builds canonical
+        `Th3V06Assets` when `song.th3_v06` is `None`: canonical freq
+        (`REF_NOTE=36`, `REF_V04=0x06BD`, note 96 = 0), PCM increments
+        (`pcm_increment`, root 51 -> `0x10000`, 0 at 96), `VOLUME_TABLE`
+        volume rows, raw 6-byte records (running state, channel-2 wavetable
+        marker `0x80`, `0xFE`/`0x60`/`0xFF` sentinels, RLE hold folding),
+        order play lengths with `0x0D` truncation and tempo events from
+        `build_tempo_events`. `Engine::new` prefers imported `song.th3_v06`,
+        else synthesizes; same `V06Playback`. `Timing::for_target/try_for_target`
+        and `freq_table/try_freq_table` now include 0x06: Timing mirrors 0x04
+        (`c_loop=200`, `overhead=427`, `tempo_comp=1`, floor; tick 200;
+        row_overhead 390.5 / worst 653) so authored tempo matches the canonical
+        nominal Furnace counterpart at the same BPM, while imported files keep
+        their own tempo table and measured clock. `Engine::unavailable()` is a
+        transitional shim returning `None`; `v06_unavailable` field and tick
+        early-out removed.
+      - **PCM kit boundary (Rider B):** authored 0x06 is channel 2 wavetable
+        only; synthesized channel-2 records always set bit 7, and instrument
+        `> 0` without a kit falls back to the wavetable index (clamped, no panic,
+        no silence). PCM kits only via import; kit editing future/out of scope.
+      - **UI (`ui/src/app.rs`, windows):** `song_freq_table` prefers imported
+        `th3_v06.freq` (pinned) before the canonical fallback; target label is
+        "TH3 0x06 (experimental fx)" with boundary hover; playback no longer
+        refuses authored 0x06; import-report wording updated.
+      - **Tests-first:** new `core/tests/fx06_authored.rs` (8: canonical table /
+        PCM / volume / Timing pins, authored playback + note-36 ≈131.6 Hz in
+        clean preview, 0xF0 + 0x0D + finish frame, mute, channel-2 kitless
+        fallback `0x81`, imported precedence, `.olt` round-trip, export refusal);
+        `core/tests/fx06_engine.rs` updated to the new contract (canonical
+        Timing/table available, authored song plays); UI test
+        `song_freq_table_prefers_imported_assets_over_canonical` (221 UI tests).
+      - Gates: core tests green except the two pre-existing external
+        `songs_conformance` failures; UI 221 passed / 1 ignored; `cargo build
+        --workspace --all-targets` warning-free; `gen_profiles.py --check
+        --source vendor` OK (measured.rs regenerated comment only); `calibrate.py`
+        exit 0; `git diff --check` clean. Docs: `DECISIONS.md` 18 (Rider A
+        rationale + Rider B boundary), `TH3_FORMAT.md`, `PLAYER_TIMING.md`,
+        `EXPORT_MATRIX.md`, `UI_SPEC.md`, module/test docs.
+
 ## In progress
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
 - [ ] User smoke test of the UI audio preview (`cargo run -p olitracker-ui`).

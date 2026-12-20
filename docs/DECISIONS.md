@@ -225,20 +225,51 @@ byte-identical.
 
 ## Experimental 0x06
 
-18. **0x06 is import/preview only, never an export target.** `Target::Th3V06`
-    has a `VariantProfile` (6-byte records, 15-byte header, 97 fixed frequency
-    entries, 6 ticks per row) and a read-only importer. The imported file's
-    97-entry frequency table, 97 PCM increments, 22-byte volume rows, raw
-    6-byte RLE records, play lengths and tempo events are copied verbatim into
-    `Song::th3_v06`; the player treats them as opaque, so they are never
-    re-derived from this crate's canonical tables. `core::fx` reproduces
+18. **0x06 is preview-only, never an export target; authored and imported songs
+    share the player.** `Target::Th3V06` has a `VariantProfile` (6-byte records,
+    15-byte header, 97 fixed frequency entries, 6 ticks per row), a read-only
+    importer and a preview player. `core::fx` reproduces
     `oliv3_NextRow`/`oliv3_ProcessTick` (verified per tick against
-    `olitracker3v_asm/tools/emulate_fx06.js`), and the engine replays the raw
-    records so `0xFE` keeps and volume-only rows survive. `th3::export(Th3V06)`
-    returns `Err`; `Timing::for_target(Th3V06)` and `freq_table(Th3V06)` are
-    deliberately unusable, so a hand-authored 0x06 song is refused instead of
-    being played with an invented table. `.olt` persists the tables in an
-    optional `[th3_v06]` section.
+    `olitracker3v_asm/tools/emulate_fx06.js`), and `V06Playback` replays raw
+    records so `0xFE` keeps and volume-only rows survive.
+    - **Imported 0x06 stays byte-verbatim.** The file's 97-entry frequency
+      table, 97 PCM increments, 22-byte volume rows, raw 6-byte RLE records,
+      play lengths and tempo events are copied into `Song::th3_v06`; the player
+      treats them as opaque and never re-derives them from canonical tables.
+      `Engine::new` prefers `song.th3_v06` whenever it is present, and the
+      imported path keeps the file's tempo table and measured clock.
+      `song_freq_table` also prefers `th3_v06.freq` so editor/audition previews
+      never switch pitch.
+    - **Authored 0x06 synthesizes canonical `Th3V06Assets`.** When
+      `song.th3_v06` is `None`, `engine::authored_v06_assets` builds the
+      canonical 0x06 tables: frequency = `generate_freq_table(REF_NOTE=36,
+      REF_V04=0x06BD)` (note 96 = 0), PCM increments = `freq::pcm_increment`
+      (root note 51 -> `0x10000`, 0 at 96), volume rows = `VOLUME_TABLE`
+      (16 x 22), plus raw records, play lengths (with `0x0D` break truncation)
+      and tempo events synthesized from the song itself. It plays through the
+      same `V06Playback`.
+    - **`Timing::for_target(Th3V06)` mirrors 0x04** for the authored path:
+      `c_loop=200.0`, `overhead=427.0`, `tempo_comp=1.0`, `use_floor=true`,
+      `tick_cycles=200.0`, `row_overhead_cycles=390.5` (worst 653.0). The
+      frozen 0x03/0x04/0x05 values are untouched. **Why the 0x04 formula:**
+      it matches the canonical nominal value the Furnace exporter counterpart
+      (`thomsonBin2ch1pcmFx.cpp`) would emit at the same BPM, so an authored
+      song and an imported `.bin` at the same BPM sound identical in preview
+      and stay consistent with fixtures. Hardware-speed fidelity (the measured
+      390.5 cycles/row model with its unexplained +529.5 residual) is a
+      separate milestone that will address **both** paths uniformly — no
+      correction is baked into the authored synthesis alone.
+    - **PCM kit boundary:** authored 0x06 = channel 2 wavetable only. Synthesized
+      channel-2 records always set bit 7 (`WAVETABLE_MARKER`, default `0x80`);
+      selecting an instrument `> 0` on channel 2 without a PCM kit falls back to
+      the wavetable index (clamped to the song's wavetables), never panicking or
+      going silent. PCM kits exist only via import; kit editing is a future
+      milestone, out of scope here.
+    - `th3::export(Th3V06)` still returns `Err` (no exporter). `.olt` persists
+      imported tables in an optional `[th3_v06]` section; an authored 0x06 song
+      has none and round-trips through the song model. `Engine::unavailable()`
+      is a transitional compatibility shim returning `None`, kept only until the
+      frozen import tests are next reopened.
 
 ## Playback
 

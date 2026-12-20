@@ -66,10 +66,10 @@ VARIANTS = [
          pcm="oliv3_MainLoop", wave="oliv3_MainLoopWave"),
     dict(vid="0x05", target="Th3V05", lst="main_simple.lst",
          pcm="oliv3_MainLoop", wave="oliv3_MainLoop"),
-    # 0x06 is import/preview only. Its two MainLoops measure 200 cycles, but
-    # oliv3_NextRow has too many paths for cycle6809.py's step budget; the
-    # (unused) NextRow fields stay at 0.0 and the row length comes from the
-    # imported tempo table, not from a Timing formula.
+    # 0x06 has no exporter (preview-only). Its two MainLoops measure 200 cycles,
+    # but oliv3_NextRow has too many paths for cycle6809.py's step budget; the
+    # measured NextRow fields here stay at 0.0 (the 0x06 row model lives in
+    # engine.rs). The exporter-facing Timing mirrors 0x04 for authored songs.
     dict(vid="0x06", target="Th3V06", lst="main_pcm_loop_fx06.lst",
          pcm="oliv3_MainLoop", wave="oliv3_MainLoopWave", nextrow=False),
 ]
@@ -271,8 +271,8 @@ def measure_variant(v):
     tick = measure_tick(v["lst"], v["pcm"])
     wave_tick = measure_tick(v["lst"], v["wave"])
     if v.get("nextrow", True) is False:
-        # The path enumeration is over the tool's step budget. The values are
-        # unused: 0x06 has no Timing and its row length is in the file.
+        # The path enumeration is over the tool's step budget. The 0x06 row
+        # model lives in engine.rs, so these measured NextRow fields stay 0.0.
         return tick, wave_tick, 0.0, 0
     mean, worst = measure_nextrow(v["lst"])
     return tick, wave_tick, mean, worst
@@ -284,8 +284,8 @@ def generate(commit, lst_sha):
         tick, wave_tick, mean, worst = measure_variant(v)
         if v.get("nextrow", True) is False:
             tail = ("NextRow not measured (path enumeration exceeds the tool "
-                    "budget); 0x06 row length comes from the imported tempo "
-                    "table and Timing is deliberately absent")
+                    "budget); the 0x06 row model lives in engine.rs and Timing "
+                    "mirrors 0x04 for authored songs")
         else:
             tail = "NextRow mean %.1f worst %d cyc" % (mean, worst)
         blocks.append(VARIANT_TMPL.format(

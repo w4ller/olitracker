@@ -547,6 +547,12 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   (decision 7).
 - **Not copied from Furnace:** per-order speed/tempo and multiple timing
   "clocks" — there is one global tempo and one global length.
+- **0x06 preview:** authored `Th3V06` songs play with canonical 0x06 tables and
+  synthesized records; an imported 0x06 `.bin` plays its file tables verbatim.
+  Authored 0x06 = channel 2 wavetable only; selecting an instrument without a
+  PCM kit falls back to its wavetable index, and PCM kits exist only via
+  import. Kit editing is a future milestone, out of scope here. Exporting 0x06
+  remains refused (preview-only).
 
 ## Export popup
 

@@ -2215,7 +2215,7 @@ fn import_v06(
             warnings,
             infos: Vec::new(),
             round_trip: RoundTrip::Unreproducible(
-                "Th3V06 is import/preview-only; there is no exporter".into(),
+                "Th3V06 has no exporter; it is import/preview only".into(),
             ),
         },
     })

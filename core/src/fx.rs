@@ -15,9 +15,9 @@
 //! * [`FxState::tick`] mirrors `oliv3_ProcessTick`, which runs six times per row
 //!   and rewrites the 16-bit phase increment from a 6144-byte fine-pitch table.
 //!
-//! The fine table is built from the file's **own** 97-entry frequency table
-//! (the player treats it as opaque). It is never derived from
-//! [`crate::engine::freq_table`], which is deliberately unusable for 0x06.
+//! The fine table is built from the song's 97-entry frequency table (the player
+//! treats it as opaque): an imported file's table verbatim, or the canonical
+//! 0x06 table synthesized for a hand-authored song.
 
 /// Ticks per pattern row (`TICKS_PER_ROW` in the player).
 pub const TICKS_PER_ROW: u8 = 6;

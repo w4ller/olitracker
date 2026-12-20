@@ -64,7 +64,7 @@ pub struct VariantProfile {
     /// Whether channel 2 is a PCM channel whose note byte is encoded with
     /// explicit sentinels ([`VariantProfile::ch2_pcm_note_off`] /
     /// [`VariantProfile::ch2_pcm_note_inherit`]) instead of RLE note
-    /// inheritance. 0x04: true; 0x03/0x05: false (all channels wavetable).
+    /// inheritance. 0x04/0x06: true; 0x03/0x05: false (all channels wavetable).
     pub ch2_pcm_flags: bool,
     /// Channel-2 PCM note-OFF sentinel (`0x60`, note index 96) written when the
     /// cell holds an explicit pause/off; only meaningful when
@@ -88,7 +88,7 @@ pub struct VariantProfile {
     pub cycles: VariantCycles,
 }
 
-/// All known variant profiles, indexed by variant ID (0x03, 0x04, 0x05).
+/// All known variant profiles, indexed by variant ID (0x03, 0x04, 0x05, 0x06).
 ///
 /// Add a new variant here plus its constants in `measured.rs` (regenerate with
 /// `tools/gen_profiles.py`); nothing else needs to change to expose it.
@@ -171,9 +171,10 @@ pub const VARIANTS_PROFILE: [VariantProfile; 4] = [
         cycles: measured::V05,
     },
     // 0x06: experimental 2 wavetable + 1 PCM/wavetable channel, 6-byte
-    // records with an fx pair and 6 ticks per row. Import/preview only.
-    // The frequency table is fixed at 97 entries (notes 0..=95 + pause); the
-    // file's own values are used verbatim, so no engine table is derived.
+    // records with an fx pair and 6 ticks per row. Preview-only (no exporter).
+    // The frequency table is fixed at 97 entries (notes 0..=95 + pause): an
+    // imported file's values are used verbatim, while a hand-authored song uses
+    // the canonical 0x06 table.
     VariantProfile {
         variant_id: 0x06,
         name: "Th3V06",

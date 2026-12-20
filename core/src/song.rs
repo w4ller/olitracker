@@ -24,7 +24,8 @@ pub enum Target {
     /// TH3 0x05: 3 wavetable channels, no volume, one fixed instrument per channel.
     Th3V05,
     /// TH3 0x06: experimental 2 wavetable + 1 PCM/wavetable channel with
-    /// per-tick FX. Import/preview only: [`crate::th3::export`] refuses it.
+    /// per-tick FX. Authored songs preview with canonical tables; imported files
+    /// keep their own tables verbatim. [`crate::th3::export`] still refuses it.
     Th3V06,
 }
 
@@ -575,13 +576,15 @@ pub struct Instrument {
     pub volume: u8,
 }
 
-/// Raw tables an imported TH3 0x06 file hands to the player.
+/// Raw tables the 0x06 player consumes.
 ///
-/// The 0x06 player treats these as opaque: the frequency table, PCM
-/// increments, volume rows, pattern records and tempo events are copied
-/// verbatim, never re-derived from this crate's canonical tables. The PCM
-/// bytes and wavetable blocks live in [`Song::samples`] / [`Song::wavetables`];
-/// this struct holds everything that has no other home in the model.
+/// For an imported file the frequency table, PCM increments, volume rows,
+/// pattern records and tempo events are copied verbatim, never re-derived from
+/// this crate's canonical tables. A hand-authored 0x06 song has this field set
+/// to `None`; the engine synthesizes canonical assets on the fly (built by
+/// [`crate::engine::authored_v06_assets`]). The PCM bytes and wavetable blocks
+/// live in [`Song::samples`] / [`Song::wavetables`]; this struct holds
+/// everything that has no other home in the model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Th3V06Assets {
     /// 97 frequency counters, indexed by raw note (96 = pause/0).
@@ -626,7 +629,8 @@ pub struct Song {
     /// orders[order][channel] = pattern index (always 3 channels).
     pub orders: Vec<[u8; 3]>,
     /// Raw 0x06 tables for an imported file. `None` for every other target and
-    /// for a hand-authored 0x06 song (which has no playable frequency table).
+    /// for a hand-authored 0x06 song (the engine synthesizes canonical assets
+    /// instead, keeping an imported file's tables verbatim when present).
     pub th3_v06: Option<Th3V06Assets>,
 }
 

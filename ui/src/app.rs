@@ -876,8 +876,8 @@ impl Default for OliTrackerApp {
     }
 }
 
-/// Measured DAC tick clock of a song's target. 0x06 has no `Timing` (there is
-/// no exporter formula) but its two loops still measure 200 cycles.
+/// Measured DAC tick clock of a song's target. 0x06 has no exporter, but its
+/// two loops still measure 200 cycles (used by the authored 0x06 preview).
 pub fn measured_tick_cycles(song: &Song, wave: bool) -> f64 {
     let c = olitracker_core::variant::VariantCycles::for_target(song.target);
     if wave {
@@ -898,12 +898,14 @@ pub fn song_pcm_rate(song: &Song) -> u32 {
     }
 }
 
-/// Frequency table for keyboard audition: the target's fixed table, or the
-/// imported 0x06 file's own 97-entry table. A hand-authored 0x06 song has no
-/// table (and the engine refuses to play it), so audition is silent.
+/// Frequency table for keyboard audition: an imported 0x06 file's own 97-entry
+/// table wins so previews never switch pitch; every other song (including an
+/// authored 0x06) uses the target's canonical table.
 pub fn song_freq_table(song: &Song) -> [u16; 97] {
-    olitracker_core::engine::try_freq_table(song.target)
-        .or_else(|| song.th3_v06.as_ref().map(|a| a.freq))
+    song.th3_v06
+        .as_ref()
+        .map(|a| a.freq)
+        .or_else(|| olitracker_core::engine::try_freq_table(song.target))
         .unwrap_or([0u16; 97])
 }
 
@@ -1166,8 +1168,9 @@ impl OliTrackerApp {
                 n => format!("volume table normalized, {n} warning(s) (see the report)"),
             }
         } else if matches!(round_trip, import_th3::RoundTrip::Unreproducible(_)) {
-            // 0x06 is import/preview only: there is no exporter, so the file's
-            // own tables are kept and the report says exactly that.
+            // 0x06 has no exporter: an imported file's tables are kept verbatim
+            // (an authored song synthesizes canonical assets), and the report
+            // says exactly that.
             round_trip.describe()
         } else {
             "re-export differs (see the report)".to_owned()
@@ -2657,13 +2660,6 @@ impl OliTrackerApp {
             start_row,
         );
         engine.set_loop_order(loop_order);
-        // A hand-authored 0x06 song has no imported tables: refuse explicitly
-        // instead of pretending to play an invented frequency table.
-        if let Some(reason) = engine.unavailable() {
-            self.audio_error = Some(reason.to_owned());
-            self.playing = false;
-            return;
-        }
         self.apply_mutes(&mut engine);
         if let Ok(mut guard) = shared.lock() {
             guard.voices.release_all();
@@ -3645,6 +3641,34 @@ mod tests {
         app.current_order = 0;
         app.cursor = PatternCursor::default();
         app
+    }
+
+    #[test]
+    fn song_freq_table_prefers_imported_assets_over_canonical() {
+        let mut freq = [0u16; 97];
+        for (i, slot) in freq.iter_mut().enumerate().take(96) {
+            *slot = 0x0200 + (i as u16) * 3;
+        }
+        let mut song = Song::new(Target::Th3V06);
+        song.th3_v06 = Some(olitracker_core::song::Th3V06Assets {
+            freq,
+            pcm_increments: [0u32; 97],
+            volume_rows: Vec::new(),
+            patterns: [Vec::new(), Vec::new(), Vec::new()],
+            play_lengths: vec![1],
+            tempo: vec![(0, 60)],
+        });
+        assert_eq!(
+            song_freq_table(&song),
+            freq,
+            "imported file table must win so previews never switch pitch"
+        );
+        song.th3_v06 = None;
+        assert_eq!(
+            song_freq_table(&song),
+            olitracker_core::engine::freq_table(Target::Th3V06),
+            "an authored song falls back to the canonical table"
+        );
     }
 
     fn note_at(app: &OliTrackerApp, row: usize) -> Option<u8> {

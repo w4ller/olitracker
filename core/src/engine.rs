@@ -10,6 +10,9 @@
 use std::sync::Arc;
 
 use crate::freq;
+use crate::fx::{
+    CH2_NOTE_OFF, FX_NONE, LEGACY_KEEP, NOTE_KEEP, VOLUME_ONLY_FLAG, WAVETABLE_MARKER,
+};
 use crate::song::{
     quantize_wavetable, resolved_sample_data, Song, Target, TempoMode, Th3V06Assets, EFFECT_BPM,
     EFFECT_BREAK, NOTE_PAUSE, WAVE_LEN,
@@ -67,17 +70,12 @@ pub struct Timing {
 
 impl Timing {
     pub fn for_target(target: Target) -> Self {
-        Self::try_for_target(target).unwrap_or_else(|| {
-            panic!(
-                "Th3V06 has no calibrated Timing: its row length comes from the \
-                 imported tempo table and its frequency table from the file"
-            )
-        })
+        Self::try_for_target(target).expect("every Target has a Timing")
     }
 
-    /// [`Timing::for_target`] without the panic: `None` for Th3V06, whose
-    /// exporter-formula fields are deliberately undefined (the player carries
-    /// the row length in the file itself and there is no exporter).
+    /// [`Timing::for_target`] without the panic. Every target now has a row
+    /// (authored 0x06 uses the canonical 0x04-compatible tempo formula); the
+    /// `Option` is retained for call-site compatibility.
     pub fn try_for_target(target: Target) -> Option<Self> {
         // Measured constants (tick clock + NextRow cost) come from the generated
         // `variant::measured` module. Regenerate with `tools/gen_profiles.py`;
@@ -86,19 +84,28 @@ impl Timing {
 
         // FROZEN exporter inputs, hand-written on purpose so the TH3 export
         // bytes stay identical. Never derive these from the measured values.
+        // 0x06 has no exporter; its authored tempo uses the 0x04 formula so an
+        // authored song and an imported .bin at the same BPM sound identical.
         let (c_loop, overhead, tempo_comp, use_floor) = match target {
             Target::Th3V03 => (127.0, 382.0, 0.79, false),
             Target::Th3V04 => (200.0, 427.0, 1.0, true),
             Target::Th3V05 => (105.0, 300.0, 0.79, false),
-            Target::Th3V06 => return None,
+            Target::Th3V06 => (200.0, 427.0, 1.0, true),
+        };
+        // Measured 0x06 NextRow cost is held by the dedicated row model in this
+        // module (docs/PLAYER_TIMING.md §11), not by `measured::V06`; the
+        // exporter-facing timing mirrors 0x04's row overhead.
+        let (row_overhead_cycles, row_overhead_worst_cycles) = match target {
+            Target::Th3V06 => (390.5, 653.0),
+            _ => (m.row_overhead_cycles, m.row_overhead_worst_cycles),
         };
 
         Some(Timing {
             c_loop, overhead, tempo_comp, use_floor,
             tick_cycles: m.tick_cycles,
             tick_cycles_wave: m.tick_cycles_wave,
-            row_overhead_cycles: m.row_overhead_cycles,
-            row_overhead_worst_cycles: m.row_overhead_worst_cycles,
+            row_overhead_cycles,
+            row_overhead_worst_cycles,
             tick_tuning: 1.0, overhead_tuning: 1.0,
         })
     }
@@ -187,24 +194,21 @@ impl Timing {
 
 /// Frequency counter table for a target: the exact table both the [`Engine`] and
 /// the preview voices ([`crate::preview`]) use, so an auditioned note has the
-/// same pitch as a played one.
+/// same pitch as a played one. For 0x06 this is the canonical table used by a
+/// hand-authored song; an imported song keeps its own table in `Song::th3_v06`.
 pub fn freq_table(target: Target) -> [u16; 97] {
-    try_freq_table(target).unwrap_or_else(|| {
-        panic!(
-            "Th3V06 has no fixed engine frequency table: use the imported \
-             file's 97-entry table"
-        )
-    })
+    try_freq_table(target).expect("every Target has a canonical frequency table")
 }
 
-/// [`freq_table`] without the panic: `None` for Th3V06, whose frequency table
-/// is stored verbatim in the imported file (the player treats it as opaque).
+/// [`freq_table`] without the panic (kept as `Option` for call-site
+/// compatibility). Every target has a canonical table; imported 0x06 songs use
+/// their file table verbatim instead.
 pub fn try_freq_table(target: Target) -> Option<[u16; 97]> {
     match target {
         Target::Th3V03 => Some(freq::generate_freq_table(freq::REF_NOTE, freq::REF_V03)),
         Target::Th3V04 => Some(freq::generate_freq_table(freq::REF_NOTE, freq::REF_V04)),
         Target::Th3V05 => Some(freq::generate_freq_table(freq::REF_NOTE, freq::REF_V05)),
-        Target::Th3V06 => None,
+        Target::Th3V06 => Some(freq::generate_freq_table(freq::REF_NOTE, freq::REF_V04)),
     }
 }
 
@@ -787,12 +791,184 @@ fn build_tempo_events(song: &Song, timing: &Timing, order_lengths: &[usize]) -> 
     events
 }
 
+/// Resolve an authored song's instrument to a wavetable index.
+///
+/// A wavetable instrument resolves through [`Song::wavetable_index_of`]. Anything
+/// else (a sample instrument, or an out-of-range instrument number) falls back
+/// to the instrument number itself, clamped to the song's wavetable list so
+/// playback stays audible instead of panicking or going silent.
+fn authored_wavetable_index(song: &Song, ins: u8) -> u8 {
+    let requested = song
+        .wavetable_index_of(ins as usize)
+        .unwrap_or(ins as usize);
+    let count = song.wavetables.len();
+    if count == 0 {
+        0
+    } else {
+        requested.min(count - 1).min(u8::MAX as usize) as u8
+    }
+}
+
+/// Build the raw 6-byte records for one channel's patterns.
+///
+/// Every row carries the running note/instrument/volume state; channel 2 uses
+/// the wavetable marker (`0x80`) and the `0x60`/`0xFF` note sentinels. Empty
+/// rows are folded into the preceding record's `repeat` when the preceding
+/// record has no active per-tick FX (holding an effect would change its
+/// duration). Explicit notes are never folded, so retriggers still trigger.
+fn synthesize_v06_patterns(song: &Song, ch: usize) -> Vec<Vec<crate::fx::Record>> {
+    let is_ch2 = ch == 2;
+    let len = song.pattern_length.max(1);
+    let patterns = song.patterns.get(ch);
+    let count = patterns.map_or(0, Vec::len);
+    let mut out = Vec::with_capacity(count);
+    for pidx in 0..count {
+        let pat = patterns.and_then(|ps| ps.get(pidx));
+        let mut records: Vec<crate::fx::Record> = Vec::new();
+        let mut cur_ins = 0u8;
+        let mut cur_vol = 15u8;
+        let mut note_active = false;
+        for row in 0..len {
+            let cell = pat
+                .and_then(|p| p.rows.get(row))
+                .cloned()
+                .unwrap_or_default();
+            let explicit_note = cell.note.is_some();
+            let explicit_ins = cell.instrument.is_some();
+            let has_volume = cell.volume.is_some();
+            let effect = cell.primary_effect();
+            if let Some(ins) = cell.instrument {
+                cur_ins = authored_wavetable_index(song, ins);
+            }
+            if let Some(v) = cell.volume {
+                cur_vol = v.min(15);
+            }
+            let note_byte = if is_ch2 {
+                match cell.note {
+                    Some(n) if n < NOTE_PAUSE => n,
+                    Some(_) => CH2_NOTE_OFF,
+                    None => LEGACY_KEEP,
+                }
+            } else {
+                match cell.note {
+                    Some(n) => n.min(NOTE_PAUSE),
+                    None => NOTE_KEEP,
+                }
+            };
+            let ins_byte = if is_ch2 {
+                WAVETABLE_MARKER | (cur_ins & 0x7F)
+            } else {
+                cur_ins
+            };
+            let (fx_type, fx_param) = match effect {
+                Some(e) if e.kind <= 0x02 => (e.kind, e.param),
+                _ => (0x00, 0x00),
+            };
+            let volume_byte = if is_ch2 {
+                cur_vol
+            } else {
+                let volume_only =
+                    note_active && !explicit_note && !explicit_ins && has_volume;
+                if volume_only {
+                    VOLUME_ONLY_FLAG | (cur_vol & 0x0F)
+                } else {
+                    cur_vol
+                }
+            };
+            let holdable = cell.note.is_none()
+                && cell.instrument.is_none()
+                && cell.volume.is_none()
+                && effect.is_none();
+            let prev_has_fx = records
+                .last()
+                .map(|r| {
+                    let (t, p) = r.normalized_fx();
+                    !(t == FX_NONE && p == 0)
+                })
+                .unwrap_or(false);
+            if holdable && !prev_has_fx {
+                if let Some(last) = records.last_mut() {
+                    if last.repeat < u8::MAX {
+                        last.repeat += 1;
+                        continue;
+                    }
+                }
+            }
+            records.push(crate::fx::Record {
+                note: note_byte,
+                ins: ins_byte,
+                vol: volume_byte,
+                fx_type,
+                fx_param,
+                repeat: 0,
+            });
+            if let Some(n) = cell.note {
+                note_active = n < NOTE_PAUSE;
+            }
+        }
+        out.push(records);
+    }
+    out
+}
+
+/// Build canonical [`Th3V06Assets`] for a hand-authored 0x06 song.
+///
+/// Imported songs never use this path: [`Engine`] copies `Song::th3_v06`
+/// verbatim when present. For an authored song every table is canonical:
+/// the 0x06 frequency table (`REF_NOTE`, `REF_V04`), [`freq::pcm_increment`]
+/// for notes `0..=95` with `0` at the pause slot, [`VOLUME_TABLE`] rows, raw
+/// records built from the song patterns, order play lengths (with `0x0D`
+/// truncation) and a tempo map from the canonical 0x04-compatible formula.
+///
+/// Channel 2 is wavetable-only on this path: every channel-2 record sets
+/// [`WAVETABLE_MARKER`], and a selected instrument with no PCM kit falls back
+/// to its wavetable index. PCM kits exist only in imported files.
+pub fn authored_v06_assets(song: &Song) -> Th3V06Assets {
+    let freq_table = freq::generate_freq_table(freq::REF_NOTE, freq::REF_V04);
+    let mut pcm_increments = [0u32; crate::fx::FREQ_ENTRIES];
+    for (n, slot) in pcm_increments.iter_mut().enumerate().take(96) {
+        *slot = freq::pcm_increment(n as u8);
+    }
+    let order_lengths: Vec<usize> = song
+        .orders
+        .iter()
+        .map(|order| effective_order_length(song, order))
+        .collect();
+    let play_lengths = order_lengths
+        .iter()
+        .map(|&len| len.clamp(1, u8::MAX as usize) as u8)
+        .collect();
+    let timing = Timing::for_target(Target::Th3V06);
+    let tempo = build_tempo_events(song, &timing, &order_lengths)
+        .into_iter()
+        .map(|(row, spr)| {
+            (
+                row.min(u16::MAX as u32) as u16,
+                spr.min(u16::MAX as u32) as u16,
+            )
+        })
+        .collect();
+    Th3V06Assets {
+        freq: freq_table,
+        pcm_increments,
+        volume_rows: VOLUME_TABLE.to_vec(),
+        patterns: [
+            synthesize_v06_patterns(song, 0),
+            synthesize_v06_patterns(song, 1),
+            synthesize_v06_patterns(song, 2),
+        ],
+        play_lengths,
+        tempo,
+    }
+}
+
 /// Playback engine. It owns a shared snapshot of the [`Song`] (`Arc`), so the
 /// whole engine can be moved into an audio callback thread. Call
 /// [`Engine::next_sample`] once per output frame.
 pub struct Engine {
     song: Arc<Song>,
-    /// `None` for 0x06, whose exporter-formula `Timing` is deliberately absent.
+    /// Exporter-formula timing, available for every target (authored 0x06
+    /// mirrors 0x04). `Option` retained for call-site compatibility.
     timing: Option<Timing>,
     /// Measured DAC clocks, available for every target (including 0x06).
     cycles: VariantCycles,
@@ -859,10 +1035,9 @@ pub struct Engine {
     /// timing, tempo effects (0xF0 on channel 0), breaks or loops — and unmuting
     /// mid-playback resumes exactly where an unmuted run would be.
     muted: [bool; 3],
-    /// The experimental 0x06 player, when the song carries imported tables.
+    /// The experimental 0x06 player: imported tables when present, otherwise
+    /// the canonical assets synthesized for a hand-authored song.
     v06: Option<V06Playback>,
-    /// Why a 0x06 song cannot play (hand-authored, no frequency table).
-    v06_unavailable: Option<&'static str>,
 }
 
 impl Engine {
@@ -919,11 +1094,15 @@ impl Engine {
             .iter()
             .map(|s| resolved_sample_data(s, &profile, pcm_rate).into_owned())
             .collect();
-        // 0x06 has no fixed engine table: an imported song uses its own 97-entry
-        // table, and a hand-authored one has none (playback is refused below).
+        // 0x06: an imported song uses its own 97-entry table verbatim; a
+        // hand-authored song uses the canonical 0x06 table.
         let freq_table = match song.target {
-            Target::Th3V06 => song.th3_v06.as_ref().map(|a| a.freq).unwrap_or([0u16; 97]),
-            _ => try_freq_table(song.target).expect("every non-0x06 Target has a fixed table"),
+            Target::Th3V06 => song
+                .th3_v06
+                .as_ref()
+                .map(|a| a.freq)
+                .unwrap_or_else(|| freq_table(Target::Th3V06)),
+            _ => freq_table(song.target),
         };
         // Effective order lengths (a `0x0D` break ends its order, like the
         // exporters' `playLength`). Computed once here so `next_row` only
@@ -960,20 +1139,14 @@ impl Engine {
             .max(1);
         let row = start_row.min(row_limit - 1);
         let v06 = if song.target == Target::Th3V06 {
-            song.th3_v06
-                .as_ref()
-                .map(|assets| V06Playback::new(assets.clone(), order, start_row))
+            let assets = match song.th3_v06.as_ref() {
+                Some(imported) => imported.clone(),
+                None => authored_v06_assets(&song),
+            };
+            Some(V06Playback::new(assets, order, start_row))
         } else {
             None
         };
-        let v06_unavailable = if song.target == Target::Th3V06 && v06.is_none() {
-            Some(
-                "a hand-authored Th3V06 song has no frequency table; import a 0x06 .bin to play it",
-            )
-        } else {
-            None
-        };
-        let finished = v06_unavailable.is_some();
         let (cur_order, cur_row) = match &v06 {
             Some(v) => (v.cur_order, v.cur_row),
             None => (order, row),
@@ -995,21 +1168,23 @@ impl Engine {
             row_ticks_left: 0,
             cycle_acc: 0.0,
             dac: 0,
-            finished,
+            finished: false,
             loop_playback,
             loop_order: None,
             cur_order,
             cur_row,
             muted: [false; 3],
             v06,
-            v06_unavailable,
         }
     }
 
-    /// Why a 0x06 song cannot play: an import/preview-only target with no
-    /// imported tables is refused explicitly (`None` for a playable song).
+    /// Transitional compatibility shim: every song is playable now (an authored
+    /// 0x06 song synthesizes canonical assets), so this always returns `None`.
+    ///
+    /// Kept only so existing call sites and the frozen import tests keep
+    /// compiling; remove it when those tests are next reopened.
     pub fn unavailable(&self) -> Option<&'static str> {
-        self.v06_unavailable
+        None
     }
 
     pub fn is_finished(&self) -> bool {
@@ -1192,10 +1367,6 @@ impl Engine {
 
     /// One MainLoop iteration: advance phases and write the DAC.
     fn tick(&mut self) {
-        if self.v06_unavailable.is_some() {
-            self.dac = 0;
-            return;
-        }
         if self.v06.is_some() {
             self.tick_v06();
             return;

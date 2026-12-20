@@ -1,9 +1,7 @@
-//! 0x06 engine playback and the "unusable placeholders" contract.
-//!
-//! The engine must play an imported 0x06 song from the file's own tables and
-//! must never consult `Timing::for_target(Th3V06)` or `freq_table(Th3V06)`
-//! (both panic by design). A hand-authored 0x06 song, which has no tables, is
-//! refused explicitly instead of played with an invented frequency table.
+//! 0x06 engine playback: imported tables stay verbatim, authored songs use the
+//! canonical tables. `Timing::for_target(Th3V06)` and `freq_table(Th3V06)` are
+//! available for the authored path, while an imported song still plays from
+//! `Song::th3_v06` whenever it is present.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -115,36 +113,34 @@ fn v06_plays_from_the_imported_tables_and_advances() {
 }
 
 #[test]
-fn hand_authored_v06_is_refused_not_played_silently() {
-    // No `th3_v06` assets: there is no frequency table to use, so the engine
-    // reports the explicit reason and stays silent (it never invents a table).
-    let mut engine = Engine::new(Arc::new(Song::new(Target::Th3V06)), 48_000, true);
-    assert!(engine.unavailable().is_some());
-    assert!(engine.is_finished());
-    let out = engine.render(256);
-    assert!(out.iter().all(|&s| s == dac_to_sample(0)), "refused song is silent");
+fn hand_authored_v06_plays_with_canonical_tables() {
+    // No `th3_v06` assets: the engine synthesizes canonical tables and records.
+    let mut song = Song::new(Target::Th3V06);
+    song.patterns[0][0].rows[0].note = Some(36);
+    song.patterns[0][0].rows[0].instrument = Some(0);
+    song.patterns[0][0].rows[0].volume = Some(15);
+    let mut engine = Engine::new(Arc::new(song), 48_000, true);
+    assert!(engine.unavailable().is_none());
+    assert!(!engine.is_finished());
+    let out = engine.render(48_000);
+    assert!(out.iter().any(|&s| s > dac_to_sample(0)), "authored song is audible");
 }
 
 #[test]
-#[should_panic]
-fn timing_for_v06_is_unusable() {
-    let _ = Timing::for_target(Target::Th3V06);
+fn timing_and_freq_table_for_v06_are_canonical() {
+    let timing = Timing::for_target(Target::Th3V06);
+    assert_eq!(timing.c_loop, 200.0);
+    assert_eq!(timing.row_overhead_cycles, 390.5);
+    let table = freq_table(Target::Th3V06);
+    assert_eq!(table[36], 0x06BD);
+    assert_eq!(table[96], 0);
 }
 
 #[test]
-#[should_panic]
-fn freq_table_for_v06_is_unusable() {
-    let _ = freq_table(Target::Th3V06);
-}
-
-#[test]
-fn try_helpers_report_v06_as_absent() {
-    assert!(Timing::try_for_target(Target::Th3V06).is_none());
-    assert!(try_freq_table(Target::Th3V06).is_none());
-    // The three DAC-paced targets keep their tables.
-    for t in [Target::Th3V03, Target::Th3V04, Target::Th3V05] {
-        assert!(Timing::try_for_target(t).is_some());
-        assert!(try_freq_table(t).is_some());
+fn try_helpers_report_v06_as_available() {
+    for t in [Target::Th3V03, Target::Th3V04, Target::Th3V05, Target::Th3V06] {
+        assert!(Timing::try_for_target(t).is_some(), "Timing for {t:?}");
+        assert!(try_freq_table(t).is_some(), "freq table for {t:?}");
     }
 }
 

@@ -158,8 +158,8 @@ fn oversized_used_samples(app: &OliTrackerApp, target: Target) -> Vec<(usize, us
         return Vec::new();
     }
     let profile = target.profile();
-    // Measured PCM clock (`Timing` is absent for import-only 0x06; this helper
-    // stays valid for every target, including a future 0x06 row).
+    // Measured PCM clock (the same clock the 0x06 player uses for its authored
+    // preview; every target resolves it).
     let cycles = olitracker_core::variant::VariantCycles::for_target(target);
     let rate = if cycles.tick_cycles > 0.0 {
         (1_000_000.0 / cycles.tick_cycles).round() as u32

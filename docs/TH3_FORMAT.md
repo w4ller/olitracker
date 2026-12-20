@@ -210,16 +210,20 @@ channel. No volume table (the player has no volume handling).
 
 ## Variant 0x06 — 2 wavetable channels + 1 PCM/wavetable channel, per-channel FX (*experimental*)
 
-> **Status: experimental, import/preview only.** Player:
+> **Status: experimental, preview-only (no exporter).** Player:
 > `main_pcm_loop_fx06.asm` (asm branch `th3-06-fx`); exporter counterpart
 > `thomsonBin2ch1pcmFx.cpp` on the same branch. olitracker implements a
 > **read-only importer and preview**: `Target::Th3V06`, a `VariantProfile` in
 > `core::variant`, the tick simulator in `core::fx`, and the file's raw tables
 > in `Song::th3_v06` (frequency table, PCM increments, volume rows, 6-byte RLE
-> records, play lengths and tempo events, all preserved verbatim).
-> `th3::export(Th3V06)` is deliberately refused — there is no exporter — so
-> 0x03/0x04/0x05 remain the only export targets. The layout below is the ground
-> truth for the importer and the preview engine.
+> records, play lengths and tempo events, all preserved verbatim). A
+> **hand-authored** 0x06 song has no raw tables and previews with canonical
+> 0x06 assets synthesized from the song (frequency, PCM increments, volume rows,
+> records, lengths and tempo events); imported files always keep their own
+> tables. Authored 0x06 is channel 2 wavetable-only (PCM kits come only from an
+> imported file). `th3::export(Th3V06)` is deliberately refused — there is no
+> exporter — so 0x03/0x04/0x05 remain the only export targets. The layout below
+> is the ground truth for the importer and the preview engine.
 >
 > Everything below is transcribed from the player's own decode code. Where the
 > player only *reads* a table the format does not constrain (frequency values,
@@ -346,7 +350,11 @@ once per tick boundary, never inside the sample loop (which keeps its constant
 cycle count). Each tick costs 311 cycles on every path (isochronous; checked by
 the asm side's `tools/check_cycles_fx06.js`), so a row costs `6 * 311` plus the
 boundary/NextRow tail. Tempo events still carry `samplesPerRow` and the player
-splits each one into 6 tick lengths.
+splits each one into 6 tick lengths. An imported file carries its own tempo
+table; an authored song synthesizes one with the 0x04-compatible formulas
+(`Timing::samples_per_row_mode`), matching the canonical nominal value at the
+same BPM. The preview engine's measured hardware row model is shared by both
+paths.
 
 The asm header prices a row at `C_ROW = 2439` and itself flags it
 **provisional** (the `NextRow` term is a placeholder and `ComputeTicks` has a

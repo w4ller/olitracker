@@ -173,7 +173,7 @@ pub fn save_to_string(song: &Song) -> String {
     out.push('\n');
 
     // Imported 0x06 tables. Only an imported song has them; a hand-authored
-    // 0x06 song has none (and refuses to play), so the section is omitted.
+    // 0x06 song synthesizes canonical assets and omits this section.
     if let Some(a) = &song.th3_v06 {
         out.push_str("[th3_v06]\n");
         out.push_str("freq");

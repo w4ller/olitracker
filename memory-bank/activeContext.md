@@ -1266,3 +1266,42 @@ byte for byte; `git am` also works once the user's work-in-progress is committed
 - Docs: `docs/DECISIONS.md` 20 (and 19's out-of-scope note updated),
   `docs/UI_SPEC.md` playback bullet; UI label/player-BPM readout unchanged
   (follow-up: follow 0xF0 at the playhead).
+
+## Hand-authored 0x06 preview (done)
+
+- **Contract:** `Target::Th3V06` is preview-only (no exporter). Imported files
+  still copy their own raw `Th3V06Assets` verbatim into `Song::th3_v06` and play
+  from them; a hand-authored 0x06 song (`th3_v06 = None`) synthesizes canonical
+  assets instead. `Engine::new` prefers `song.th3_v06` whenever present.
+- **Canonical authored assets (`engine::authored_v06_assets`):** freq
+  `generate_freq_table(REF_NOTE=36, REF_V04=0x06BD)` (note 96 = 0); PCM
+  increments `freq::pcm_increment` for 0..=95 and 0 at 96; `VOLUME_TABLE` as
+  16x22 volume rows; raw records from each pattern's running note/ins/vol/fx
+  state (channel 2 always `WAVETABLE_MARKER` bit 7, note sentinels
+  `0xFE`/`0x60`/`0xFF`; empty rows fold into the previous record's `repeat`
+  when no per-tick FX is active); play lengths via `effective_order_length`;
+  tempo via `build_tempo_events`.
+- **Timing:** `Timing::for_target/try_for_target(Th3V06)` now exist and mirror
+  0x04 (`c_loop=200`, `overhead=427`, `tempo_comp=1`, floor, tick 200,
+  row_overhead 390.5 / worst 653). Reason: matches the canonical nominal value
+  the Furnace exporter counterpart would emit at the same BPM, so authored and
+  imported `.bin` at the same BPM sound identical in preview and stay fixture-
+  consistent. Measured hardware row speed (390.5 model, unexplained +529.5
+  residual) is a separate milestone for both paths uniformly — no authored-only
+  correction. Imported files keep their file tempo table + measured clock.
+  `freq_table/try_freq_table(Th3V06)` return the canonical table.
+- **PCM kit boundary:** authored 0x06 = channel 2 wavetable only; instrument
+  `> 0` without a kit falls back to the wavetable index (clamped, no panic or
+  silence). PCM kits only via import; kit editing future/out of scope.
+- **UI:** `song_freq_table` checks `th3_v06.freq` first (pinned), then canonical
+  fallback; target label "TH3 0x06 (experimental fx)" + boundary hover;
+  playback refusal removed; `Engine::unavailable()` kept as transitional
+  compatibility shim returning `None` (remove when frozen import tests reopen).
+- **Tests:** `core/tests/fx06_authored.rs` (8), updated
+  `core/tests/fx06_engine.rs`; UI precedence test. Gates: core green except the
+  two pre-existing external `songs_conformance` failures; UI 221/1 ignored;
+  build --all-targets warning-free; gen_profiles --check OK (comment-only
+  measured.rs); calibrate exit 0; git diff --check clean.
+- **Docs:** `DECISIONS.md` 18 (Rider A rationale + Rider B boundary),
+  `TH3_FORMAT.md`, `PLAYER_TIMING.md`, `EXPORT_MATRIX.md`, `UI_SPEC.md`.
+  Export refusal (`th3.rs:45`) left in place and reworded.

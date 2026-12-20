@@ -151,7 +151,7 @@ pub fn about(app: &mut OliTrackerApp, ctx: &egui::Context) {
 /// value the frozen format could not represent.
 ///
 /// The title is neutral on purpose: 0x03/0x04/0x05 files are round-tripped,
-/// 0x06 files are import/preview only and cannot be re-exported at all.
+/// 0x06 has no exporter and cannot be re-exported at all (imported or authored).
 pub fn import_report(app: &mut OliTrackerApp, ctx: &egui::Context) {
     let Some(report) = app.import_report.as_ref() else {
         return;
@@ -179,11 +179,11 @@ pub fn import_report(app: &mut OliTrackerApp, ctx: &egui::Context) {
                     .color(egui::Color32::from_rgb(150, 190, 230)),
                 );
             } else if matches!(report.round_trip, RoundTrip::Unreproducible(_)) {
-                // 0x06 is import/preview only: the file's own tables are kept and
-                // there is no exporter, so there is nothing to compare against.
+                // 0x06 has no exporter: an imported file's tables are kept
+                // verbatim, so there is nothing to compare against.
                 ui.label(
                     egui::RichText::new(
-                        "Import/preview only: this target has no exporter, so no re-export check.",
+                        "No exporter: 0x06 is preview-only, so there is no re-export check.",
                     )
                     .strong()
                     .color(egui::Color32::from_rgb(150, 190, 230)),
