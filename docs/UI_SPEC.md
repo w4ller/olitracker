@@ -548,11 +548,16 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
 - **Not copied from Furnace:** per-order speed/tempo and multiple timing
   "clocks" — there is one global tempo and one global length.
 - **0x06 preview:** authored `Th3V06` songs play with canonical 0x06 tables and
-  synthesized records; an imported 0x06 `.bin` plays its file tables verbatim.
-  Authored 0x06 = channel 2 wavetable only; selecting an instrument without a
-  PCM kit falls back to its wavetable index, and PCM kits exist only via
-  import. Kit editing is a future milestone, out of scope here. Exporting 0x06
-  remains refused (preview-only).
+  synthesized records; an imported 0x06 `.bin` plays its file tables and
+  samples verbatim. Authored channel 2 supports both wavetable and PCM sample
+  instruments: a sample instrument resolves through `Song::samples` into a kit
+  synthesized at `Engine::new`, so instrument **audition** and song **Play**
+  use the same resolved sample bytes (fixing the old audition-sample/play-
+  wavetable mismatch). Samples whose instrument is missing keep the clamped
+  wavetable fallback. `loop_start` is carried in the kit directory, but PCM loop
+  playback remains unimplemented (one-shot like imported kits); kit editing is
+  a future milestone, out of scope here. Exporting 0x06 remains refused
+  (preview-only).
 
 ## Export popup
 

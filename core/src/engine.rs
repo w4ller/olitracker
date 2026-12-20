@@ -15,7 +15,7 @@ use crate::fx::{
 };
 use crate::song::{
     quantize_wavetable, resolved_sample_data, Song, Target, TempoMode, Th3V06Assets, EFFECT_BPM,
-    EFFECT_BREAK, NOTE_PAUSE, WAVE_LEN,
+    EFFECT_BREAK, MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_LEN,
 };
 use crate::variant::VariantCycles;
 use crate::volume::VOLUME_TABLE;
@@ -809,14 +809,158 @@ fn authored_wavetable_index(song: &Song, ins: u8) -> u8 {
     }
 }
 
+/// One sample entry in the PCM kit synthesized for an authored 0x06 song.
+///
+/// The layout mirrors the 0x04/0x06 sample directory: `offset` is the byte
+/// offset into the packed sample-data block, `length` is the sample length in
+/// bytes (capped at [`MAX_SAMPLE_LEN`]) and `loop_start` is the forward loop
+/// start (`None` means one-shot, `0xFFFF` on disk). Offsets are byte-addressed
+/// and contiguous, exactly like the exporter/importer and the 0x06 player
+/// (`sampleBase2 = sampleDataPtr + offset`); there is no alignment padding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V06KitEntry {
+    pub offset: usize,
+    pub length: usize,
+    pub loop_start: Option<u16>,
+}
+
+/// The channel-2 PCM kit synthesized for a hand-authored 0x06 song.
+///
+/// Entries are packed in order of first use on channel 2 (an `usedInstruments`
+/// style list, keyed by instrument, max 128). Each entry is derived from the
+/// referenced [`crate::song::Sample`] through [`resolved_sample_data`] at the
+/// 0x06 PCM tick rate (5000 Hz) and the target's 0..=21 DAC range, so an
+/// authored kit has the same byte representation an importer would read back
+/// from a 0x04/0x06 file. `instrument_kit[i]` is instrument `i`'s kit index
+/// (`None` for wavetables, unused instruments and instruments whose sample is
+/// missing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V06Kit {
+    /// Quantized DAC bytes, one entry per used channel-2 sample instrument.
+    pub samples: Vec<Vec<u8>>,
+    /// Directory entries, one per kit sample (same order as `samples`).
+    pub directory: Vec<V06KitEntry>,
+    /// Kit index per instrument, aligned with `Song::instruments`.
+    pub instrument_kit: Vec<Option<u8>>,
+}
+
+/// Add one channel-2 sample instrument to the kit packing list, in first-use
+/// order. Wavetable instruments, out-of-range instruments, instruments without
+/// a resolvable sample and everything past the 128-entry bit-7 limit are ignored.
+fn add_v06_kit_instrument(song: &Song, ins: u8, order: &mut Vec<usize>, seen: &mut [bool]) {
+    let i = ins as usize;
+    if i >= seen.len() || seen[i] || order.len() >= 128 {
+        return;
+    }
+    if song.is_sample_instrument(i) && song.sample_of(i).is_some() {
+        seen[i] = true;
+        order.push(i);
+    }
+}
+
+/// Scan one channel-2 pattern for first-use kit order.
+fn scan_v06_kit_pattern(
+    song: &Song,
+    pidx: usize,
+    rows: usize,
+    order: &mut Vec<usize>,
+    seen: &mut [bool],
+) {
+    if let Some(pat) = song.patterns.get(2).and_then(|ps| ps.get(pidx)) {
+        for row in pat.rows.iter().take(rows) {
+            if let Some(ins) = row.instrument {
+                add_v06_kit_instrument(song, ins, order, seen);
+            }
+        }
+    }
+}
+
+/// Instruments used by channel 2, in first-use order: play order first (like
+/// the 0x04 `usedInstruments` scan), then any remaining patterns so every
+/// synthesized channel-2 record can still resolve a kit index.
+fn authored_v06_kit_order(song: &Song) -> Vec<usize> {
+    let mut order: Vec<usize> = Vec::new();
+    let mut seen = vec![false; song.instruments.len()];
+    let rows = song.pattern_length.max(1);
+    for song_order in &song.orders {
+        scan_v06_kit_pattern(song, song_order[2] as usize, rows, &mut order, &mut seen);
+    }
+    if let Some(patterns) = song.patterns.get(2) {
+        for pidx in 0..patterns.len() {
+            scan_v06_kit_pattern(song, pidx, rows, &mut order, &mut seen);
+        }
+    }
+    order
+}
+
+
+/// Build the channel-2 PCM kit for a hand-authored 0x06 song.
+///
+/// Uses the same effective sample bytes as the 0x04 exporter/preview
+/// ([`resolved_sample_data`]): a `SourcePcm` is resampled to the 0x06 PCM tick
+/// rate (5000 Hz) and quantized to the target's 0..=21 DAC range; a legacy
+/// sample (`source: None`) keeps its `data` verbatim. Lengths are truncated to
+/// [`MAX_SAMPLE_LEN`], and a loop start that does not fit the final length is
+/// normalized to one-shot like the importer does.
+///
+/// `loop_start` is still carried in the directory, but `V06Playback` does not
+/// implement PCM loop wrap yet: an authored sample plays one-shot exactly like
+/// an imported kit (a separate known gap, not grown into this path).
+pub fn authored_v06_kit(song: &Song) -> V06Kit {
+    let profile = Target::Th3V06.profile();
+    let pcm_rate = Timing::for_target(Target::Th3V06).pcm_tick_rate();
+    let order = authored_v06_kit_order(song);
+    let mut instrument_kit = vec![None; song.instruments.len()];
+    let mut samples = Vec::with_capacity(order.len());
+    let mut directory = Vec::with_capacity(order.len());
+    let mut offset = 0usize;
+    for ins_idx in order {
+        let Some(sample) = song.sample_of(ins_idx) else {
+            continue;
+        };
+        let resolved = resolved_sample_data(sample, &profile, pcm_rate);
+        let length = resolved.len().min(MAX_SAMPLE_LEN);
+        let loop_start = sample
+            .loop_start
+            .filter(|&l| length >= 2 && (l as usize) < length);
+        let kit_idx = samples.len();
+        directory.push(V06KitEntry {
+            offset,
+            length,
+            loop_start,
+        });
+        offset += length;
+        samples.push(resolved[..length].to_vec());
+        instrument_kit[ins_idx] = Some(kit_idx as u8);
+    }
+    V06Kit {
+        samples,
+        directory,
+        instrument_kit,
+    }
+}
+
+/// Channel-2 `ins` byte for an authored 0x06 record: the kit index for a sample
+/// instrument (bit 7 clear), else the wavetable marker + index. A sample
+/// instrument whose sample is missing/out of range keeps the old safe wavetable
+/// fallback instead of going silent or panicking.
+fn authored_v06_ch2_ins(song: &Song, kit: &V06Kit, ins: u8) -> u8 {
+    if let Some(Some(kit_idx)) = kit.instrument_kit.get(ins as usize) {
+        return *kit_idx;
+    }
+    WAVETABLE_MARKER | authored_wavetable_index(song, ins)
+}
+
+
 /// Build the raw 6-byte records for one channel's patterns.
 ///
 /// Every row carries the running note/instrument/volume state; channel 2 uses
-/// the wavetable marker (`0x80`) and the `0x60`/`0xFF` note sentinels. Empty
-/// rows are folded into the preceding record's `repeat` when the preceding
-/// record has no active per-tick FX (holding an effect would change its
-/// duration). Explicit notes are never folded, so retriggers still trigger.
-fn synthesize_v06_patterns(song: &Song, ch: usize) -> Vec<Vec<crate::fx::Record>> {
+/// a PCM kit index (bit 7 clear) for sample instruments, the wavetable marker
+/// (`0x80`) for wavetables and the `0x60`/`0xFF` note sentinels. Empty rows are
+/// folded into the preceding record's `repeat` when the preceding record has
+/// no active per-tick FX (holding an effect would change its duration).
+/// Explicit notes are never folded, so retriggers still trigger.
+fn synthesize_v06_patterns(song: &Song, ch: usize, kit: &V06Kit) -> Vec<Vec<crate::fx::Record>> {
     let is_ch2 = ch == 2;
     let len = song.pattern_length.max(1);
     let patterns = song.patterns.get(ch);
@@ -825,7 +969,7 @@ fn synthesize_v06_patterns(song: &Song, ch: usize) -> Vec<Vec<crate::fx::Record>
     for pidx in 0..count {
         let pat = patterns.and_then(|ps| ps.get(pidx));
         let mut records: Vec<crate::fx::Record> = Vec::new();
-        let mut cur_ins = 0u8;
+        let mut cur_ins = if is_ch2 { WAVETABLE_MARKER } else { 0u8 };
         let mut cur_vol = 15u8;
         let mut note_active = false;
         for row in 0..len {
@@ -838,7 +982,11 @@ fn synthesize_v06_patterns(song: &Song, ch: usize) -> Vec<Vec<crate::fx::Record>
             let has_volume = cell.volume.is_some();
             let effect = cell.primary_effect();
             if let Some(ins) = cell.instrument {
-                cur_ins = authored_wavetable_index(song, ins);
+                cur_ins = if is_ch2 {
+                    authored_v06_ch2_ins(song, kit, ins)
+                } else {
+                    authored_wavetable_index(song, ins)
+                };
             }
             if let Some(v) = cell.volume {
                 cur_vol = v.min(15);
@@ -855,11 +1003,7 @@ fn synthesize_v06_patterns(song: &Song, ch: usize) -> Vec<Vec<crate::fx::Record>
                     None => NOTE_KEEP,
                 }
             };
-            let ins_byte = if is_ch2 {
-                WAVETABLE_MARKER | (cur_ins & 0x7F)
-            } else {
-                cur_ins
-            };
+            let ins_byte = cur_ins;
             let (fx_type, fx_param) = match effect {
                 Some(e) if e.kind <= 0x02 => (e.kind, e.param),
                 _ => (0x00, 0x00),
@@ -911,7 +1055,8 @@ fn synthesize_v06_patterns(song: &Song, ch: usize) -> Vec<Vec<crate::fx::Record>
     out
 }
 
-/// Build canonical [`Th3V06Assets`] for a hand-authored 0x06 song.
+/// Build canonical [`Th3V06Assets`] plus the channel-2 PCM kit for a
+/// hand-authored 0x06 song.
 ///
 /// Imported songs never use this path: [`Engine`] copies `Song::th3_v06`
 /// verbatim when present. For an authored song every table is canonical:
@@ -920,10 +1065,12 @@ fn synthesize_v06_patterns(song: &Song, ch: usize) -> Vec<Vec<crate::fx::Record>
 /// records built from the song patterns, order play lengths (with `0x0D`
 /// truncation) and a tempo map from the canonical 0x04-compatible formula.
 ///
-/// Channel 2 is wavetable-only on this path: every channel-2 record sets
-/// [`WAVETABLE_MARKER`], and a selected instrument with no PCM kit falls back
-/// to its wavetable index. PCM kits exist only in imported files.
-pub fn authored_v06_assets(song: &Song) -> Th3V06Assets {
+/// Channel 2 supports both wavetable and PCM sample instruments: a sample
+/// instrument selects its kit index (bit 7 clear) from [`authored_v06_kit`],
+/// a wavetable instrument sets [`WAVETABLE_MARKER`], and a sample instrument
+/// whose sample is missing keeps the safe wavetable fallback.
+fn authored_v06_bundle(song: &Song) -> (Th3V06Assets, V06Kit) {
+    let kit = authored_v06_kit(song);
     let freq_table = freq::generate_freq_table(freq::REF_NOTE, freq::REF_V04);
     let mut pcm_increments = [0u32; crate::fx::FREQ_ENTRIES];
     for (n, slot) in pcm_increments.iter_mut().enumerate().take(96) {
@@ -948,18 +1095,24 @@ pub fn authored_v06_assets(song: &Song) -> Th3V06Assets {
             )
         })
         .collect();
-    Th3V06Assets {
+    let assets = Th3V06Assets {
         freq: freq_table,
         pcm_increments,
         volume_rows: VOLUME_TABLE.to_vec(),
         patterns: [
-            synthesize_v06_patterns(song, 0),
-            synthesize_v06_patterns(song, 1),
-            synthesize_v06_patterns(song, 2),
+            synthesize_v06_patterns(song, 0, &kit),
+            synthesize_v06_patterns(song, 1, &kit),
+            synthesize_v06_patterns(song, 2, &kit),
         ],
         play_lengths,
         tempo,
-    }
+    };
+    (assets, kit)
+}
+
+/// Build canonical [`Th3V06Assets`] for a hand-authored 0x06 song.
+pub fn authored_v06_assets(song: &Song) -> Th3V06Assets {
+    authored_v06_bundle(song).0
 }
 
 /// Playback engine. It owns a shared snapshot of the [`Song`] (`Arc`), so the
@@ -981,7 +1134,8 @@ pub struct Engine {
     /// Per-sample effective DAC bytes, resolved once via [`resolved_sample_data`]
     /// (source quantized at the PCM tick rate, or `data` verbatim) so preview
     /// equals export and the tick loop has no per-tick math/allocation. Indexed by
-    /// sample index.
+    /// sample index, except on an authored 0x06 song where it is indexed by the
+    /// synthesized channel-2 kit index.
     samples: Vec<Vec<u8>>,
     channels: [Channel; 3],
     order: usize,
@@ -1080,20 +1234,30 @@ impl Engine {
             .iter()
             .map(|w| quantize_wavetable(w, &profile))
             .collect();
-        // Resolve every sample's effective DAC bytes once (the same
-        // `resolved_sample_data` the 0x04 exporter uses, at the same PCM tick
-        // rate) so preview equals export without per-tick quantization. The rate
-        // is the measured clock (5000 Hz for 0x04/0x06).
-        let pcm_rate = if cycles.tick_cycles > 0.0 {
-            (1_000_000.0 / cycles.tick_cycles).round() as u32
+        // Authored 0x06: synthesize canonical assets and the channel-2 PCM kit
+        // together. The kit's samples are in first-use/kit-index order, which is
+        // what V06Playback indexes with the record's `ins` byte; the imported
+        // path below keeps resolving `song.samples` in file order unchanged.
+        let mut authored_assets: Option<Th3V06Assets> = None;
+        let samples: Vec<Vec<u8>> = if song.target == Target::Th3V06 && song.th3_v06.is_none() {
+            let (assets, kit) = authored_v06_bundle(&song);
+            authored_assets = Some(assets);
+            kit.samples
         } else {
-            0
+            // Resolve every sample's effective DAC bytes once (the same
+            // `resolved_sample_data` the 0x04 exporter uses, at the same PCM tick
+            // rate) so preview equals export without per-tick quantization. The
+            // rate is the measured clock (5000 Hz for 0x04/0x06).
+            let pcm_rate = if cycles.tick_cycles > 0.0 {
+                (1_000_000.0 / cycles.tick_cycles).round() as u32
+            } else {
+                0
+            };
+            song.samples
+                .iter()
+                .map(|s| resolved_sample_data(s, &profile, pcm_rate).into_owned())
+                .collect()
         };
-        let samples: Vec<Vec<u8>> = song
-            .samples
-            .iter()
-            .map(|s| resolved_sample_data(s, &profile, pcm_rate).into_owned())
-            .collect();
         // 0x06: an imported song uses its own 97-entry table verbatim; a
         // hand-authored song uses the canonical 0x06 table.
         let freq_table = match song.target {
@@ -1141,7 +1305,9 @@ impl Engine {
         let v06 = if song.target == Target::Th3V06 {
             let assets = match song.th3_v06.as_ref() {
                 Some(imported) => imported.clone(),
-                None => authored_v06_assets(&song),
+                None => authored_assets
+                    .take()
+                    .expect("authored 0x06 assets are synthesized above"),
             };
             Some(V06Playback::new(assets, order, start_row))
         } else {

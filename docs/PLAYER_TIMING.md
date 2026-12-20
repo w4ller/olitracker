@@ -288,8 +288,12 @@ remainder). An imported 0x06 file keeps that file tempo table and the measured
 clock. An authored 0x06 song synthesizes its tempo table with the 0x04-compatible
 `Timing` row (`c_loop=200`, `overhead=427`, `tempo_comp=1`, floor), matching the
 canonical nominal value at the same BPM; the hardware-speed model below is a
-separate milestone that will address both paths uniformly. The tick stage is
-priced at 311 cycles (the asm's `--expect` and the emulator's isochrony check);
+separate milestone that will address both paths uniformly. An authored song
+also synthesizes its channel-2 PCM kit from `Song.samples` through the same
+5000 Hz `resolved_sample_data` path as 0x04; `V06Playback` still has no PCM
+loop wrap, so both authored and imported kits are one-shot for now. The tick
+stage is priced at 311 cycles (the asm's `--expect` and the emulator's isochrony
+check);
 the 311..314 spread above is the datasheet residual, not a per-path budget.
 
 ```

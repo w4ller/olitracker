@@ -1277,10 +1277,10 @@ byte for byte; `git am` also works once the user's work-in-progress is committed
   `generate_freq_table(REF_NOTE=36, REF_V04=0x06BD)` (note 96 = 0); PCM
   increments `freq::pcm_increment` for 0..=95 and 0 at 96; `VOLUME_TABLE` as
   16x22 volume rows; raw records from each pattern's running note/ins/vol/fx
-  state (channel 2 always `WAVETABLE_MARKER` bit 7, note sentinels
-  `0xFE`/`0x60`/`0xFF`; empty rows fold into the previous record's `repeat`
-  when no per-tick FX is active); play lengths via `effective_order_length`;
-  tempo via `build_tempo_events`.
+  state (channel 2: sample instrument -> kit index with bit 7 clear, wavetable
+  -> `WAVETABLE_MARKER | index`; note sentinels `0xFE`/`0x60`/`0xFF`; empty
+  rows fold into the previous record's `repeat` when no per-tick FX is active);
+  play lengths via `effective_order_length`; tempo via `build_tempo_events`.
 - **Timing:** `Timing::for_target/try_for_target(Th3V06)` now exist and mirror
   0x04 (`c_loop=200`, `overhead=427`, `tempo_comp=1`, floor, tick 200,
   row_overhead 390.5 / worst 653). Reason: matches the canonical nominal value
@@ -1290,18 +1290,31 @@ byte for byte; `git am` also works once the user's work-in-progress is committed
   residual) is a separate milestone for both paths uniformly — no authored-only
   correction. Imported files keep their file tempo table + measured clock.
   `freq_table/try_freq_table(Th3V06)` return the canonical table.
-- **PCM kit boundary:** authored 0x06 = channel 2 wavetable only; instrument
-  `> 0` without a kit falls back to the wavetable index (clamped, no panic or
-  silence). PCM kits only via import; kit editing future/out of scope.
+- **PCM kit synthesis (supersedes Rider B):** authored 0x06 channel 2 supports
+  both wavetable and sample instruments. `engine::authored_v06_kit` builds the
+  kit at `Engine::new` from `Song::samples` in first-use order on channel 2
+  (keyed by instrument, max 128), through `resolved_sample_data` at the 0x06
+  PCM rate (5000 Hz) / 0..=21 range (`source: None` data verbatim, truncated to
+  `MAX_SAMPLE_LEN`). Directory `(offset, length, loop_start)` is byte-addressed
+  and contiguous exactly like the 0x04 exporter/importer and 0x06 player
+  (`sampleBase2 = sampleDataPtr + offset`; no 128-byte alignment/padding);
+  `loop_start` is carried but `V06Playback` has no PCM loop wrap yet, so
+  authored samples play one-shot like imported kits (separate gap). Mixed
+  sample/wavetable records work; repeated patterns share one kit entry; a
+  sample instrument whose sample is missing keeps the clamped wavetable
+  fallback. Kit editing remains out of scope.
 - **UI:** `song_freq_table` checks `th3_v06.freq` first (pinned), then canonical
   fallback; target label "TH3 0x06 (experimental fx)" + boundary hover;
   playback refusal removed; `Engine::unavailable()` kept as transitional
   compatibility shim returning `None` (remove when frozen import tests reopen).
-- **Tests:** `core/tests/fx06_authored.rs` (8), updated
-  `core/tests/fx06_engine.rs`; UI precedence test. Gates: core green except the
-  two pre-existing external `songs_conformance` failures; UI 221/1 ignored;
-  build --all-targets warning-free; gen_profiles --check OK (comment-only
-  measured.rs); calibrate exit 0; git diff --check clean.
-- **Docs:** `DECISIONS.md` 18 (Rider A rationale + Rider B boundary),
-  `TH3_FORMAT.md`, `PLAYER_TIMING.md`, `EXPORT_MATRIX.md`, `UI_SPEC.md`.
-  Export refusal (`th3.rs:45`) left in place and reworded.
+- **Tests:** `core/tests/fx06_authored.rs` (12: includes kit quantization /
+  directory, record ins bytes, authored-vs-imported sample render equality,
+  old wavetable-marker difference, mixed sample+wavetable, missing-sample
+  fallback, `.olt` sample round-trip), updated `core/tests/fx06_engine.rs`; UI
+  precedence test. Gates:
+  core green except the two pre-existing external `songs_conformance` failures;
+  UI 221/1 ignored; build --all-targets warning-free; gen_profiles --check OK
+  (comment-only measured.rs); calibrate exit 0; git diff --check clean.
+- **Docs:** `DECISIONS.md` 18 (Rider A rationale + kit synthesis superseding
+  Rider B), `TH3_FORMAT.md`, `PLAYER_TIMING.md`, `EXPORT_MATRIX.md`,
+  `UI_SPEC.md`. Export refusal (`th3.rs:45`) left in place and reworded.

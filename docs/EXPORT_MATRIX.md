@@ -40,9 +40,11 @@ branch `th3-06-fx`) uses it. Its layout is documented as *experimental* in
 olitracker implements a **read-only importer and preview** (`Target::Th3V06`,
 a `VariantProfile`, the tick simulator in `core::fx`, imported tables in
 `Song::th3_v06` when present, and canonical synthesized assets for an authored
-song) but **no exporter** — `th3::export(Th3V06)` refuses it. Authored 0x06 is
-channel 2 wavetable-only; PCM kits exist only via import. The next free ID is
-therefore `0x07`.
+song) but **no exporter** — `th3::export(Th3V06)` refuses it. Authored 0x06
+channel 2 supports wavetable and PCM sample instruments; sample instruments
+resolve through `Song::samples` into a synthesized kit at `Engine::new`
+(imported files keep their own tables/samples). The next free ID is therefore
+`0x07`.
 
 ## Adding a machine (example: Tandy Colour Computer)
 

@@ -31,8 +31,9 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
                     "TH3 0x06 (experimental fx)",
                 )
                 .on_hover_text(
-                    "Authored 0x06 previews with canonical tables (channel 2 is wavetable-only; \
-                     PCM kits come only from an imported .bin). Exporting 0x06 is refused.",
+                    "Authored 0x06 previews with canonical tables and a synthesized channel-2 \
+                     PCM kit from the song's samples (wavetable instruments still work); \
+                     imported 0x06 files keep their own tables and samples. Exporting 0x06 is refused.",
                 );
             });
 

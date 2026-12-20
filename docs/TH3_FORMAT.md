@@ -220,10 +220,14 @@ channel. No volume table (the player has no volume handling).
 > **hand-authored** 0x06 song has no raw tables and previews with canonical
 > 0x06 assets synthesized from the song (frequency, PCM increments, volume rows,
 > records, lengths and tempo events); imported files always keep their own
-> tables. Authored 0x06 is channel 2 wavetable-only (PCM kits come only from an
-> imported file). `th3::export(Th3V06)` is deliberately refused — there is no
-> exporter — so 0x03/0x04/0x05 remain the only export targets. The layout below
-> is the ground truth for the importer and the preview engine.
+> tables. Authored 0x06 channel 2 supports both wavetable and PCM sample
+> instruments: sample instruments resolve through `Song::samples` into a kit
+> synthesized at `Engine::new` using the same resolved bytes/5000 Hz rate as the
+> 0x04 exporter, with a byte-addressed contiguous `(offset, length, loopStart)`
+> directory (no alignment padding; `loopStart` carried, playback currently
+> one-shot like imported kits). `th3::export(Th3V06)` is deliberately refused —
+> there is no exporter — so 0x03/0x04/0x05 remain the only export targets. The
+> layout below is the ground truth for the importer and the preview engine.
 >
 > Everything below is transcribed from the player's own decode code. Where the
 > player only *reads* a table the format does not constrain (frequency values,

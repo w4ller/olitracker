@@ -259,17 +259,31 @@ byte-identical.
       390.5 cycles/row model with its unexplained +529.5 residual) is a
       separate milestone that will address **both** paths uniformly — no
       correction is baked into the authored synthesis alone.
-    - **PCM kit boundary:** authored 0x06 = channel 2 wavetable only. Synthesized
-      channel-2 records always set bit 7 (`WAVETABLE_MARKER`, default `0x80`);
-      selecting an instrument `> 0` on channel 2 without a PCM kit falls back to
-      the wavetable index (clamped to the song's wavetables), never panicking or
-      going silent. PCM kits exist only via import; kit editing is a future
-      milestone, out of scope here.
+    - **PCM kit synthesis (supersedes Rider B):** authored 0x06 channel 2
+      supports **both** wavetable and sample instruments. An
+      `InstrumentSource::Sample(idx)` resolves through `Song::samples`;
+      `engine::authored_v06_kit` builds the kit at `Engine::new` in order of
+      first use on channel 2 (keyed by instrument, max 128), through the same
+      `resolved_sample_data` pipeline as the 0x04 exporter/preview at the 0x06
+      PCM tick rate (5000 Hz) and 0..=21 range (`source: None` data verbatim,
+      lengths capped at `MAX_SAMPLE_LEN`). The directory stores
+      `(offset, length, loop_start)` with **byte-addressed, contiguous**
+      offsets exactly like the 0x04 exporter/importer and the 0x06 player
+      (`sampleBase2 = sampleDataPtr + offset`; there is no 128-byte alignment
+      or padding in this format); `loop_start` is carried (`None` = one-shot,
+      `0xFFFF` on disk). Channel-2 records carry the kit index with bit 7 clear
+      for samples and `WAVETABLE_MARKER | index` for wavetables, so mixed songs
+      work; two patterns reusing an instrument share one kit entry. A sample
+      instrument whose sample is missing/out of range keeps the safe clamped
+      wavetable fallback. `loop_start` is carried but `V06Playback` does not
+      implement PCM loop wrap yet, so authored samples play one-shot exactly
+      like imported kits (a separate known gap). Kit editing remains out of
+      scope.
     - `th3::export(Th3V06)` still returns `Err` (no exporter). `.olt` persists
       imported tables in an optional `[th3_v06]` section; an authored 0x06 song
-      has none and round-trips through the song model. `Engine::unavailable()`
-      is a transitional compatibility shim returning `None`, kept only until the
-      frozen import tests are next reopened.
+      has none and round-trips through the song model (including its samples).
+      `Engine::unavailable()` is a transitional compatibility shim returning
+      `None`, kept only until the frozen import tests are next reopened.
 
 ## Playback
 
@@ -326,3 +340,20 @@ byte-identical.
     `(absoluteRow, spr)` tempo table (pinned, no new logic). The Speed panel's
     "player ≈ BPM" label still reads `song.bpm` and does not follow `0xF0`
     changes at the playhead — a follow-up.
+
+
+21. Preview sound comes from an emulated 6809 running the real player binaries. 
+    The tracker model (notes, volumes, effect vocabulary, .olt) is frozen and
+    player-independent. Audible preview is produced by a std-only 6809 CPU emulator 
+    executing the actual player .bin (frozen release players, SHA-256 pinned blobs),
+    snooping DAC writes ($A7CD/$A7CF) with cycle timestamps into the existing 
+    ZOH/dactosample chain. Preview ≡ hardware by construction, quirks included.
+    Authored songs are serialized to TH3 in memory first — preview ≡ export for 
+    free; the synthesized 0x06 assets are the 0x06 serialization path, so 
+    enabling th3::export(Th3V06) later needs no new synthesis. Engine-level 
+    features are re-expressed on the emulated player state (addresses from the 
+    player listings); mute stays a mix-level switch; instrument audition keeps 
+    the simple resolver path. The measured-constant engines remain as fast paths 
+    and cross-validation references with DAC-equality tests. DAC/RC output-stage 
+    modelling stays in THOMSON_DAC.md; DCmoto capture remains the ground-truth 
+    validator. Roll-out: spike 0x05 → fx06 → 0x03/0x04, both paths green at every step.

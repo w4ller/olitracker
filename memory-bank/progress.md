@@ -1061,10 +1061,10 @@
         their own tempo table and measured clock. `Engine::unavailable()` is a
         transitional shim returning `None`; `v06_unavailable` field and tick
         early-out removed.
-      - **PCM kit boundary (Rider B):** authored 0x06 is channel 2 wavetable
-        only; synthesized channel-2 records always set bit 7, and instrument
-        `> 0` without a kit falls back to the wavetable index (clamped, no panic,
-        no silence). PCM kits only via import; kit editing future/out of scope.
+      - **PCM kit boundary (Rider B, superseded below):** authored 0x06 was
+        channel 2 wavetable only; synthesized channel-2 records always set bit 7,
+        and instrument `> 0` without a kit fell back to the wavetable index
+        (clamped, no panic, no silence).
       - **UI (`ui/src/app.rs`, windows):** `song_freq_table` prefers imported
         `th3_v06.freq` (pinned) before the canonical fallback; target label is
         "TH3 0x06 (experimental fx)" with boundary hover; playback no longer
@@ -1083,6 +1083,37 @@
         exit 0; `git diff --check` clean. Docs: `DECISIONS.md` 18 (Rider A
         rationale + Rider B boundary), `TH3_FORMAT.md`, `PLAYER_TIMING.md`,
         `EXPORT_MATRIX.md`, `UI_SPEC.md`, module/test docs.
+
+- [x] **Authored 0x06 PCM kit synthesis: channel 2 sample instruments** —
+  supersedes Rider B; imported 0x06 stays byte-verbatim and
+  `th3::export(Th3V06)` remains refused.
+  - **Core (`core/src/engine.rs`):** new `authored_v06_kit` / `V06Kit` /
+    `V06KitEntry`: channel-2 sample instruments resolve through `Song.samples`
+    in first-use order (keyed by instrument, max 128) via
+    `resolved_sample_data` at the 0x06 PCM rate (5000 Hz) / 0..=21 range
+    (`source: None` data verbatim, truncated to `MAX_SAMPLE_LEN`). Directory
+    `(offset, length, loop_start)` is byte-addressed/contiguous exactly like
+    the 0x04 exporter/importer and 0x06 player (`sampleBase2 = sampleDataPtr +
+    offset`; no 128-byte alignment/padding); `loop_start` is carried but
+    `V06Playback` has no PCM loop wrap yet, so playback is one-shot like
+    imported kits. Synthesized channel-2 records carry the kit index with bit 7
+    clear for samples, `WAVETABLE_MARKER | index` for wavetables; mixed songs
+    work, patterns share one entry per instrument, missing samples keep the
+    clamped wavetable fallback. `Engine::new` uses kit-ordered samples for an
+    authored 0x06 song only; the imported path resolves `song.samples` in file
+    order unchanged.
+  - **UI:** speed-bar 0x06 hover now describes synthesized PCM kits and
+    imported-verbatim samples; no playback refusal. Instrument audition and
+    song Play now both resolve the same `Song.samples` bytes.
+  - **Tests-first:** `fx06_authored.rs` grew to 12 tests: kit quantization /
+    contiguous directory / loop start, sample vs wavetable `ins` bytes + shared
+    kit entries across patterns, authored render == equivalent imported render,
+    differs from old marker fallback, one-shot loop gap pin, mixed
+    sample+wavetable rows, missing-sample fallback, `.olt` sample round-trip;
+    `fx06_engine` / `fx06_duration` / `fx06_row_timing` untouched and green.
+  - **Docs:** `DECISIONS.md` 18 Rider B superseded by kit synthesis,
+    `TH3_FORMAT.md` 0x06 note, `UI_SPEC.md` audition-vs-play note,
+    `EXPORT_MATRIX.md`, `PLAYER_TIMING.md`, `activeContext.md`.
 
 ## In progress
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
