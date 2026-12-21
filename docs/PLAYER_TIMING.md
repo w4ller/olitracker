@@ -180,12 +180,18 @@ priced directly: full **301**, volume-only **159**, delta **142** per channel.
 0x04 has two MainLoops because channel 2 can either stream a PCM sample or play
 a wavetable, and both are calibrated to the same tick:
 
-- `oliv3_MainLoop` (channel 2 = **PCM**): **200** cycles. Channels 0/1 are the
-  same 46/50 as 0x03; the channel-2 block is 91 cycles (phase split across
-  `phase2lo`/`phase2hi`, a `CMPD sampleLen` / `BLO` bounds check, then
-  `LDX sampleBase / LEAX D,X / LDA ,X` and the volume lookup). 46 + 50 + 91 = 187,
-  + tail 13 = 200. A second loop-back path of 248 exists when the sample index is
-  out of range (`BLO` not taken, far side); the steady-state tick is the min, 200.
+- `oliv3_MainLoop` (channel 2 = **PCM**): **200** cycles steady-state (in
+  range). Channels 0/1 are the same 46/50 as 0x03; the channel-2 block is 91
+  cycles (phase split across `phase2lo`/`phase2hi`, a `CMPD sampleLen` / `BLO`
+  bounds check, then `LDX sampleBase / LEAX D,X / LDA ,X` and the volume
+  lookup). 46 + 50 + 91 = 187, + tail 13 = 200. When the sample index is out of
+  range (`BLO` not taken), the silence path is **204** cycles, not 200: the
+  extended `JMP oliv3_ch2Silence` adds 4 cycles before the 17-cycle padded
+  silence (`CLRA` + 6×`NOP` + `BRA`). This inherited asymmetry is recorded in
+  decision 22. The 248-cycle alternate reported by `tools/cycle6809.py --loop`
+  is a static-walker artifact: the walker does not follow `JMP` and instead falls
+  through to `oliv3_ch2Wrap`, pricing the wrap path; the real silence path is
+  204 cycles. The steady-state tick is the min, 200.
 - `oliv3_MainLoopWave` (channel 2 = **wavetable**): **200** cycles. After channel
   1 the loop inserts a **40-cycle NOP pad** (`MUL 11 + MUL 11 + 9xNOP 18`) so the
   wave channel-2 block (51) plus the pad (40) equals 91 - exactly the PCM block.

@@ -357,3 +357,30 @@ byte-identical.
     and cross-validation references with DAC-equality tests. DAC/RC output-stage 
     modelling stays in THOMSON_DAC.md; DCmoto capture remains the ground-truth 
     validator. Roll-out: spike 0x05 → fx06 → 0x03/0x04, both paths green at every step.
+
+## fx06 MainLoop timing
+
+22. **The fx06 `MainLoop` channel-2 out-of-range path is 4 cycles slower, and
+    that is kept as-is.** The micro-spike clock arbitration is closed: the Rust
+    emulator matches MAME 0.289 cycle-for-cycle (Δ = 0, rows 0–63, both
+    `spike_6809_main_pcm_loop_fx06.bin` and
+    `spike_6809_main_pcm_loop_fx06_synth.bin` fixtures), and the hand cycle
+    count confirms `oliv3_MainLoop` is **200 cycles in range** and **204 cycles
+    out of range**. The +4 is the extended `JMP oliv3_ch2Silence` (4 cycles) that
+    precedes the 17-cycle `CLRA` + 6×`NOP` + `BRA` padded silence; the nearby
+    "both paths ... 17 cycles" comment omits that `JMP`. The asymmetry is
+    **inherited from our 0x04 player lineage** (`olitracker3v_asm/main_pcm_loop.asm`,
+    present since commit `d83a462`); presence in any historical Olivetti/Thomson
+    ROM player is **NOT verified** — no external source was available. **Decision:
+    keep the experimental 0x06 player exactly as-is, asymmetry included.** Any
+    timing fix belongs to a future versioned player, not to this one. The
+    consequence is that emulated playback of 0x06 songs runs slower than the
+    pinned 122.302 BPM model spec by design of the player code; that lower BPM
+    is expected behaviour and must never be treated as a test regression.
+    `docs/PLAYER_TIMING.md` §6 previously reported a 248-cycle alternate path
+    from `tools/cycle6809.py`; that number is a static-walker artifact (the
+    walker does not follow `JMP` and prices the wrap path instead of the
+    silence path), and the real silence path is 204 cycles. The §6 text has
+    been corrected accordingly; no other docs/memory-bank reference carried the
+    248 figure. The MAME trace harness is `tools/mame/test.lua`, documented in
+    `tools/mame/README.md`.
