@@ -23,10 +23,14 @@
 //! channel while the player outputs silence), the emulator result is the one
 //! tests assert and callers should preserve.
 //!
+//! The canonical players come from [`crate::player_catalog`], whose images are
+//! pinned at compile time from the committed fixture files.
+//!
 //! ```no_run
 //! use olitracker_core::mc6809_player::Player;
-//! # fn demo(song: &olitracker_core::song::Song, player_image: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
-//! let player = Player::from_image(player_image)?;
+//! use olitracker_core::player_catalog::PLAYER_FX06;
+//! # fn demo(song: &olitracker_core::song::Song) -> Result<(), Box<dyn std::error::Error>> {
+//! let player = Player::from_spec(&PLAYER_FX06)?;
 //! let samples = player.render_song(song, 44_100, 44_100)?;
 //! # let _ = samples;
 //! # Ok(())
@@ -37,7 +41,8 @@ use std::fmt;
 
 use crate::engine::dac_to_sample;
 use crate::fx;
-use crate::mc6809::{Cpu, BANK_READ_FAKE, CC_F, CC_I, DAC_DATA};
+use crate::mc6809::{Cpu, BANK_READ_FAKE, CC_F, CC_I};
+use crate::player_catalog::{Mc6809PlayerSpec, PLAYER_FX06};
 use crate::song::{Song, Target};
 
 /// Where the player image's first code byte is loaded.
@@ -54,8 +59,6 @@ pub const MAX_SONG_BYTES: usize = (RAM_END - SONG_BASE) as usize;
 pub const CPU_HZ: u64 = 1_000_000;
 /// Player code length (`$2100..$30FF`).
 const CODE_BYTES: usize = SONG_IMAGE_OFFSET;
-/// Stack seed before the player's own `LDS #$29E2`.
-const STACK_INIT: u16 = 0x5FFF;
 /// Banked-RAM page where `BuildFineTable` writes `$8000..$97FF`.
 pub const FINE_PAGE: u8 = 6;
 /// Fine table bytes: 96 notes * 32 steps * 2 bytes.
@@ -178,41 +181,50 @@ impl fmt::Debug for Capture {
 /// A 6809 0x06 player binary, ready to boot for offline rendering.
 #[derive(Clone, Debug)]
 pub struct Player {
+    spec: &'static Mc6809PlayerSpec,
     code: Vec<u8>,
 }
 
 impl Player {
-    /// Extract the 4096-byte player code from an image.
+    /// Load the canonical player from a pinned [`Mc6809PlayerSpec`].
+    ///
+    /// The spec's image is embedded in the catalog; its first
+    /// `spec.song_image_offset` bytes are copied as the player code.
+    pub fn from_spec(spec: &'static Mc6809PlayerSpec) -> Result<Self, PlayerError> {
+        Self::with_code(spec, spec.image)
+    }
+
+    /// Extract the 4096-byte player code from an arbitrary image.
     ///
     /// The image may be a full fixture with a song embedded at `$3100` or just
     /// the raw 4096-byte code region; anything after the code is ignored.
+    /// Kept for tests and the offline `render_6809` example, which accepts a
+    /// caller-supplied image; catalog-driven code should use
+    /// [`Player::from_spec`].
     pub fn from_image(image: &[u8]) -> Result<Self, PlayerError> {
-        if image.len() < CODE_BYTES {
+        Self::with_code(&PLAYER_FX06, image)
+    }
+
+    fn with_code(
+        spec: &'static Mc6809PlayerSpec,
+        image: &[u8],
+    ) -> Result<Self, PlayerError> {
+        if image.len() < spec.song_image_offset {
             return Err(PlayerError::ImageTooShort { got: image.len() });
         }
         Ok(Player {
-            code: image[..CODE_BYTES].to_vec(),
+            spec,
+            code: image[..spec.song_image_offset].to_vec(),
         })
     }
 
     /// Validate raw 0x06 song bytes: non-empty, in range, `TH3`, variant `0x06`.
     pub fn validate_song(raw: &[u8]) -> Result<(), PlayerError> {
-        if raw.is_empty() {
-            return Err(PlayerError::SongEmpty);
-        }
-        if raw.len() > MAX_SONG_BYTES {
-            return Err(PlayerError::SongTooLarge {
-                got: raw.len(),
-                max: MAX_SONG_BYTES,
-            });
-        }
-        if raw.len() < 4 || &raw[..3] != b"TH3" {
-            return Err(PlayerError::NotTh3);
-        }
-        if raw[3] != 0x06 {
-            return Err(PlayerError::UnsupportedVariant(raw[3]));
-        }
-        Ok(())
+        validate_song_bytes(raw, MAX_SONG_BYTES, PLAYER_FX06.variant)
+    }
+
+    fn validate_song_for(&self, raw: &[u8]) -> Result<(), PlayerError> {
+        validate_song_bytes(raw, self.spec.song_max, self.spec.variant)
     }
 
     /// Boot a fresh CPU and run the documented reset path until its first
@@ -229,10 +241,11 @@ impl Player {
         // the $A7E7 write gate open. The player's BankSetup reads the live page
         // and restores it; no player variable is pre-seeded.
         cpu.enable_banked_ram(0, true, BANK_READ_FAKE);
-        cpu.load(IMAGE_BASE, &self.code);
-        cpu.load(SONG_BASE, raw);
-        cpu.pc = IMAGE_BASE;
-        cpu.s = STACK_INIT;
+        let song_base = self.spec.image_base + self.spec.song_image_offset as u16;
+        cpu.load(self.spec.image_base, &self.code);
+        cpu.load(song_base, raw);
+        cpu.pc = self.spec.entry;
+        cpu.s = self.spec.stack_init;
         cpu.cc = CC_I | CC_F;
         let boot_start = cpu.cycles;
         loop {
@@ -246,7 +259,7 @@ impl Player {
                 pc,
                 message: e.to_string(),
             })?;
-            if cpu.writes().iter().any(|w| w.addr == DAC_DATA) {
+            if cpu.writes().iter().any(|w| w.addr == self.spec.dac_addr) {
                 return Ok(cpu);
             }
         }
@@ -259,7 +272,7 @@ impl Player {
     /// cycle `0` (the first playback write, row 0) and contains every later
     /// `$A7CD` write up to roughly `cycles` later.
     pub fn capture(&self, raw: &[u8], cycles: u64) -> Result<Capture, PlayerError> {
-        Self::validate_song(raw)?;
+        self.validate_song_for(raw)?;
         let mut cpu = self.boot(raw)?;
         let start_cycles = cpu.cycles;
         let mut origin: Option<u64> = None;
@@ -285,7 +298,7 @@ impl Player {
             steps += 1;
 
             for w in cpu.writes() {
-                if w.addr == DAC_DATA {
+                if w.addr == self.spec.dac_addr {
                     let origin_cycle = *origin.get_or_insert(w.cycle);
                     dac.push(DacWrite {
                         cycle: w.cycle - origin_cycle,
@@ -318,7 +331,7 @@ impl Player {
         out_rate: u32,
         frames: usize,
     ) -> Result<Vec<f32>, PlayerError> {
-        Self::validate_song(raw)?;
+        self.validate_song_for(raw)?;
         if out_rate == 0 {
             return Err(PlayerError::InvalidSampleRate(out_rate));
         }
@@ -348,6 +361,25 @@ impl Player {
         let raw = song.v06_raw.as_deref().ok_or(PlayerError::MissingRawSong)?;
         self.render_raw(raw, out_rate, frames)
     }
+}
+
+fn validate_song_bytes(raw: &[u8], max: usize, variant: u8) -> Result<(), PlayerError> {
+    if raw.is_empty() {
+        return Err(PlayerError::SongEmpty);
+    }
+    if raw.len() > max {
+        return Err(PlayerError::SongTooLarge {
+            got: raw.len(),
+            max,
+        });
+    }
+    if raw.len() < 4 || &raw[..3] != b"TH3" {
+        return Err(PlayerError::NotTh3);
+    }
+    if raw[3] != variant {
+        return Err(PlayerError::UnsupportedVariant(raw[3]));
+    }
+    Ok(())
 }
 
 /// CPU cycles needed to cover all `frames` output frame times at `out_rate`.

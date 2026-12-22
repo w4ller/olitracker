@@ -5,6 +5,7 @@
 //! - [`volume`]: 16x22 volume attenuation table (bit-identical to `thomsonCommon.cpp`)
 //! - [`engine`]: 6-bit DAC synthesis engine (mirrors the 6809 players)
 //! - [`mc6809_player`]: standalone offline renderer running the real 0x06 6809 player
+//! - [`player_catalog`]: compile-time pinned 6809 player images and their memory layout
 //! - [`fx`]: TH3 0x06 record decode and per-tick FX (experimental, imported or authored)
 //! - [`metronome`]: ideal row clock (musical tempo) on the CPU-cycle timebase
 //! - [`preview`]: polyphonic keyboard-audition voices on the same DAC budget
@@ -22,6 +23,7 @@ pub mod import_th3;
 pub mod mc6809;
 pub mod mc6809_player;
 pub mod metronome;
+pub mod player_catalog;
 pub mod preview;
 pub mod sample_edit;
 pub mod save;
