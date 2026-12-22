@@ -1,0 +1,431 @@
+//! Standalone offline renderer for TH3 0x06 songs.
+//!
+//! [`Player`] runs the real 6809 0x06 player binary (`main_pcm_loop_fx06.asm`
+//! assembled without an embedded song) on the std-only [`crate::mc6809`] core.
+//! [`Player::render_song`] takes the raw 0x06 container bytes from
+//! [`Song::v06_raw`] (populated by the importer for variant 0x06 only). The
+//! player code is copied from the first 4096 bytes of the supplied image
+//! (`$2100..$30FF`); the song bytes are placed at `$3100`.
+//!
+//! The renderer is deliberately **offline and standalone**: it does not touch
+//! [`crate::engine`] playback, preview, or export paths, and every call boots a
+//! fresh CPU from the player's documented reset entry, so output is
+//! deterministic. Boot runs the reset path only until the player's first
+//! `$A7CD` write (the `oliv3_InitDAC` `$3F` initialisation); no PC breakpoint or
+//! state poke is used. Cycle timestamps in [`DacWrite`] are relative to the
+//! first playback `$A7CD` write after that boot write (which is cycle `0`), so
+//! boot time cannot shift them. [`Player::render_raw`] resamples the captured
+//! writes onto the requested host rate with [`crate::engine::dac_to_sample`].
+//!
+//! The captured values are the real player's output and therefore authoritative:
+//! where they disagree with [`crate::engine`] (currently a constant `+11` on the
+//! fx fixture's first rows, because the Engine starts channel 2 as a live PCM
+//! channel while the player outputs silence), the emulator result is the one
+//! tests assert and callers should preserve.
+//!
+//! ```no_run
+//! use olitracker_core::mc6809_player::Player;
+//! # fn demo(song: &olitracker_core::song::Song, player_image: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+//! let player = Player::from_image(player_image)?;
+//! let samples = player.render_song(song, 44_100, 44_100)?;
+//! # let _ = samples;
+//! # Ok(())
+//! # }
+//! ```
+
+use std::fmt;
+
+use crate::engine::dac_to_sample;
+use crate::fx;
+use crate::mc6809::{Cpu, BANK_READ_FAKE, CC_F, CC_I, DAC_DATA};
+use crate::song::{Song, Target};
+
+/// Where the player image's first code byte is loaded.
+pub const IMAGE_BASE: u16 = 0x2100;
+/// Offset of the embedded/song payload in the real player image (`$3100 - $2100`).
+pub const SONG_IMAGE_OFFSET: usize = 0x1000;
+/// Where the raw 0x06 song bytes are copied for playback.
+pub const SONG_BASE: u16 = 0x3100;
+/// First address past flat RAM used by the player (`$6000`).
+const RAM_END: u16 = 0x6000;
+/// Maximum raw 0x06 payload that fits between `$3100` and `$5FFF`.
+pub const MAX_SONG_BYTES: usize = (RAM_END - SONG_BASE) as usize;
+/// CPU clock: one 6809 cycle is one microsecond.
+pub const CPU_HZ: u64 = 1_000_000;
+/// Player code length (`$2100..$30FF`).
+const CODE_BYTES: usize = SONG_IMAGE_OFFSET;
+/// Stack seed before the player's own `LDS #$29E2`.
+const STACK_INIT: u16 = 0x5FFF;
+/// Banked-RAM page where `BuildFineTable` writes `$8000..$97FF`.
+pub const FINE_PAGE: u8 = 6;
+/// Fine table bytes: 96 notes * 32 steps * 2 bytes.
+pub const FINE_TABLE_BYTES: usize = fx::FINE_ENTRIES * 2;
+/// Boot limit for the documented reset path to perform its first `$A7CD`
+/// write (`oliv3_InitDAC` in `main_pcm_loop_fx06.asm`).
+const BOOT_CYCLE_LIMIT: u64 = 2_000_000;
+/// Limit to see the first playback DAC write after the `InitDAC` boot write.
+/// The setup between them (`BuildFineTable`, first `NextRow`, ...) takes
+/// roughly 185k cycles on the committed 0x06 player image.
+const FIRST_WRITE_CYCLE_LIMIT: u64 = 1_000_000;
+
+/// Why the standalone player refused to render or failed during emulation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlayerError {
+    /// The player image is shorter than the 4096-byte code region.
+    ImageTooShort { got: usize },
+    /// A raw 0x06 payload is required but empty.
+    SongEmpty,
+    /// The payload does not fit in `$3100..$5FFF`.
+    SongTooLarge { got: usize, max: usize },
+    /// The payload does not start with the `TH3` signature.
+    NotTh3,
+    /// The payload is a TH3 variant other than `0x06`.
+    UnsupportedVariant(u8),
+    /// `render_song` was called with a non-`Th3V06` target.
+    UnsupportedTarget(Target),
+    /// The song targets 0x06 but has no imported raw payload.
+    MissingRawSong,
+    /// Sample rate must be non-zero.
+    InvalidSampleRate(u32),
+    /// The reset path never performed its first `$A7CD` write.
+    BootTimeout { cycles: u64 },
+    /// The player never wrote `$A7CD` after its reset-path boot write.
+    FirstWriteTimeout { cycles: u64 },
+    /// The 6809 core trapped.
+    Trap { pc: u16, message: String },
+    /// No DAC write was captured (defensive; normally a timeout fires first).
+    NoDacWrites,
+}
+
+impl fmt::Display for PlayerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlayerError::ImageTooShort { got } => write!(
+                f,
+                "player image is {got} bytes; need at least {CODE_BYTES} bytes of 0x06 player code"
+            ),
+            PlayerError::SongEmpty => write!(f, "0x06 song payload is empty"),
+            PlayerError::SongTooLarge { got, max } => write!(
+                f,
+                "0x06 song payload is {got} bytes; maximum is {max} ($3100..$5FFF)"
+            ),
+            PlayerError::NotTh3 => write!(f, "song does not start with the TH3 signature"),
+            PlayerError::UnsupportedVariant(v) => {
+                write!(f, "TH3 variant 0x{v:02X} is not 0x06")
+            }
+            PlayerError::UnsupportedTarget(t) => {
+                write!(f, "song target is {t:?}, not Th3V06")
+            }
+            PlayerError::MissingRawSong => write!(
+                f,
+                "song has no raw 0x06 payload (import the 0x06 .bin in memory first)"
+            ),
+            PlayerError::InvalidSampleRate(rate) => {
+                write!(f, "sample rate must be non-zero (got {rate})")
+            }
+            PlayerError::BootTimeout { cycles } => write!(
+                f,
+                "6809 player's reset path did not write $A7CD within {cycles} cycles"
+            ),
+            PlayerError::FirstWriteTimeout { cycles } => write!(
+                f,
+                "6809 player did not write $A7CD within {cycles} cycles after its boot write"
+            ),
+            PlayerError::Trap { pc, message } => {
+                write!(f, "6809 trap at ${pc:04X}: {message}")
+            }
+            PlayerError::NoDacWrites => write!(f, "no DAC write was captured"),
+        }
+    }
+}
+
+impl std::error::Error for PlayerError {}
+
+/// One captured `$A7CD` write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DacWrite {
+    /// CPU cycles relative to the first playback DAC write (after boot).
+    pub cycle: u64,
+    /// Raw DAC byte as written by the player (6-bit value `0..=63`).
+    pub value: u8,
+    /// Program counter of the instruction that performed the write.
+    pub pc: u16,
+}
+
+/// Result of booting the player and running it for a number of cycles.
+#[derive(Clone)]
+pub struct Capture {
+    /// CPU state at the end of the capture.
+    pub cpu: Cpu,
+    /// Playback DAC writes, timestamped relative to the first one.
+    pub dac: Vec<DacWrite>,
+    /// CPU cycles executed from the first playback DAC write to the end.
+    pub cycles: u64,
+    /// 6809 instructions executed by the capture loop after boot.
+    pub steps: u64,
+}
+
+impl fmt::Debug for Capture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Capture")
+            .field("dac", &self.dac)
+            .field("cycles", &self.cycles)
+            .field("steps", &self.steps)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A 6809 0x06 player binary, ready to boot for offline rendering.
+#[derive(Clone, Debug)]
+pub struct Player {
+    code: Vec<u8>,
+}
+
+impl Player {
+    /// Extract the 4096-byte player code from an image.
+    ///
+    /// The image may be a full fixture with a song embedded at `$3100` or just
+    /// the raw 4096-byte code region; anything after the code is ignored.
+    pub fn from_image(image: &[u8]) -> Result<Self, PlayerError> {
+        if image.len() < CODE_BYTES {
+            return Err(PlayerError::ImageTooShort { got: image.len() });
+        }
+        Ok(Player {
+            code: image[..CODE_BYTES].to_vec(),
+        })
+    }
+
+    /// Validate raw 0x06 song bytes: non-empty, in range, `TH3`, variant `0x06`.
+    pub fn validate_song(raw: &[u8]) -> Result<(), PlayerError> {
+        if raw.is_empty() {
+            return Err(PlayerError::SongEmpty);
+        }
+        if raw.len() > MAX_SONG_BYTES {
+            return Err(PlayerError::SongTooLarge {
+                got: raw.len(),
+                max: MAX_SONG_BYTES,
+            });
+        }
+        if raw.len() < 4 || &raw[..3] != b"TH3" {
+            return Err(PlayerError::NotTh3);
+        }
+        if raw[3] != 0x06 {
+            return Err(PlayerError::UnsupportedVariant(raw[3]));
+        }
+        Ok(())
+    }
+
+    /// Boot a fresh CPU and run the documented reset path until its first
+    /// `$A7CD` write.
+    ///
+    /// The 0x06 player's reset routine `oliv3_InitDAC` performs exactly one
+    /// DAC write (`$3F`) before parsing the song and building its tables. That
+    /// write is consumed as part of boot; [`Player::capture`] starts after it,
+    /// so the next `$A7CD` write is row 0. This uses only the player's natural
+    /// reset flow (no PC/symbol breakpoint and no state poke).
+    fn boot(&self, raw: &[u8]) -> Result<Cpu, PlayerError> {
+        let mut cpu = Cpu::new();
+        // Cold-boot hardware state: page 0 mapped in the $6000-$9FFF window and
+        // the $A7E7 write gate open. The player's BankSetup reads the live page
+        // and restores it; no player variable is pre-seeded.
+        cpu.enable_banked_ram(0, true, BANK_READ_FAKE);
+        cpu.load(IMAGE_BASE, &self.code);
+        cpu.load(SONG_BASE, raw);
+        cpu.pc = IMAGE_BASE;
+        cpu.s = STACK_INIT;
+        cpu.cc = CC_I | CC_F;
+        let boot_start = cpu.cycles;
+        loop {
+            if cpu.cycles.saturating_sub(boot_start) > BOOT_CYCLE_LIMIT {
+                return Err(PlayerError::BootTimeout {
+                    cycles: BOOT_CYCLE_LIMIT,
+                });
+            }
+            let pc = cpu.pc;
+            cpu.try_step().map_err(|e| PlayerError::Trap {
+                pc,
+                message: e.to_string(),
+            })?;
+            if cpu.writes().iter().any(|w| w.addr == DAC_DATA) {
+                return Ok(cpu);
+            }
+        }
+    }
+
+    /// Emulate the player for `cycles` after the first playback DAC write.
+    ///
+    /// Boot consumes the reset path up to and including `oliv3_InitDAC`'s `$3F`
+    /// write; that write is ignored. The returned [`Capture::dac`] starts at
+    /// cycle `0` (the first playback write, row 0) and contains every later
+    /// `$A7CD` write up to roughly `cycles` later.
+    pub fn capture(&self, raw: &[u8], cycles: u64) -> Result<Capture, PlayerError> {
+        Self::validate_song(raw)?;
+        let mut cpu = self.boot(raw)?;
+        let start_cycles = cpu.cycles;
+        let mut origin: Option<u64> = None;
+        let mut dac: Vec<DacWrite> = Vec::new();
+        let mut steps = 0u64;
+
+        loop {
+            if let Some(origin) = origin {
+                if cpu.cycles >= origin.saturating_add(cycles) {
+                    break;
+                }
+            } else if cpu.cycles.saturating_sub(start_cycles) > FIRST_WRITE_CYCLE_LIMIT {
+                return Err(PlayerError::FirstWriteTimeout {
+                    cycles: FIRST_WRITE_CYCLE_LIMIT,
+                });
+            }
+
+            let pc = cpu.pc;
+            cpu.try_step().map_err(|e| PlayerError::Trap {
+                pc,
+                message: e.to_string(),
+            })?;
+            steps += 1;
+
+            for w in cpu.writes() {
+                if w.addr == DAC_DATA {
+                    let origin_cycle = *origin.get_or_insert(w.cycle);
+                    dac.push(DacWrite {
+                        cycle: w.cycle - origin_cycle,
+                        value: w.value,
+                        pc: w.pc,
+                    });
+                }
+            }
+        }
+
+        let origin = origin.ok_or(PlayerError::NoDacWrites)?;
+        Ok(Capture {
+            cycles: cpu.cycles.saturating_sub(origin),
+            steps,
+            cpu,
+            dac,
+        })
+    }
+
+    /// Render raw 0x06 bytes to `frames` mono samples at `out_rate`.
+    ///
+    /// Each output frame time is `floor(frame * 1_000_000 / out_rate)` CPU
+    /// cycles after the first captured write; the most recent DAC write is
+    /// held and mapped with [`crate::engine::dac_to_sample`]. Output is
+    /// deterministic: every call boots a fresh CPU from the same immutable
+    /// player code.
+    pub fn render_raw(
+        &self,
+        raw: &[u8],
+        out_rate: u32,
+        frames: usize,
+    ) -> Result<Vec<f32>, PlayerError> {
+        Self::validate_song(raw)?;
+        if out_rate == 0 {
+            return Err(PlayerError::InvalidSampleRate(out_rate));
+        }
+        if frames == 0 {
+            return Ok(Vec::new());
+        }
+        let cycles = cycles_for_frames(out_rate, frames)?;
+        let capture = self.capture(raw, cycles)?;
+        let held = resample_dac(&capture.dac, out_rate, frames)?;
+        Ok(held.into_iter().map(dac_to_sample).collect())
+    }
+
+    /// Render a [`Song`] that carries an imported raw 0x06 payload.
+    ///
+    /// Returns [`PlayerError::MissingRawSong`] when
+    /// [`Song::v06_raw`] is absent (hand-authored songs, other targets, or a
+    /// song reloaded from `.olt`, which does not persist the raw bytes).
+    pub fn render_song(
+        &self,
+        song: &Song,
+        out_rate: u32,
+        frames: usize,
+    ) -> Result<Vec<f32>, PlayerError> {
+        if song.target != Target::Th3V06 {
+            return Err(PlayerError::UnsupportedTarget(song.target));
+        }
+        let raw = song.v06_raw.as_deref().ok_or(PlayerError::MissingRawSong)?;
+        self.render_raw(raw, out_rate, frames)
+    }
+}
+
+/// CPU cycles needed to cover all `frames` output frame times at `out_rate`.
+pub fn cycles_for_frames(out_rate: u32, frames: usize) -> Result<u64, PlayerError> {
+    if out_rate == 0 {
+        return Err(PlayerError::InvalidSampleRate(out_rate));
+    }
+    if frames == 0 {
+        return Ok(0);
+    }
+    Ok(frame_cycle(frames - 1, out_rate))
+}
+
+/// Zero-order hold `events` onto `frames` output frames at `out_rate`.
+///
+/// Returns the raw held DAC values; callers map them with
+/// [`crate::engine::dac_to_sample`]. An empty event list holds DAC `0`.
+pub fn resample_dac(
+    events: &[DacWrite],
+    out_rate: u32,
+    frames: usize,
+) -> Result<Vec<u8>, PlayerError> {
+    if out_rate == 0 {
+        return Err(PlayerError::InvalidSampleRate(out_rate));
+    }
+    let mut out = Vec::with_capacity(frames);
+    let mut held: u8 = 0;
+    let mut next = 0usize;
+    for frame in 0..frames {
+        let t = frame_cycle(frame, out_rate);
+        while next < events.len() && events[next].cycle <= t {
+            held = events[next].value & 0x3F;
+            next += 1;
+        }
+        out.push(held);
+    }
+    Ok(out)
+}
+
+/// CPU cycle time of output frame `frame`, rounded down.
+fn frame_cycle(frame: usize, out_rate: u32) -> u64 {
+    ((frame as u128) * CPU_HZ as u128 / out_rate as u128) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_cycle_matches_floor_timebase() {
+        assert_eq!(frame_cycle(0, 44_100), 0);
+        assert_eq!(frame_cycle(1, 44_100), 22);
+        assert_eq!(frame_cycle(44_100, 44_100), 1_000_000);
+        assert_eq!(frame_cycle(5_000, 5_000), 1_000_000);
+    }
+
+    #[test]
+    fn resample_holds_events_until_the_next_write() {
+        let events = [
+            DacWrite {
+                cycle: 0,
+                value: 10,
+                pc: 0,
+            },
+            DacWrite {
+                cycle: 100,
+                value: 20,
+                pc: 0,
+            },
+        ];
+        // 1000 Hz => one frame every 1000 cycles, so the write at 100 is
+        // already held at frame 1.
+        let held = resample_dac(&events, 1_000, 4).unwrap();
+        assert_eq!(held, vec![10, 20, 20, 20]);
+        assert_eq!(
+            resample_dac(&events, 0, 4),
+            Err(PlayerError::InvalidSampleRate(0))
+        );
+        assert_eq!(resample_dac(&events, 1_000, 0).unwrap(), Vec::<u8>::new());
+    }
+}

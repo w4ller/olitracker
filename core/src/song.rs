@@ -1,5 +1,7 @@
 //! Core song data model.
 
+use std::sync::Arc;
+
 /// Maximum PCM sample length accepted by the Thomson players.
 pub const MAX_SAMPLE_LEN: usize = 0xFFFF;
 /// Wavetable length in bytes.
@@ -632,6 +634,15 @@ pub struct Song {
     /// for a hand-authored 0x06 song (the engine synthesizes canonical assets
     /// instead, keeping an imported file's tables verbatim when present).
     pub th3_v06: Option<Th3V06Assets>,
+    /// Exact TH3 0x06 container bytes for an imported file, used by the offline
+    /// 6809 renderer ([`crate::mc6809_player::Player::render_song`]).
+    ///
+    /// Populated by [`crate::import_th3::import`] and
+    /// [`crate::import_th3::import_file`] for variant 0x06 only; `None` for
+    /// every other target and for hand-authored 0x06 songs. This is **in-memory
+    /// only** for `.olt` v1: the project saver drops it, so a reloaded project
+    /// has `None` until the `.bin` is imported again.
+    pub v06_raw: Option<Arc<[u8]>>,
 }
 
 impl Song {
@@ -659,6 +670,7 @@ impl Song {
             patterns: vec![vec![Pattern::new(64)], vec![Pattern::new(64)], vec![Pattern::new(64)]],
             orders: vec![[0, 0, 0]],
             th3_v06: None,
+            v06_raw: None,
         }
     }
 

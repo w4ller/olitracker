@@ -52,6 +52,7 @@ fn pcm_song(sample: Sample) -> Song {
         patterns: vec![vec![p0], vec![p1], vec![p2]],
         orders: vec![[0, 0, 0]],
         th3_v06: None,
+        v06_raw: None,
     }
 }
 

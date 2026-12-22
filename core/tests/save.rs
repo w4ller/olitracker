@@ -85,6 +85,7 @@ fn rich_song() -> Song {
         patterns: vec![vec![p0], vec![p1], vec![p2]],
         orders: vec![[0, 0, 0]],
         th3_v06: None,
+        v06_raw: None,
     }
 }
 
@@ -279,6 +280,7 @@ fn instrument_and_cell_bytes_are_hex_and_round_trip() {
         patterns: vec![vec![p0], vec![Pattern::new(1)], vec![Pattern::new(1)]],
         orders: vec![[0, 0, 0]],
         th3_v06: None,
+        v06_raw: None,
     };
     let text = save_to_string(&song);
     assert!(text.contains("volume 0A"), "instrument volume must be hex:\n{text}");
@@ -317,6 +319,7 @@ fn order_values_and_pattern_indices_are_hex_and_round_trip() {
         patterns: vec![ch0, vec![Pattern::new(1)], vec![Pattern::new(1)]],
         orders: vec![[10, 0, 0]],
         th3_v06: None,
+        v06_raw: None,
     };
     let text = save_to_string(&song);
     assert!(text.contains("[pattern 0 A]"), "pattern index must be hex:\n{text}");
@@ -363,6 +366,7 @@ fn instrument_source_indices_are_hex_and_round_trip() {
         patterns: vec![vec![Pattern::new(1)], vec![Pattern::new(1)], vec![Pattern::new(1)]],
         orders: vec![[0, 0, 0]],
         th3_v06: None,
+        v06_raw: None,
     };
     let text = save_to_string(&song);
     assert!(text.contains("source wavetable B"), "wavetable index must be hex:\n{text}");
@@ -406,6 +410,7 @@ fn demo_song(target: Target, tempo_mode: TempoMode) -> Song {
         patterns: vec![vec![p0], vec![p1], vec![p2]],
         orders: vec![[0, 0, 0]],
         th3_v06: None,
+        v06_raw: None,
     }
 }
 
@@ -458,6 +463,7 @@ fn pcm_song(tempo_mode: TempoMode) -> Song {
         patterns: vec![vec![p0], vec![p1], vec![p2]],
         orders: vec![[0, 0, 0]],
         th3_v06: None,
+        v06_raw: None,
     }
 }
 

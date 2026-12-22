@@ -300,6 +300,7 @@ fn base_song(
         patterns,
         orders,
         th3_v06: None,
+        v06_raw: None,
     }
 }
 

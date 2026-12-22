@@ -1203,6 +1203,10 @@ impl Parser {
             patterns,
             orders,
             th3_v06,
+            // In-memory only for .olt v1: the raw 0x06 container bytes are not
+            // serialized, so a reloaded project has no renderer payload until
+            // the original .bin is imported again.
+            v06_raw: None,
         })
     }
 }
