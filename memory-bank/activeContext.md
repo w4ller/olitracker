@@ -1318,3 +1318,14 @@ byte for byte; `git am` also works once the user's work-in-progress is committed
 - **Docs:** `DECISIONS.md` 18 (Rider A rationale + kit synthesis superseding
   Rider B), `TH3_FORMAT.md`, `PLAYER_TIMING.md`, `EXPORT_MATRIX.md`,
   `UI_SPEC.md`. Export refusal (`th3.rs:45`) left in place and reworded.
+
+## Offline 0x06 renderer v1 (done)
+
+Renderer v1 closed in four commits (`5d8a730`, `ee53915`, `f8afd22`, `42a4222`);
+rendering is 100x-class (offline). No interleaved emulation or real-time preview
+exists.
+
+Next pending: this docs commit; the asm-sibling checkout cleanup that keeps
+failing `songs_conformance`; re-title the row-model residual as fast-path
+cross-validation (Decision 21); the golden-output snapshot test for the
+`Engine`.

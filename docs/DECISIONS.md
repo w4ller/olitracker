@@ -357,6 +357,11 @@ byte-identical.
     and cross-validation references with DAC-equality tests. DAC/RC output-stage 
     modelling stays in THOMSON_DAC.md; DCmoto capture remains the ground-truth 
     validator. Roll-out: spike 0x05 → fx06 → 0x03/0x04, both paths green at every step.
+    The 0x06 offline renderer (`mc6809_player` + `Player::from_spec` +
+    `Mc6809PlayerSpec` catalog) has landed as its first step. The earlier
+    display number "122.654 cycles/row" from the measured Engine model is
+    withdrawn as a hardware figure — it was the synth-average of the model,
+    not a measured fx property.
 
 ## fx06 MainLoop timing
 
@@ -384,3 +389,13 @@ byte-identical.
     been corrected accordingly; no other docs/memory-bank reference carried the
     248 figure. The MAME trace harness is `tools/mame/test.lua`, documented in
     `tools/mame/README.md`.
+
+## 0x06 effect persistence
+
+23. **0x06 effect persistence follows the Furnace convention.** Authored 0x06
+    songs (grid-authored cells) do not repeat an effect after the row it is
+    written on — a slide or arpeggio dies on the next empty row; the synthesized
+    record stream already encodes this (empty rows fold only when no per-tick FX
+    is active). Imported 0x06 stays hardware-faithful: raw RLE records with
+    repeat are replayed exactly as the player would, persistence included. No
+    byte change, no `.olt` change.

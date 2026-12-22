@@ -508,6 +508,23 @@ Treat these as open. Re-run the **Protocol (DCmoto)** above to fill the result
 table, then decide whether the residual is a clock/`ComputeTicks` correction or a
 capture artefact - never by adding a fudge term to `V06_ROW_FIXED_CYCLES`.
 
+### Offline renderer v1 (landed)
+
+- **Template/spec:** the committed fx06 player-image template is the 4096-byte
+  code region `$2100..$30FF` (SHA-256
+  `548d7c9ca4701e4f1d727421e2bd8fea8df6559cc0d914e8a481fc167d260999`); spec
+  constants are entry/image base `$2100`, song offset `$1000` (payload
+  `$3100`), max payload `$2F00` (≈12 KiB), stack `$5FFF`, DAC `$A7CD`.
+- **Boot:** reset path only to the player's first `$A7CD` write
+  (`oliv3_InitDAC` `$3F`), consumed as boot; playback timestamps start at cycle
+  0 on the next write.
+- **Pins/provenance:** fx `125_064.86 ± 2`, synth `124_103.10 ± 10` (mean of
+  the full DAC-write row periods, `spr = 591`, rows 0..=63; MAME 0.289
+  `tools/mame/test.lua`, cycle-for-cycle), and the exact 204-cycle
+  `oliv3_MainLoop` out-of-range gap class at 60/64 (fx) and 32/64 (synth) rows.
+  **Rollback warnings:** replay without bank emulation advertises itself; the
+  synth fixture is hardware-daemon only, never used for parity claims.
+
 ## 12. Reproduce
 
 ```

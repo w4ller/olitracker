@@ -1115,7 +1115,15 @@
     `TH3_FORMAT.md` 0x06 note, `UI_SPEC.md` audition-vs-play note,
     `EXPORT_MATRIX.md`, `PLAYER_TIMING.md`, `activeContext.md`.
 
+- [x] **0x06 offline renderer v1** — closed in four commits (`5d8a730`,
+      `ee53915`, `f8afd22`, `42a4222`); rendering is 100x-class (offline). No
+      interleaved emulation or real-time preview exists.
+
 ## In progress
+- [ ] Docs commit recording the 0x06 renderer v1 landing (this one).
+- [ ] Clean up the asm-sibling checkout that keeps failing `songs_conformance`.
+- [ ] Re-title the row-model residual as fast-path cross-validation (Decision 21).
+- [ ] Add the golden-output snapshot test for the `Engine`.
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
 - [ ] User smoke test of the UI audio preview (`cargo run -p olitracker-ui`).
 - [ ] User smoke test of the **pattern grid alignment** after the geometry

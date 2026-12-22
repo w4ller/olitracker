@@ -364,6 +364,25 @@ The asm header prices a row at `C_ROW = 2439` and itself flags it
 **provisional** (the `NextRow` term is a placeholder and `ComputeTicks` has a
 sample-count-dependent cost). It is not a calibration source.
 
+### Offline renderer (v1)
+
+- **Player image and spec:** the committed fx06 player-image template is the
+  4096-byte code region `$2100..$30FF` (SHA-256
+  `548d7c9ca4701e4f1d727421e2bd8fea8df6559cc0d914e8a481fc167d260999`), shared
+  by both committed fixtures. Spec: entry/image base `$2100`, song image offset
+  `$1000` (payload at `$3100`), max payload `$2F00` (≈12 KiB), stack `$5FFF`,
+  DAC `$A7CD`.
+- **Boot convention:** boot runs the reset path only until the player's first
+  `$A7CD` write (`oliv3_InitDAC` `$3F`), consumes that write, and timestamps
+  playback from the next write at cycle 0.
+- **Pinned period estimators:** fx `125_064.86 ± 2`, synth `124_103.10 ± 10`
+  (arithmetic mean of the 64 full DAC-write row periods, `spr = 591`, rows
+  0..=63; MAME 0.289 `tools/mame/test.lua`, cycle-for-cycle), plus the exact
+  204-cycle `oliv3_MainLoop` out-of-range gap class (rows 0..=63) at 60/64 and
+  32/64 rows. **Rollback warnings:** replay without bank emulation advertises
+  itself; the synth fixture is hardware-daemon only, never used for parity
+  claims.
+
 ### Differences from 0x04
 
 - 6-byte records with an fx pair; `repeat` stays the last byte.

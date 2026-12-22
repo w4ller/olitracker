@@ -783,6 +783,13 @@ eframe; state + layout live in `app`, each panel/menu in `windows`:
   machine (`set_dir`/`enter`/`up`/`jump`/`confirm_path`, unit-tested) and the
   `show(ctx, &mut browser)` window returning `Outcome::{None, Cancel, Chosen}`
   (step 8h).
+- Offline 0x06 renderer (outside the UI): `core/mc6809.rs`,
+  `core/mc6809_player.rs`, `core/tests/render_6809.rs`,
+  `core/tests/player_catalog.rs`, `core/examples/render_6809.rs`, and the two
+  committed player fixtures (`core/tests/fixtures/spike_6809_main_pcm_loop_fx06.bin`
+  and `..._fx06_synth.bin`). Rollback warnings: replay without bank emulation
+  advertises itself; the synth fixture is hardware-daemon only, never used for
+  parity claims.
 
 Steps after 8a fill in the editing behaviour behind these placeholders. Step 8b
 made the **Pattern** and **Orders** windows editable (grid, keyboard/mouse cursor,
