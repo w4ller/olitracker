@@ -532,6 +532,10 @@ fn import_file_names_the_song_after_the_file() {
     let memory = import_th3::import(&bin).expect("import");
     assert_eq!(memory.report.file_sha256, imported.report.file_sha256);
     assert_eq!(memory.report.file_name, "(in-memory)");
+    assert!(
+        imported.song.v06_raw.is_none() && memory.song.v06_raw.is_none(),
+        "only 0x06 imports retain raw container bytes"
+    );
     assert_eq!(
         memory.report.summary.samples_per_row,
         imported.report.summary.samples_per_row
@@ -1060,6 +1064,11 @@ fn v06_imports_tables_verbatim_and_refuses_export() {
     );
     assert!(th3::export(song).is_err(), "0x06 must never export");
 
+    assert_eq!(
+        song.v06_raw.as_deref(),
+        Some(bin.as_slice()),
+        "0x06 import must retain the exact container bytes in memory"
+    );
     let assets = song.th3_v06.as_ref().expect("raw 0x06 tables");
     assert_eq!(assets.freq[48], 0x0100 + 48 * 0x0101);
     assert_eq!(assets.freq[96], 0, "pause slot");

@@ -1,6 +1,8 @@
 //! Step 7: `.olt` project save/load — round-trip, stability, error handling and
 //! export equality. `save`/`load` are std-only in `core`; no new dependency.
 
+use std::sync::Arc;
+
 use olitracker_core::save::{load_from_str, save_to_string};
 use olitracker_core::song::*;
 use olitracker_core::th3;
@@ -528,14 +530,23 @@ fn v06_assets_round_trip_through_olt() {
         play_lengths: vec![4],
         tempo: vec![(0, 60)],
     });
+    song.v06_raw = Some(Arc::from(vec![0x54, 0x48, 0x33, 0x06, 0xDE, 0xAD]));
 
     let text = save_to_string(&song);
     assert!(text.contains("[th3_v06]"), "the raw tables must be persisted");
+    assert!(
+        !text.contains("raw "),
+        "the raw 0x06 container bytes are in-memory only and must not be saved"
+    );
     let loaded = load_from_str(&text).expect("reload the 0x06 project");
     assert_eq!(loaded.target, Target::Th3V06);
     assert_eq!(
         loaded.th3_v06, song.th3_v06,
         "imported 0x06 tables must survive Save/Open unchanged"
+    );
+    assert!(
+        loaded.v06_raw.is_none(),
+        "save/load drops the in-memory raw 0x06 payload"
     );
     assert_eq!(save_to_string(&loaded), text, "the saved text is stable");
 }

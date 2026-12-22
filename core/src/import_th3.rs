@@ -1,10 +1,12 @@
 //! TH3 (`.bin`) importer: read a released olitracker3v binary back into a
 //! [`Song`].
 //!
-//! Supports the three frozen variants (0x03, 0x04, 0x05; see
-//! docs/TH3_FORMAT.md). The importer is **read-only**: it never changes the
-//! exporter, the players or the byte layouts, and it is std-only/headless so the
-//! core keeps building without extra crates.
+//! Supports the frozen variants 0x03, 0x04, 0x05 and the read-only experimental
+//! 0x06 variant (see docs/TH3_FORMAT.md). The importer is **read-only**: it
+//! never changes the exporter, the players or the byte layouts, and it is
+//! std-only/headless so the core keeps building without extra crates. A 0x06
+//! import also retains the exact file bytes in [`Song::v06_raw`] for the offline
+//! 6809 renderer; that field is in-memory only and is not written to `.olt`.
 //!
 //! # What survives the round trip
 //!
@@ -68,6 +70,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::engine::{freq_table, Timing};
 use crate::sha256;
@@ -104,7 +107,7 @@ pub struct Imported {
 /// against the inspector and as a compact "what did I just load" summary.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
-    /// Variant byte (0x03, 0x04 or 0x05).
+    /// Variant byte (0x03, 0x04, 0x05 or 0x06).
     pub variant: u8,
     /// Number of orders (playback positions).
     pub order_count: usize,
@@ -2191,6 +2194,7 @@ fn import_v06(
         play_lengths: play_lengths.clone(),
         tempo: tempo.clone(),
     });
+    song.v06_raw = Some(Arc::from(bin));
 
     let summary = Summary {
         variant: 0x06,

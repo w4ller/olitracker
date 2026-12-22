@@ -173,7 +173,8 @@ pub fn save_to_string(song: &Song) -> String {
     out.push('\n');
 
     // Imported 0x06 tables. Only an imported song has them; a hand-authored
-    // 0x06 song synthesizes canonical assets and omits this section.
+    // 0x06 song synthesizes canonical assets and omits this section. The raw
+    // container bytes live on `Song::v06_raw` and are deliberately not saved.
     if let Some(a) = &song.th3_v06 {
         out.push_str("[th3_v06]\n");
         out.push_str("freq");

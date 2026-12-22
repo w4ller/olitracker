@@ -5826,6 +5826,42 @@ mod tests {
     }
 
     #[test]
+    fn importing_a_v06_bin_keeps_raw_in_memory_and_save_drops_it() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join("core/tests/fixtures/test_v06_synth.bin");
+        let bin = std::fs::read(&fixture).expect("read the 0x06 fixture");
+        let dir = temp_dir("import_v06");
+        let path = dir.join("test_v06_synth.bin");
+        std::fs::write(&path, &bin).expect("write the fixture copy");
+
+        let mut app = blank();
+        app.import_bin(&path).expect("0x06 import works");
+        assert_eq!(app.song.target, Target::Th3V06);
+        assert_eq!(
+            app.song.v06_raw.as_deref(),
+            Some(bin.as_slice()),
+            "the UI import keeps the exact 0x06 container bytes in memory"
+        );
+
+        let olt = dir.join("imported_v06.olt");
+        atomic_save(&app.song, &olt).expect("save the imported project");
+        let text = std::fs::read_to_string(&olt).expect("read the saved project");
+        assert!(
+            !text.contains("raw "),
+            "the in-memory 0x06 bytes are not serialized into .olt"
+        );
+        let loaded = save::load_from_file(&olt).expect("reload the saved project");
+        assert_eq!(loaded.target, Target::Th3V06);
+        assert!(
+            loaded.v06_raw.is_none(),
+            "reopening the project drops the in-memory raw bytes"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn import_bin_rejects_a_non_th3_file_without_touching_the_project() {
         let dir = temp_dir("import_bin_bad");
         let path = dir.join("nope.bin");
