@@ -1136,6 +1136,17 @@
       mixed-kit directory, `0x0D`/`0xF0` round-trip + re-import exact echo,
       Engine preview equality, 6809 `Player::from_image` capture and overflow.
       Docs `TH3_FORMAT.md` §0x06, `DECISIONS.md` 21.
+- [x] **Emulated 0x06 UI preview (real-time, opt-in):** `Player::render_authored`
+      (serializer for authored, retained raw for imported, spliced template +
+      payload, shared capture pipeline) + new `PlayerError::Serialize`/
+      `InvalidDuration`. UI `EngineMode { Measured, Emulated }` in the transport
+      bar (0x06-only, greyed elsewhere, default Measured, reset on
+      New/Open/Import, mode or target switch stops playback); emulated path
+      renders one bounded 10 s in-memory buffer at host rate and feeds
+      `AudioShared::emulated` alongside the measured engine/preview mixer (no
+      disk cache). Full UI 225 passed / 1 ignored; core `render_authored` 2
+      tests; `fx06_golden` and markers unaffected; docs `DECISIONS.md` 21,
+      `UI_SPEC.md`, memory bank.
 
 ## In progress
 - [ ] Docs commit recording the 0x06 renderer v1 landing (this one).
@@ -1144,6 +1155,11 @@
 - [ ] Add the golden-output snapshot test for the `Engine`.
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
 - [ ] User smoke test of the UI audio preview (`cargo run -p olitracker-ui`).
+- [ ] User smoke test of the opt-in emulated 0x06 preview: the `0x06 engine`
+      radio group appears only on 0x06 (greyed elsewhere); Play an imported
+      0x06 song in Measured and Emulated modes and compare; switching mode
+      while playing stops transport and Play restarts on the new engine; an
+      authored 0x06 song plays in Emulated mode (serializer path).
 - [ ] User smoke test of the **pattern grid alignment** after the geometry
       rework: headers over their columns, block selection / playing-row band /
       cursor on the cells, at 1 and 3 effect columns, window narrower and wider

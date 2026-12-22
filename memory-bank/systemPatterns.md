@@ -10,6 +10,10 @@
   preview passes `loop_playback = true`, headless render passes `false`.
 - Audio output (`cpal`) lives only in `ui`; `core` stays std-only. The UI writes
   the engine's mono signal into every device channel and supports f32/i16/u16.
+  The opt-in 0x06 emulated preview adds `AudioShared::emulated` (a bounded
+  pre-rendered 6809 buffer) as a second one-shot song source on that same
+  mixer; the measured `Engine` stays the default and the emulated buffer does
+  not own the playhead or per-channel mute.
 - Variant IDs, players and machines are bound by `docs/EXPORT_MATRIX.md`. A
   frozen variant is never modified for new hardware: allocate the next ID, add
   an exporter path and a new 6809 player, reuse the Rust synthesis core.

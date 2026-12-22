@@ -11,7 +11,7 @@ use eframe::egui;
 use olitracker_core::engine::Timing;
 use olitracker_core::song::{Target, TempoMode};
 
-use crate::app::{EnterPlayMode, OliTrackerApp};
+use crate::app::{EngineMode, EnterPlayMode, OliTrackerApp};
 
 /// Render the transport bar. Called from the top panel in [`crate::app`].
 pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
@@ -19,14 +19,15 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
         ui.heading("olitracker");
         ui.separator();
 
+        let mut target = app.song.target;
         egui::ComboBox::from_label("target")
-            .selected_text(format!("{:?}", app.song.target))
+            .selected_text(format!("{target:?}"))
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut app.song.target, Target::Th3V03, "TH3 0x03 (3ch)");
-                ui.selectable_value(&mut app.song.target, Target::Th3V04, "TH3 0x04 (2ch+PCM)");
-                ui.selectable_value(&mut app.song.target, Target::Th3V05, "TH3 0x05 (3ch simple)");
+                ui.selectable_value(&mut target, Target::Th3V03, "TH3 0x03 (3ch)");
+                ui.selectable_value(&mut target, Target::Th3V04, "TH3 0x04 (2ch+PCM)");
+                ui.selectable_value(&mut target, Target::Th3V05, "TH3 0x05 (3ch simple)");
                 ui.selectable_value(
-                    &mut app.song.target,
+                    &mut target,
                     Target::Th3V06,
                     "TH3 0x06 (experimental fx)",
                 )
@@ -36,6 +37,9 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
                      imported 0x06 files keep their own tables and samples. Exporting 0x06 is refused.",
                 );
             });
+        if target != app.song.target {
+            app.set_target(target);
+        }
 
         let bpm_resp = ui.add(
             egui::DragValue::new(&mut app.song.bpm)
@@ -157,6 +161,27 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
                 "Enter starts at row 0 of the shown order and loops that order only \
                  (never advances to the next order).",
             );
+
+        ui.separator();
+        let available = app.engine_mode_available();
+        ui.label("0x06 engine:").on_hover_text(
+            "Preview engine for Target::Th3V06 only. Measured is the fast default; \
+             Emulated runs the real 6809 player in memory (opt-in). Switching while \
+             playing stops the transport.",
+        );
+        let mut mode = app.engine_mode;
+        ui.add_enabled_ui(available, |ui| {
+            ui.radio_value(&mut mode, EngineMode::Measured, "Measured")
+                .on_hover_text("Fast measured-constant Engine (default).");
+            ui.radio_value(&mut mode, EngineMode::Emulated, "Emulated 6809")
+                .on_hover_text(
+                    "Real 6809 player rendered in memory for up to 10 s; imported songs use \
+                     their retained bytes, authored songs serialize first.",
+                );
+        });
+        if mode != app.engine_mode {
+            app.set_engine_mode(mode);
+        }
     });
 
     if let Some(err) = &app.audio_error {

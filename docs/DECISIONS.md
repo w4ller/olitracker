@@ -363,6 +363,20 @@ byte-identical.
     `th3::export(Th3V06)` remains refused. The earlier display number "122.654
     cycles/row" from the measured Engine model is withdrawn as a hardware
     figure — it was the synth-average of the model, not a measured fx property.
+    The **fx06 UI preview** has landed: `ui::app::EngineMode { Measured,
+    Emulated }` is an opt-in per-session transport toggle for 0x06 only
+    (Measured stays the default; reset on New/Open/Import and when leaving
+    0x06; changing it while playing stops playback). Emulated mode renders the
+    real 6809 player in memory for a bounded 10 s at the host rate through
+    `Player::render_authored` (authored, via `serialize_v06`) / `render_song`
+    (imported) and feeds that buffer into the same cpal mixer as the measured
+    engine; nothing is cached on disk. Measured/emulated DAC equality on a
+    pinned fixture (exact on the synth fixture; the documented constant +11 fx
+    offset on the first rows) is the standing cross-validation. The measured
+    Engine remains the default fast path and still owns the live playhead and
+    per-channel mute; the bounded emulated buffer has no live row playhead and
+    is a full mix, so per-channel mute does not reach it in this milestone.
+    `th3::export(Th3V06)` remains refused.
 
 ## fx06 MainLoop timing
 

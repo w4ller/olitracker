@@ -30,10 +30,56 @@ use crate::app::{pack_position, PLAYHEAD_IDLE};
 /// DAC full scale of the 6-bit output (3 channels x 21).
 const DAC_MAX: u16 = 63;
 
+/// Pre-rendered emulated 6809 output wrapped as a one-shot song source.
+///
+/// The buffer comes from [`olitracker_core::mc6809_player::Player`] already
+/// resampled to the host rate (zero-order hold and `dac_to_sample`), so this
+/// cursor only has to map each host-rate sample back to the 6-bit DAC scale
+/// for [`AudioShared::next_dac`] to mix it with the preview voices. An
+/// exhausted buffer is silent and reports inactive, so the callback can stop
+/// emitting the DAC bottom rail.
+pub struct EmulatedPlayback {
+    samples: Vec<f32>,
+    pos: usize,
+}
+
+impl EmulatedPlayback {
+    /// Wrap one rendered buffer (host-rate frames from the emulated player).
+    pub fn new(samples: Vec<f32>) -> Self {
+        EmulatedPlayback { samples, pos: 0 }
+    }
+
+    /// True while at least one rendered frame remains.
+    pub fn is_active(&self) -> bool {
+        self.pos < self.samples.len()
+    }
+
+    /// One host-rate DAC value (`0..=63`), or `0` once the buffer is spent.
+    pub fn next_dac(&mut self) -> u8 {
+        let Some(&sample) = self.samples.get(self.pos) else {
+            return 0;
+        };
+        self.pos += 1;
+        sample_to_dac(sample)
+    }
+}
+
+/// Inverse of [`dac_to_sample`] for the exact 63-level grid the emulator emits.
+fn sample_to_dac(sample: f32) -> u8 {
+    (((sample + 1.0) * 0.5) * DAC_MAX as f32)
+        .round()
+        .clamp(0.0, DAC_MAX as f32) as u8
+}
+
 /// State shared between the UI thread and the audio callback.
 pub struct AudioShared {
-    /// Song playback engine; `Some` while the transport is playing.
+    /// Song playback engine; `Some` while the transport is playing on the
+    /// measured fast path (the default).
     pub engine: Option<Engine>,
+    /// Pre-rendered emulated 0x06 song source; `Some` only while playing with
+    /// the opt-in emulated engine. Never set together with `engine` in this
+    /// milestone.
+    pub emulated: Option<EmulatedPlayback>,
     /// Keyboard-audition voices (fixed size, no allocation while rendering).
     pub voices: PreviewBank,
     /// Device sample rate, for the preview voices' own DAC tick clock.
@@ -46,7 +92,14 @@ impl AudioShared {
     /// One mixed DAC value (`0..=63`) at the host rate: song plus preview
     /// voices, clipped to the same 6-bit range as the hardware.
     pub fn next_dac(&mut self) -> u8 {
-        let song = self.engine.as_mut().map(Engine::next_dac).unwrap_or(0);
+        let song = match self.engine.as_mut() {
+            Some(engine) => engine.next_dac(),
+            None => self
+                .emulated
+                .as_mut()
+                .map(EmulatedPlayback::next_dac)
+                .unwrap_or(0),
+        };
         let preview = self.voices.next_amp(self.host_rate, self.tick_cycles);
         (song as u16 + preview as u16).min(DAC_MAX) as u8
     }
@@ -59,7 +112,9 @@ impl AudioShared {
     /// something is playing but would leave a DC offset on a stream that is now
     /// open all the time.
     pub fn is_silent(&self) -> bool {
-        self.engine.is_none() && !self.voices.is_active()
+        self.engine.is_none()
+            && self.emulated.as_ref().map_or(true, |e| !e.is_active())
+            && !self.voices.is_active()
     }
 
     /// Row to publish to the UI playhead ([`PLAYHEAD_IDLE`] while stopped).
@@ -96,11 +151,15 @@ where
             // for this whole buffer instead of glitching mid-buffer.
             match shared.try_lock() {
                 Ok(mut guard) => {
-                    // `is_silent` cannot change while we hold the lock (the UI
-                    // thread triggers voices through it), so it is a per-buffer
-                    // decision.
-                    let silent = guard.is_silent();
+                    let mut silent = guard.is_silent();
+                    // The measured engine stays active for the whole buffer;
+                    // only the device-less sources (preview gates or a bounded
+                    // emulated render) can fall silent partway through it.
+                    let can_fall_silent = guard.engine.is_none();
                     for frame in data.chunks_mut(channels) {
+                        if can_fall_silent && !silent && guard.is_silent() {
+                            silent = true;
+                        }
                         last = if silent { 0.0 } else { dac_to_sample(guard.next_dac()) };
                         let value = T::from_sample(last);
                         for out in frame.iter_mut() {
@@ -148,6 +207,7 @@ mod tests {
     fn shared(engine: Option<Engine>) -> AudioShared {
         AudioShared {
             engine,
+            emulated: None,
             voices: PreviewBank::with_freq_table(freq_table(Target::Th3V03)),
             host_rate: 48_000,
             tick_cycles: 160.0,
@@ -254,6 +314,7 @@ mod tests {
 
         let shared = Arc::new(Mutex::new(AudioShared {
             engine: None,
+            emulated: None,
             voices: PreviewBank::with_freq_table(freq_table(Target::Th3V03)),
             host_rate: config.sample_rate.0,
             tick_cycles: 160.0,

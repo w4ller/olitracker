@@ -1360,3 +1360,31 @@ cross-validation (Decision 21); the golden-output snapshot test for the
   exact byte echo (`Song::v06_raw`/`th3_v06`), Engine preview equality and a
   real 6809 `Player::from_image` capture. Docs: `TH3_FORMAT.md` §0x06,
   `DECISIONS.md` 21.
+
+## Emulated 0x06 UI preview (done)
+
+- Core glue: `Player::render_authored(song, seconds, out_rate)` in
+  `core/src/mc6809_player.rs` picks `Song::v06_raw` for imported songs and
+  calls `serialize_v06` for authored ones, splices the player template code +
+  payload at `SONG_IMAGE_OFFSET`, then runs the existing capture/resample
+  pipeline. New `PlayerError::Serialize(String)` / `InvalidDuration`; no
+  template, spec, `V06Playback`, importer, exporter or fixture change.
+- UI: `EngineMode { Measured, Emulated }` session state in `ui/src/app.rs`,
+  default Measured, target-gated to 0x06, reset on New/Open/Import and when
+  leaving 0x06, never in `.olt`/undo. Transport bar radio group greyed on
+  other targets; changing mode (or target) while playing stops playback.
+- Emulated playback: `start_playback_at` renders one bounded **10 s** buffer
+  at the host rate (fixed cap because no `Engine::duration_samples` API
+  exists; same window as the `fx06_golden` pin) using `render_song` for
+  imported and `render_authored` for authored. `AudioShared::emulated:
+  Option<EmulatedPlayback>` is a second one-shot song source; `next_dac`
+  maps its f32 frames back to the 6-bit DAC scale and mixes with preview
+  voices. No disk WAV cache. The bounded buffer returns true silence at the
+  end; it has no live row playhead and is a full mix (per-channel mute
+  remains measured-only). Mute/session state and the playhead atomic keep
+  the measured path's start/stop semantics.
+- Tests: core 2 (`render_authored` golden-capture equality, imported equals
+  `render_song`); UI 3 (engine-mode session/gating/reset, mode switch stops
+  playback, headless authored 0x06 Emulated render non-silent through
+  `AudioShared::next_dac`). Full UI 225 passed / 1 ignored; measured path and
+  `fx06_golden` untouched. Docs: `DECISIONS.md` 21, `UI_SPEC.md`.

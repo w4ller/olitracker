@@ -188,6 +188,25 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
     / DragValue has focus or a dialog is open (the file browser, the "save
     changes?" modal or the yes/no confirmation), so text and numeric entry and
     dialog keys keep working.
+  - **0x06 engine toggle:** the same compact transport row also shows
+    `0x06 engine: Measured / Emulated 6809`. Session/UI state only
+    (`engine_mode`, default **Measured**): never in `.olt`, never undoable, and
+    reset to Measured on New / Open / Import and when the target leaves 0x06.
+    The radio group is **target-gated to `Target::Th3V06`** — disabled (greyed)
+    on 0x03/0x04/0x05, and forcing Emulated on another target is ignored
+    (`effective_engine_mode` resolves to Measured). Changing the engine while
+    playing stops the transport exactly like a target switch, so the engines
+    are never swapped mid-stream; press **Play** again. Emulated mode
+    synchronously renders the real 6809 player for a bounded **10 s** at the
+    host rate into an in-memory buffer (imported 0x06 via
+    `Player::render_song`, authored via `Player::render_authored` which
+    serializes with `serialize_v06`) and feeds it to the same cpal callback as
+    the measured engine; no WAV cache is written to disk. The measured Engine
+    stays the default preview path. The emulated buffer is a full mix and has
+    no live row playhead in this milestone (the playhead atomic stays idle);
+    per-channel mute remains the measured-engine mix switch. When the 10 s
+    buffer ends the stream returns to true silence; press Play to render it
+    again.
   - **Note entry:** typing a note also stamps the **selected instrument** into the
     cell and, when the cell volume is empty, that instrument's default volume
     (decision 1; editor-only, never gates export).
@@ -549,15 +568,20 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   "clocks" — there is one global tempo and one global length.
 - **0x06 preview:** authored `Th3V06` songs play with canonical 0x06 tables and
   synthesized records; an imported 0x06 `.bin` plays its file tables and
-  samples verbatim. Authored channel 2 supports both wavetable and PCM sample
-  instruments: a sample instrument resolves through `Song::samples` into a kit
-  synthesized at `Engine::new`, so instrument **audition** and song **Play**
-  use the same resolved sample bytes (fixing the old audition-sample/play-
-  wavetable mismatch). Samples whose instrument is missing keep the clamped
-  wavetable fallback. `loop_start` is carried in the kit directory, but PCM loop
-  playback remains unimplemented (one-shot like imported kits); kit editing is
-  a future milestone, out of scope here. Exporting 0x06 remains refused
-  (preview-only).
+  samples verbatim. The default preview remains the measured `Engine`; the
+  transport bar's `0x06 engine` radio group optionally selects the real 6809
+  player (`EngineMode::Emulated`, see **Keyboard shortcuts → Transport**). That
+  path renders one bounded 10 s in-memory buffer at the host rate and plays it
+  through the shared mixer; it has no live row playhead and does not apply
+  per-channel mute yet. Authored channel 2 supports both wavetable and PCM
+  sample instruments: a sample instrument resolves through `Song::samples`
+  into a kit synthesized at `Engine::new`, so instrument **audition** and song
+  **Play** use the same resolved sample bytes (fixing the old
+  audition-sample/play-wavetable mismatch). Samples whose instrument is
+  missing keep the clamped wavetable fallback. `loop_start` is carried in the
+  kit directory, but PCM loop playback remains unimplemented (one-shot like
+  imported kits); kit editing is a future milestone, out of scope here.
+  Exporting 0x06 remains refused (preview-only).
 
 ## Export popup
 
@@ -743,6 +767,7 @@ eframe; state + layout live in `app`, each panel/menu in `windows`:
   selection + clipboard, placeholder undo stack, audio stream/error, window
   visibility, file browser + remembered directories, export folder, status,
   startup `default_wavetables`/`default_wavetable_warnings`,
+  `enter_play_mode`, `engine_mode` (0x06 Measured default / Emulated opt-in),
   `tabs`, `orders_top_row`, `pattern_top_row`, and the unsaved-changes state
   `dirty`/`save_changes`/`save_for_pending`/`viewport_title` with
   `BlockedDiscard`/`SaveAnswer`) and `update` (delegating to `frame`), which
@@ -764,7 +789,10 @@ eframe; state + layout live in `app`, each panel/menu in `windows`:
   Play / Play here / Play order / Stop, "player ≈ BPM", audio-error line) plus
   the compact **Enter plays:** radio group (`enter_play_mode`) that selects
   which play action the Enter shortcut runs (Play / Play here keep the order
-  flow; Play order loops the shown order through `Engine::set_loop_order`).
+  flow; Play order loops the shown order through `Engine::set_loop_order`),
+  and the 0x06-only **0x06 engine:** radio group (`engine_mode`: Measured
+  default / Emulated 6809) that is greyed on every other target and stops
+  playback when changed.
 - `windows/columns.rs` — the left column (Orders + draggable split + tabbed lists)
   and the right tabbed editor panel; holds the minimum-height constants and the
   row→pixel helpers (step 8g).

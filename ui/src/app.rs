@@ -21,6 +21,8 @@ use cpal::{SampleFormat, StreamConfig};
 use eframe::egui;
 use olitracker_core::engine::Engine;
 use olitracker_core::import_th3;
+use olitracker_core::mc6809_player::Player;
+use olitracker_core::player_catalog::PLAYER_FX06;
 use olitracker_core::preview::{PreviewBank, VoiceKind};
 use olitracker_core::sample_edit;
 use olitracker_core::save;
@@ -32,8 +34,16 @@ use olitracker_core::song::{
 use olitracker_core::th3;
 use olitracker_core::wav;
 
-use crate::audio::{build_stream, AudioShared};
+use crate::audio::{build_stream, AudioShared, EmulatedPlayback};
 use crate::windows;
+
+/// Bounded duration of one emulated 0x06 preview render (seconds).
+///
+/// `Engine` has no full-song duration API, so the opt-in emulated path renders
+/// a fixed 10 s at the host rate (the same window as the `fx06_golden` output
+/// pin) synchronously into memory. When the buffer ends the transport goes
+/// silent; pressing Play renders it again.
+pub const EMULATED_PREVIEW_SECONDS: f64 = 10.0;
 
 /// Snapshot-based undo/redo (decision 13). Each entry is a full [`Song`] clone
 /// taken just before an edit; undo/redo swap the live song with a snapshot.
@@ -584,6 +594,21 @@ pub enum EnterPlayMode {
     Order,
 }
 
+/// Which preview engine a 0x06 song uses.
+///
+/// Session/UI state only: never saved in `.olt`, never part of [`Song`], never
+/// undoable, and reset to [`EngineMode::Measured`] when a project is created,
+/// opened or imported (like mute/audition state). Only `Target::Th3V06` offers
+/// the emulated mode; every other target always uses the measured engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineMode {
+    /// Fast measured-constant [`Engine`] (the default).
+    Measured,
+    /// Real 6809 player rendered in memory and played through the same mixer
+    /// (opt-in, 0x06 only).
+    Emulated,
+}
+
 /// How an order-row edit applies: to the highlighted cell alone or to every
 /// channel of the order row (Furnace's "order change mode").
 ///
@@ -648,6 +673,12 @@ pub struct OliTrackerApp {
     /// in `.olt`, never part of the song or the undo stack. While playing,
     /// Enter still stops the transport.
     pub enter_play_mode: EnterPlayMode,
+    /// Preview engine for 0x06: [`EngineMode::Measured`] by default, with
+    /// [`EngineMode::Emulated`] as an explicit per-session opt-in. UI state
+    /// only: never in `.olt`, never undoable, reset on New/Open/Import and when
+    /// leaving 0x06. The radio group in the transport bar is disabled on every
+    /// other target.
+    pub engine_mode: EngineMode,
     /// Per-channel audio mute (`true` = silent), toggled by the speaker buttons in
     /// the pattern grid header.
     ///
@@ -824,6 +855,7 @@ impl Default for OliTrackerApp {
             held_keys: Vec::new(),
             audio_error: None,
             enter_play_mode: EnterPlayMode::Here,
+            engine_mode: EngineMode::Measured,
             mute: [false; 3],
             windows: WindowVisibility::default(),
             browser: None,
@@ -1350,12 +1382,14 @@ impl OliTrackerApp {
         self.pattern_len_edit = self.song.pattern_length as u32;
         self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);
         self.confirm = None;
-        // A replaced song starts with every channel audible: the mute is session
-        // state, so it never travels with a project (New/Open/Import reset it).
-        // A running engine is reset too, otherwise the old snapshot would keep the
-        // old mutes until the next Play.
+        // A replaced song starts with every channel audible and the measured
+        // 0x06 engine: mute and engine mode are session state, so they never
+        // travel with a project (New/Open/Import reset them). A running engine
+        // is reset for mute too, otherwise the old snapshot would keep the old
+        // mutes until the next Play.
         self.mute = [false; 3];
         self.push_mutes();
+        self.engine_mode = EngineMode::Measured;
         // A replaced song must not leave an audition voice droning on.
         self.silence_preview();
         // The sample editor's selection/view belong to the old sample list.
@@ -2590,7 +2624,67 @@ impl OliTrackerApp {
     }
 
 
-    // --- Audio (unchanged from milestone 2) -------------------------------
+    // --- Audio (measured engine default, opt-in emulated 0x06 path) --------
+
+    /// Switch the song target (transport target picker).
+    ///
+    /// Changing target stops playback, like changing the 0x06 preview engine:
+    /// the running engine snapshot belongs to the old target. Leaving 0x06
+    /// resets [`Self::engine_mode`] to Measured so the emulated preview can
+    /// never leak across targets.
+    pub fn set_target(&mut self, target: Target) {
+        if self.song.target == target {
+            return;
+        }
+        if self.playing {
+            self.stop_playback();
+        }
+        self.song.target = target;
+        if target != Target::Th3V06 {
+            self.engine_mode = EngineMode::Measured;
+        }
+    }
+
+    /// Whether the emulated 0x06 engine toggle is available for this target.
+    pub fn engine_mode_available(&self) -> bool {
+        self.song.target == Target::Th3V06
+    }
+
+    /// The preview engine actually used for playback. Only 0x06 can run the
+    /// emulated player; every other target resolves to Measured even if the
+    /// session field was forced.
+    pub fn effective_engine_mode(&self) -> EngineMode {
+        if self.engine_mode_available() {
+            self.engine_mode
+        } else {
+            EngineMode::Measured
+        }
+    }
+
+    /// Select the 0x06 preview engine (session state, never song data).
+    ///
+    /// Changing the mode while playing stops playback — the user presses Play
+    /// again, so the two engines are never swapped mid-stream. Non-0x06 targets
+    /// reject [`EngineMode::Emulated`]. The status line reports the choice.
+    pub fn set_engine_mode(&mut self, mode: EngineMode) {
+        if mode == self.engine_mode {
+            return;
+        }
+        if mode == EngineMode::Emulated && !self.engine_mode_available() {
+            return;
+        }
+        self.engine_mode = mode;
+        if self.playing {
+            self.stop_playback();
+        }
+        self.status = Some(format!(
+            "0x06 preview engine: {}",
+            match mode {
+                EngineMode::Measured => "measured (fast)",
+                EngineMode::Emulated => "emulated 6809",
+            }
+        ));
+    }
 
     /// Play from the very start of the song (order 0, row 0). Same as the Play
     /// button; the song loops at its end (wrap to order 0).
@@ -2652,6 +2746,10 @@ impl OliTrackerApp {
         let Some(shared) = self.ensure_audio() else {
             return;
         };
+        if self.effective_engine_mode() == EngineMode::Emulated {
+            self.start_emulated_playback(shared);
+            return;
+        }
         let mut engine = Engine::with_start(
             Arc::new(self.song.clone()),
             self.host_rate,
@@ -2669,6 +2767,49 @@ impl OliTrackerApp {
         self.playing = true;
         self.audio_error = None;
         self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);
+    }
+
+    /// Build the opt-in emulated 0x06 song source and install it on the shared
+    /// stream instead of the measured [`Engine`].
+    ///
+    /// Imported songs render their retained raw bytes with
+    /// [`Player::render_song`]; authored songs serialize in memory and render
+    /// with [`Player::render_authored`]. The render is bounded to
+    /// [`EMULATED_PREVIEW_SECONDS`] at the host rate and lives only in memory.
+    /// The measured engine's transport state (start position/order loop) does
+    /// not apply to the pre-rendered buffer in this milestone.
+    fn start_emulated_playback(&mut self, shared: Arc<Mutex<AudioShared>>) {
+        let player = match Player::from_spec(&PLAYER_FX06) {
+            Ok(player) => player,
+            Err(err) => {
+                self.stop_playback();
+                self.audio_error = Some(format!("emulated 0x06 preview failed: {err}"));
+                return;
+            }
+        };
+        let rendered = if self.song.v06_raw.is_some() {
+            let frames = (EMULATED_PREVIEW_SECONDS * self.host_rate as f64).round() as usize;
+            player.render_song(&self.song, self.host_rate, frames)
+        } else {
+            player.render_authored(&self.song, EMULATED_PREVIEW_SECONDS, self.host_rate)
+        };
+        match rendered {
+            Ok(samples) => {
+                if let Ok(mut guard) = shared.lock() {
+                    guard.voices.release_all();
+                    guard.engine = None;
+                    guard.emulated = Some(EmulatedPlayback::new(samples));
+                }
+                self.held_keys.clear();
+                self.playing = true;
+                self.audio_error = None;
+                self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);
+            }
+            Err(err) => {
+                self.stop_playback();
+                self.audio_error = Some(format!("emulated 0x06 preview failed: {err}"));
+            }
+        }
     }
 
     /// Copy the session mute state into a freshly built engine, so Play/Play here
@@ -2783,6 +2924,7 @@ impl OliTrackerApp {
         // (the wavetable one: 0x04's PCM loop is padded to the identical 200).
         let shared = Arc::new(Mutex::new(AudioShared {
             engine: None,
+            emulated: None,
             voices: PreviewBank::with_freq_table(song_freq_table(&self.song)),
             host_rate: self.host_rate,
             tick_cycles: measured_tick_cycles(&self.song, false),
@@ -2833,6 +2975,7 @@ impl OliTrackerApp {
         if let Some(shared) = &self.audio {
             if let Ok(mut guard) = shared.lock() {
                 guard.engine = None;
+                guard.emulated = None;
                 guard.voices.release_all();
             }
         }
@@ -5892,12 +6035,31 @@ mod tests {
         song
     }
 
+    /// Minimal authored 0x06 song (one 4-row order, note on channel 0).
+    fn authored_0x06_song() -> Song {
+        let mut song = Song::new(Target::Th3V06);
+        song.bpm = 120;
+        song.pattern_length = 4;
+        song.patterns = vec![
+            vec![Pattern::new(4)],
+            vec![Pattern::new(4)],
+            vec![Pattern::new(4)],
+        ];
+        song.orders = vec![[0, 0, 0]];
+        let row = &mut song.patterns[0][0].rows[0];
+        row.note = Some(36);
+        row.instrument = Some(0);
+        row.volume = Some(15);
+        song
+    }
+
     /// A built mixer state **without opening a device**: `ensure_audio` returns an
     /// existing `audio`, so the UI can be driven against the engine the callback
     /// would render (the audio tests do the same).
     fn fake_audio(song: &Song) -> Arc<Mutex<AudioShared>> {
         Arc::new(Mutex::new(AudioShared {
             engine: Some(Engine::new(Arc::new(song.clone()), 48_000, true)),
+            emulated: None,
             voices: PreviewBank::with_freq_table(song_freq_table(&song)),
             host_rate: 48_000,
             tick_cycles: 160.0,
@@ -6017,6 +6179,138 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 0x06 emulated preview engine (opt-in, session state) --------------
+
+    #[test]
+    fn engine_mode_is_session_state_target_gated_and_resets_on_song_load() {
+        let mut app = blank();
+        assert_eq!(app.engine_mode, EngineMode::Measured, "Measured is the default");
+        assert!(!app.engine_mode_available(), "not offered on non-0x06 targets");
+        assert_eq!(app.effective_engine_mode(), EngineMode::Measured);
+        app.set_engine_mode(EngineMode::Emulated);
+        assert_eq!(
+            app.engine_mode,
+            EngineMode::Measured,
+            "a non-0x06 target rejects Emulated"
+        );
+
+        app.set_target(Target::Th3V06);
+        assert!(app.engine_mode_available());
+        let undo_before = app.undo.depth();
+        let song_before = save::save_to_string(&app.song);
+        app.set_engine_mode(EngineMode::Emulated);
+        assert_eq!(app.engine_mode, EngineMode::Emulated);
+        assert_eq!(app.undo.depth(), undo_before, "engine mode is not an undo step");
+        assert_eq!(
+            save::save_to_string(&app.song),
+            song_before,
+            "engine mode is not song data"
+        );
+
+        // Leaving 0x06 drops the emulated selection; forcing the field still
+        // resolves to Measured on every other target.
+        app.set_target(Target::Th3V04);
+        assert_eq!(app.engine_mode, EngineMode::Measured);
+        app.song.target = Target::Th3V06;
+        app.engine_mode = EngineMode::Emulated;
+        app.song.target = Target::Th3V04;
+        assert_eq!(app.effective_engine_mode(), EngineMode::Measured);
+
+        let dir = temp_dir("engine_mode_reset");
+        let project = dir.join("song.olt");
+        atomic_save(&Song::new(Target::Th3V06), &project).expect("write the project");
+        let mut app = blank();
+        app.song.target = Target::Th3V06;
+        app.engine_mode = EngineMode::Emulated;
+        app.apply_browser_choice(FileKind::Project, crate::fs_browse::Mode::Open, &project)
+            .expect("the project opens");
+        assert_eq!(
+            app.engine_mode,
+            EngineMode::Measured,
+            "opening a project resets the engine mode"
+        );
+
+        let bin = dir.join("tune.bin");
+        std::fs::write(&bin, exported_v03()).expect("write the bin");
+        app.song.target = Target::Th3V06;
+        app.engine_mode = EngineMode::Emulated;
+        app.import_bin(&bin).expect("the bin imports");
+        assert_eq!(
+            app.engine_mode,
+            EngineMode::Measured,
+            "importing a song resets the engine mode"
+        );
+
+        app.song.target = Target::Th3V06;
+        app.engine_mode = EngineMode::Emulated;
+        app.new_song();
+        assert_eq!(
+            app.engine_mode,
+            EngineMode::Measured,
+            "a new project resets the engine mode"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changing_engine_mode_stops_playback() {
+        let mut app = blank();
+        app.song.target = Target::Th3V06;
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio(&app.song));
+        app.start_playback();
+        assert!(app.playing, "measured playback started");
+
+        app.set_engine_mode(EngineMode::Emulated);
+        assert!(!app.playing, "changing engine while playing stops the transport");
+        assert_eq!(app.playing_position(), None, "the playhead is reset to idle");
+        {
+            let shared = app.audio.as_ref().unwrap().lock().unwrap();
+            assert!(shared.engine.is_none(), "the measured engine was cleared");
+            assert!(shared.emulated.is_none(), "no emulated source was started yet");
+        }
+        assert_eq!(app.engine_mode, EngineMode::Emulated);
+
+        app.set_engine_mode(EngineMode::Measured);
+        assert!(!app.playing, "changing mode while stopped does not start playback");
+        assert_eq!(app.engine_mode, EngineMode::Measured);
+    }
+
+    #[test]
+    fn emulated_0x06_preview_produces_non_silent_samples_through_shared_mixer() {
+        let mut app = blank();
+        app.song = authored_0x06_song();
+        app.pattern_len_edit = app.song.pattern_length as u32;
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio(&app.song));
+        app.engine_mode = EngineMode::Emulated;
+
+        app.start_playback();
+        assert!(app.playing, "emulated playback started");
+        assert!(app.audio_error.is_none(), "{:?}", app.audio_error);
+        {
+            let mut guard = app.audio.as_ref().unwrap().lock().unwrap();
+            assert!(
+                guard.engine.is_none(),
+                "the measured engine is not the song source in Emulated mode"
+            );
+            assert!(
+                guard.emulated.as_ref().is_some_and(|e| e.is_active()),
+                "the rendered 6809 buffer is installed as the second source"
+            );
+            let samples: Vec<u8> = (0..4_000).map(|_| guard.next_dac()).collect();
+            assert!(
+                samples.iter().any(|&d| d > 0),
+                "the serialized authored 0x06 song must sound through the 6809 player"
+            );
+        }
+
+        app.stop_playback();
+        let shared = app.audio.as_ref().unwrap().lock().unwrap();
+        assert!(shared.emulated.is_none(), "stopping clears the emulated source");
     }
 
     #[test]

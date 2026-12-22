@@ -88,8 +88,12 @@ pub enum PlayerError {
     UnsupportedTarget(Target),
     /// The song targets 0x06 but has no imported raw payload.
     MissingRawSong,
+    /// Authored 0x06 serialization failed before playback.
+    Serialize(String),
     /// Sample rate must be non-zero.
     InvalidSampleRate(u32),
+    /// Render duration must be finite, non-negative and fit in memory.
+    InvalidDuration,
     /// The reset path never performed its first `$A7CD` write.
     BootTimeout { cycles: u64 },
     /// The player never wrote `$A7CD` after its reset-path boot write.
@@ -123,8 +127,14 @@ impl fmt::Display for PlayerError {
                 f,
                 "song has no raw 0x06 payload (import the 0x06 .bin in memory first)"
             ),
+            PlayerError::Serialize(message) => {
+                write!(f, "cannot serialize authored 0x06 song: {message}")
+            }
             PlayerError::InvalidSampleRate(rate) => {
                 write!(f, "sample rate must be non-zero (got {rate})")
+            }
+            PlayerError::InvalidDuration => {
+                write!(f, "render duration must be finite and non-negative")
             }
             PlayerError::BootTimeout { cycles } => write!(
                 f,
@@ -361,6 +371,62 @@ impl Player {
         let raw = song.v06_raw.as_deref().ok_or(PlayerError::MissingRawSong)?;
         self.render_raw(raw, out_rate, frames)
     }
+
+    /// Render an authored or imported 0x06 [`Song`] for `seconds` at `out_rate`.
+    ///
+    /// Imported songs use their retained [`Song::v06_raw`] bytes; authored
+    /// songs are serialized in memory with [`crate::th3_v06::serialize_v06`]
+    /// first. The player template code and the payload are spliced into one
+    /// image at [`Mc6809PlayerSpec::song_image_offset`], then the existing
+    /// capture/resample pipeline renders it.
+    ///
+    /// The output length is `round(seconds * out_rate)` frames; zero seconds
+    /// returns an empty buffer. Non-finite/negative durations and zero rates
+    /// are rejected instead of producing a truncated or malformed render.
+    pub fn render_authored(
+        &self,
+        song: &Song,
+        seconds: f64,
+        out_rate: u32,
+    ) -> Result<Vec<f32>, PlayerError> {
+        if song.target != Target::Th3V06 {
+            return Err(PlayerError::UnsupportedTarget(song.target));
+        }
+        if out_rate == 0 {
+            return Err(PlayerError::InvalidSampleRate(out_rate));
+        }
+        if !seconds.is_finite() || seconds < 0.0 {
+            return Err(PlayerError::InvalidDuration);
+        }
+        let frames_f = seconds * out_rate as f64;
+        if !frames_f.is_finite() || frames_f < 0.0 || frames_f > usize::MAX as f64 {
+            return Err(PlayerError::InvalidDuration);
+        }
+        let frames = frames_f.round() as usize;
+        if frames == 0 {
+            return Ok(Vec::new());
+        }
+
+        let serialized;
+        let raw: &[u8] = match song.v06_raw.as_deref() {
+            Some(raw) => raw,
+            None => {
+                serialized = crate::th3_v06::serialize_v06(song)
+                    .map_err(PlayerError::Serialize)?;
+                &serialized
+            }
+        };
+
+        // Splice the template code and the payload at the song offset, the
+        // same image shape `Player::from_image` consumes. The rehydrated player
+        // runs the shared capture/resample pipeline on the validated payload.
+        let mut image = Vec::with_capacity(self.spec.song_image_offset + raw.len());
+        image.extend_from_slice(&self.code);
+        debug_assert_eq!(image.len(), self.spec.song_image_offset);
+        image.extend_from_slice(raw);
+        let player = Self::with_code(self.spec, &image)?;
+        player.render_raw(raw, out_rate, frames)
+    }
 }
 
 fn validate_song_bytes(raw: &[u8], max: usize, variant: u8) -> Result<(), PlayerError> {
@@ -427,6 +493,27 @@ fn frame_cycle(frame: usize, out_rate: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::import_th3;
+    use crate::song::Pattern;
+    use crate::th3_v06::serialize_v06;
+
+    /// Minimal authored 0x06 song matching `tests/th3_v06_serialize.rs`.
+    fn authored_v06_song() -> Song {
+        let mut song = Song::new(Target::Th3V06);
+        song.bpm = 120;
+        song.pattern_length = 4;
+        song.patterns = vec![
+            vec![Pattern::new(4)],
+            vec![Pattern::new(4)],
+            vec![Pattern::new(4)],
+        ];
+        song.orders = vec![[0, 0, 0]];
+        let row = &mut song.patterns[0][0].rows[0];
+        row.note = Some(36);
+        row.instrument = Some(0);
+        row.volume = Some(15);
+        song
+    }
 
     #[test]
     fn frame_cycle_matches_floor_timebase() {
@@ -459,5 +546,74 @@ mod tests {
             Err(PlayerError::InvalidSampleRate(0))
         );
         assert_eq!(resample_dac(&events, 1_000, 0).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn render_authored_matches_the_serializer_golden_capture() {
+        const RATE: u32 = 48_000;
+        const SECONDS: f64 = 0.5;
+        const FRAMES: usize = (RATE as usize) / 2;
+        const CAPTURE_CYCLES: u64 = 500_000;
+
+        let song = authored_v06_song();
+        let player = Player::from_spec(&PLAYER_FX06).expect("load catalog player");
+        let rendered = player
+            .render_authored(&song, SECONDS, RATE)
+            .expect("render authored 0x06");
+
+        let bin = serialize_v06(&song).expect("serialize authored 0x06");
+        let mut image = PLAYER_FX06.image[..PLAYER_FX06.song_image_offset].to_vec();
+        image.extend_from_slice(&bin);
+        assert_eq!(&image[PLAYER_FX06.song_image_offset..], bin.as_slice());
+
+        let from_image = Player::from_image(&image).expect("load template + payload image");
+        let golden = from_image
+            .capture(&bin, CAPTURE_CYCLES)
+            .expect("golden serializer capture");
+        let catalog = player
+            .capture(&bin, CAPTURE_CYCLES)
+            .expect("catalog capture");
+        assert_eq!(
+            golden.dac, catalog.dac,
+            "serializer golden capture must match the catalog player"
+        );
+
+        let expected_dac = resample_dac(&golden.dac, RATE, FRAMES).expect("resample golden");
+        let expected: Vec<f32> = expected_dac
+            .into_iter()
+            .map(crate::engine::dac_to_sample)
+            .collect();
+        assert_eq!(
+            rendered, expected,
+            "render_authored must equal the serializer golden capture pipeline"
+        );
+    }
+
+    #[test]
+    fn render_authored_imported_song_matches_render_song() {
+        const RATE: u32 = 48_000;
+        const SECONDS: f64 = 0.25;
+        const FRAMES: usize = (RATE as usize) / 4;
+
+        let raw = &PLAYER_FX06.image[PLAYER_FX06.song_image_offset..];
+        let imported = import_th3::import(raw).expect("import fx fixture");
+        assert!(imported.song.v06_raw.is_some(), "raw payload retained");
+
+        let player = Player::from_spec(&PLAYER_FX06).expect("load catalog player");
+        let via_authored = player
+            .render_authored(&imported.song, SECONDS, RATE)
+            .expect("render imported through render_authored");
+        let via_song = player
+            .render_song(&imported.song, RATE, FRAMES)
+            .expect("render imported through render_song");
+        assert_eq!(
+            via_authored, via_song,
+            "imported songs must use their retained raw bytes"
+        );
+
+        assert_eq!(
+            player.render_authored(&Song::new(Target::Th3V03), SECONDS, RATE),
+            Err(PlayerError::UnsupportedTarget(Target::Th3V03))
+        );
     }
 }
