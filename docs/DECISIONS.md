@@ -358,10 +358,11 @@ byte-identical.
     modelling stays in THOMSON_DAC.md; DCmoto capture remains the ground-truth 
     validator. Roll-out: spike 0x05 → fx06 → 0x03/0x04, both paths green at every step.
     The 0x06 offline renderer (`mc6809_player` + `Player::from_spec` +
-    `Mc6809PlayerSpec` catalog) has landed as its first step. The earlier
-    display number "122.654 cycles/row" from the measured Engine model is
-    withdrawn as a hardware figure — it was the synth-average of the model,
-    not a measured fx property.
+    `Mc6809PlayerSpec` catalog) has landed as its first step. The authored
+    in-memory serialization path has landed (`core::th3_v06::serialize_v06`);
+    `th3::export(Th3V06)` remains refused. The earlier display number "122.654
+    cycles/row" from the measured Engine model is withdrawn as a hardware
+    figure — it was the synth-average of the model, not a measured fx property.
 
 ## fx06 MainLoop timing
 

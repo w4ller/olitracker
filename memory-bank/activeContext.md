@@ -1338,3 +1338,25 @@ cross-validation (Decision 21); the golden-output snapshot test for the
   (observed `[-354,+1142]`). Option C pins the bound, Engine model rows,
   204-class counts and one default-path 48 kHz/10 s WAV checksum in
   `core/tests/fx06_golden.rs`; docs `PLAYER_TIMING.md` §11.
+
+## Authored 0x06 in-memory TH3 byte serializer (done)
+
+- New `core/src/th3_v06.rs`: `pub fn serialize_v06(song: &Song) ->
+  Result<Vec<u8>, String>` packs the canonical `engine::authored_v06_bundle`
+  assets and channel-2 kit, plus quantized `Song::wavetables`, into the exact
+  0x06 layout (15-byte header, tempo/order tables, pattern directory/data,
+  wavetable blocks, 97-entry frequency table, PCM increments, 16×22 volume
+  rows, contiguous byte-addressed sample directory/data). `SONG_MAX` is the
+  pinned player payload window `0x2F00` (`$3100..$5FFF`); overflow returns a
+  clear error instead of a truncated file.
+- Visibility-only refactor: `engine::authored_v06_bundle` is now `pub(crate)`
+  so the serializer and `Engine::new` use one synthesis path. Engine playback
+  behaviour, player spec, `V06Playback`, importer and fixtures are unchanged;
+  `th3::export(Th3V06)` is still refused and the serializer writes nothing to
+  disk.
+- Tests: `core/tests/th3_v06_serialize.rs` (4 tests) pin layout/section sums,
+  directory offsets, canonical table/record parity, contiguous kit directory,
+  both fixture classes (`0x0D` wavetable-only and `0xF0` mixed kit), re-import
+  exact byte echo (`Song::v06_raw`/`th3_v06`), Engine preview equality and a
+  real 6809 `Player::from_image` capture. Docs: `TH3_FORMAT.md` §0x06,
+  `DECISIONS.md` 21.

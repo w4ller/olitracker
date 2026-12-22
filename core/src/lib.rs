@@ -11,6 +11,7 @@
 //! - [`preview`]: polyphonic keyboard-audition voices on the same DAC budget
 //! - [`sample_edit`]: source-resolution sample edits (trim/cut/reverse/fades…)
 //! - [`th3`]: TH3 binary exporter (byte-compatible with the olitracker3v exporters)
+//! - [`th3_v06`]: in-memory TH3 0x06 serializer for authored songs (Decision 21)
 //! - [`import_th3`]: TH3 (`.bin`) importer with round-trip self-check
 //! - [`save`]: `.olt` project save/load (versioned, std-only text format)
 //! - [`sha256`]: std-only SHA-256, used to label an imported `.bin`
@@ -30,6 +31,7 @@ pub mod save;
 pub mod sha256;
 pub mod song;
 pub mod th3;
+pub mod th3_v06;
 pub mod variant;
 pub mod volume;
 pub mod wav;

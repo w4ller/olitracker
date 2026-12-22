@@ -1069,7 +1069,10 @@ fn synthesize_v06_patterns(song: &Song, ch: usize, kit: &V06Kit) -> Vec<Vec<crat
 /// instrument selects its kit index (bit 7 clear) from [`authored_v06_kit`],
 /// a wavetable instrument sets [`WAVETABLE_MARKER`], and a sample instrument
 /// whose sample is missing keeps the safe wavetable fallback.
-fn authored_v06_bundle(song: &Song) -> (Th3V06Assets, V06Kit) {
+///
+/// `pub(crate)` so [`crate::th3_v06::serialize_v06`] packs the exact same
+/// canonical assets and kit the preview engine uses (no second synthesis path).
+pub(crate) fn authored_v06_bundle(song: &Song) -> (Th3V06Assets, V06Kit) {
     let kit = authored_v06_kit(song);
     let freq_table = freq::generate_freq_table(freq::REF_NOTE, freq::REF_V04);
     let mut pcm_increments = [0u32; crate::fx::FREQ_ENTRIES];

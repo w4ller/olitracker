@@ -1124,6 +1124,18 @@
       bounded (`[-400,+1200]` after the known 204-cycle MainLoop term); pin
       model rows, 204-class counts and the default 48 kHz/10 s WAV checksum in
       `core/tests/fx06_golden.rs`; docs `PLAYER_TIMING.md` §11.
+- [x] **Authored 0x06 in-memory TH3 byte serializer (Decision 21):** new
+      `core/src/th3_v06.rs` `serialize_v06` packs the canonical
+      `engine::authored_v06_bundle` assets/kit + quantized wavetables into the
+      exact 0x06 layout (header, tempo/order tables, pattern directory/data,
+      wavetables, 97-entry freq, PCM increments, 16×22 volume rows, contiguous
+      sample directory/data). `engine::authored_v06_bundle` became `pub(crate)`
+      (visibility only; Engine path unchanged); `SONG_MAX = 0x2F00` overflow
+      errors clearly; `th3::export(Th3V06)` stays refused. Tests
+      `core/tests/th3_v06_serialize.rs` (4) cover structure/content parity,
+      mixed-kit directory, `0x0D`/`0xF0` round-trip + re-import exact echo,
+      Engine preview equality, 6809 `Player::from_image` capture and overflow.
+      Docs `TH3_FORMAT.md` §0x06, `DECISIONS.md` 21.
 
 ## In progress
 - [ ] Docs commit recording the 0x06 renderer v1 landing (this one).

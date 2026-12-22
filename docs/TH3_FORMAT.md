@@ -225,9 +225,13 @@ channel. No volume table (the player has no volume handling).
 > synthesized at `Engine::new` using the same resolved bytes/5000 Hz rate as the
 > 0x04 exporter, with a byte-addressed contiguous `(offset, length, loopStart)`
 > directory (no alignment padding; `loopStart` carried, playback currently
-> one-shot like imported kits). `th3::export(Th3V06)` is deliberately refused —
-> there is no exporter — so 0x03/0x04/0x05 remain the only export targets. The
-> layout below is the ground truth for the importer and the preview engine.
+> one-shot like imported kits). An **in-memory serializer** for authored songs
+> (`core::th3_v06::serialize_v06`, Decision 21) packs the same canonical
+> assets/kit into the exact layout below as the preview/serialization path; it
+> writes nothing to disk and does not enable `th3::export(Th3V06)`, which stays
+> deliberately refused, so 0x03/0x04/0x05 remain the only export targets. The
+> layout below is the ground truth for the importer, serializer and preview
+> engine.
 >
 > Everything below is transcribed from the player's own decode code. Where the
 > player only *reads* a table the format does not constrain (frequency values,
