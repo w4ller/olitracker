@@ -1119,6 +1119,12 @@
       `ee53915`, `f8afd22`, `42a4222`); rendering is 100x-class (offline). No
       interleaved emulation or real-time preview exists.
 
+- [x] **0x06 fast-path cross-validation + Engine golden:** rows 0..=63 probe on
+      both committed fixtures; Option C accepts the residual as unexplained but
+      bounded (`[-400,+1200]` after the known 204-cycle MainLoop term); pin
+      model rows, 204-class counts and the default 48 kHz/10 s WAV checksum in
+      `core/tests/fx06_golden.rs`; docs `PLAYER_TIMING.md` §11.
+
 ## In progress
 - [ ] Docs commit recording the 0x06 renderer v1 landing (this one).
 - [ ] Clean up the asm-sibling checkout that keeps failing `songs_conformance`.

@@ -1329,3 +1329,12 @@ Next pending: this docs commit; the asm-sibling checkout cleanup that keeps
 failing `songs_conformance`; re-title the row-model residual as fast-path
 cross-validation (Decision 21); the golden-output snapshot test for the
 `Engine`.
+
+## 0x06 fast-path cross-validation (done)
+
+- Probe rows 0..=63 on both committed fixtures: the residual is dominated by
+  the known 204-cycle MainLoop class (`591 * 4 = 2364` cycles on 60/64 fx and
+  32/64 synth rows); after that term every row is inside `[-400,+1200]` cycles
+  (observed `[-354,+1142]`). Option C pins the bound, Engine model rows,
+  204-class counts and one default-path 48 kHz/10 s WAV checksum in
+  `core/tests/fx06_golden.rs`; docs `PLAYER_TIMING.md` §11.

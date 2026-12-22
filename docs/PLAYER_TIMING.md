@@ -490,7 +490,7 @@ checkout), `cargo test -p olitracker-core --test fx06_duration -- --ignored`:
 (Δ ≈ **-0.02 BPM**), confirming the ZOH clock is a property of the player model,
 not of how the `.bin` was authored.
 
-### Open item: measured residual (NOT modelled, NOT tuned)
+### Fast-path cross-validation: measured residual (bounded, not tuned)
 
 The model is structural; it does **not** reproduce the DCmoto capture exactly and
 must not be bent to it. Against the 20 DCmoto `NextRow -> NextRow` deltas:
@@ -504,9 +504,78 @@ must not be bent to it. Against the 20 DCmoto `NextRow -> NextRow` deltas:
 - the per-channel NextRow split only covers the four classes in this file; a
   channel-2 wavetable decode reuses channel 1's `+177` (not measured on its own).
 
-Treat these as open. Re-run the **Protocol (DCmoto)** above to fill the result
-table, then decide whether the residual is a clock/`ComputeTicks` correction or a
-capture artefact - never by adding a fudge term to `V06_ROW_FIXED_CYCLES`.
+These observations stay open as historical DCmoto evidence. The Engine fast
+path is cross-validated against the deterministic 6809 capture below and the
+residual is **unexplained but bounded** (Option C); no fudge term was added to
+`V06_ROW_FIXED_CYCLES`.
+
+### Fast-path cross-validation probe (rows 0..=63)
+
+Temporary probe `core/tests/v06_residual_probe.rs` (deleted after the report):
+for each committed fixture, drive
+`Mc6809Player::from_spec(PLAYER_FX06).capture()` over rows 0..=63 and compare
+each full DAC-write period (`dac[(row+1)*591].cycle - dac[row*591].cycle`) with
+the Engine's implied row time (`Engine::v06_row_cycles()` driven at 5 kHz on the
+default hardware-timing path). The model under test is the §11 structural model
+(`spr * 200 + 4172 + NextRow`, mean 122640.25 cycles fx / 122654.38 synth);
+`Timing::for_target(Th3V06).row_overhead_cycles = 390.5` is the authored
+tempo-formula mirror of 0x04 and is not this row clock.
+
+Summary (mean over 64 rows; 204-class = modal internal DAC-write gap 204):
+
+| fixture | real mean | model mean | residual mean | 204-class rows | post-204 mean | raw residual min..max | post-204 min..max |
+|---------|----------:|-----------:|--------------:|---------------:|--------------:|----------------------:|------------------:|
+| fx `spike_6809_main_pcm_loop_fx06.bin` | 125064.86 | 122640.25 | **+2424.61** | 60/64 | +208.36 | +205..+2849 | -259..+549 |
+| synth `spike_6809_main_pcm_loop_fx06_synth.bin` | 124103.20 | 122654.38 | **+1448.83** | 32/64 | +266.83 | -174..+3506 | -354..+1142 |
+
+`post-204` subtracts the known `spr * (204 - 200) = 591 * 4 = 2364`-cycle
+MainLoop term on a 204-class row. That class alone accounts for 2216.25 of the
+fx residual mean and 1182.00 of the synth residual mean; the remaining
+per-row component stays within `[-400, +1200]` cycles.
+
+Per record path class (`ch0/ch1/ch2`; Full = full record decode, Fade =
+volume-only record, Keep = `0xFE`/legacy `0xFF`, Carry = RLE carry row):
+
+| fixture | gap class | path classes | rows | real mean | model mean | residual mean |
+|---------|-----------|--------------|-----:|----------:|-----------:|--------------:|
+| fx | 200 | Keep/Carry/Full | 4 | 123271.50 | 122897.00 | +374.50 |
+| fx | 204 | Keep/Carry/Carry | 58 | 125184.50 | 122618.00 | +2566.50 |
+| fx | 204 | Carry/Carry/Carry (row 58) | 1 | 125185.00 | 122470.00 | +2715.00 |
+| fx | 204 | Full/Full/Keep (row 0) | 1 | 125179.00 | 123074.00 | +2105.00 |
+| synth | 200 | Fade/Keep/Carry (rows 8, 40) | 2 | 122808.00 | 122795.00 | +13.00 |
+| synth | 200 | Full/Full/Full (rows 0, 32) | 2 | 122867.50 | 122972.00 | -104.50 |
+| synth | 200 | Full/Carry/Carry | 8 | 122833.00 | 122618.00 | +215.00 |
+| synth | 200 | Keep/Carry/Carry | 20 | 122941.90 | 122618.00 | +323.90 |
+| synth | 204 | Fade/Full/Carry + Fade/Keep/Carry | 2 | 125184.00 | 122795.00 | +2389.00 |
+| synth | 204 | Full/Full/Full | 2 | 125132.00 | 123074.00 | +2058.00 |
+| synth | 204 | Full/Carry/Carry | 8 | 125212.00 | 122618.00 | +2594.00 |
+| synth | 204 | Keep/Carry/Carry | 20 | 125371.20 | 122618.00 | +2753.20 |
+
+**Decision: Option C - accept and pin a bound.** Option A does not apply: the
+residual is structural and far outside the old +529.5-cycle note. Option B
+(path-class-weighted `NextRow`) cannot close it either: the dominant term is
+the 204-cycle **MainLoop** path (already characterised and not a `NextRow`
+branch), the remaining per-row deltas vary even within one class
+(`Keep/Carry/Carry` on gap-200 synth rows spans +184..+924), and this
+milestone's scope excludes `V06Playback`/the imported path. Changing constants
+or weighting only the authored synthesis would violate DECISIONS 18. The
+residual is therefore documented as **unexplained but bounded**, not tuned:
+every row stays within `[-400, +1200]` cycles after the 204 term (observed
+`[-354, +1142]`), i.e. within about -0.33%/+1.0% of a 122618-cycle row, and the
+mean post-204 residual is pinned to ±2 cycles. Any future move outside the
+bound fails in `core/tests/fx06_golden.rs` with the fixture and row named.
+
+`core/tests/fx06_golden.rs` (std-only, deterministic) pins: fixture length +
+first/last 64-byte SHA-256 for both committed fixtures; the Engine model period
+at every row 0..=63 (fx mean 122640.25, synth mean 122654.375); the 204-class
+counts 60/64 and 32/64; the bounded residual above; and one output checksum
+(16-bit mono WAV SHA-256
+`ce51b3d712be41b2ad59286b85b2e3243254c900f32d1416593dd438153db806`) for the fx
+fixture rendered through the **Engine default** path for 10 s at 48 kHz.
+Hardware-default mode only: clean preview
+(`Engine::set_v06_hardware_timing(false)`) is excluded by design because it
+deliberately bypasses the measured row overhead (the raw `spr * 200` loop) and
+is pinned separately by `fx06_duration.rs`.
 
 ### Offline renderer v1 (landed)
 
