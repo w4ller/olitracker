@@ -346,6 +346,8 @@ def load_manifest(path):
 
     banking = require(data, "banking", where)
     banking_where = where + ".banking"
+    if not isinstance(banking, dict):
+        fail("%s: expected an object" % banking_where)
     banking_notes_raw = require(banking, "notes", banking_where)
     if not isinstance(banking_notes_raw, list) or not banking_notes_raw:
         fail("%s.notes: expected a non-empty list" % banking_where)
@@ -354,6 +356,65 @@ def load_manifest(path):
         if not isinstance(note, str) or not note:
             fail("%s.notes[%d]: expected a non-empty string" % (banking_where, i))
         banking_notes.append(note)
+    banking_mode_explicit = "mode" in banking
+    banking_mode = banking.get("mode", "banked")
+    if not isinstance(banking_mode, str) or banking_mode not in ("banked", "unbanked"):
+        fail(
+            "%s.mode: expected 'banked' or 'unbanked', got %r"
+            % (banking_where, banking_mode)
+        )
+    banked_keys = (
+        "window_lo",
+        "window_hi",
+        "entry_page",
+        "fine_table_page",
+        "fine_table_base",
+        "fine_table_end",
+        "read_fake",
+    )
+    if banking_mode == "unbanked":
+        for key in banked_keys:
+            if key in banking:
+                fail(
+                    "%s.%s: not allowed with mode 'unbanked'"
+                    % (banking_where, key)
+                )
+        bank_window_lo = bank_window_hi = None
+        bank_entry_page = fine_table_page = None
+        fine_table_base = fine_table_end = None
+        bank_read_fake = None
+    else:
+        bank_window_lo = parse_int(
+            require(banking, "window_lo", banking_where), banking_where + ".window_lo", 16
+        )
+        bank_window_hi = parse_int(
+            require(banking, "window_hi", banking_where), banking_where + ".window_hi", 16
+        )
+        bank_entry_page = parse_int(
+            require(banking, "entry_page", banking_where),
+            banking_where + ".entry_page",
+            8,
+        )
+        fine_table_page = parse_int(
+            require(banking, "fine_table_page", banking_where),
+            banking_where + ".fine_table_page",
+            8,
+        )
+        fine_table_base = parse_int(
+            require(banking, "fine_table_base", banking_where),
+            banking_where + ".fine_table_base",
+            16,
+        )
+        fine_table_end = parse_int(
+            require(banking, "fine_table_end", banking_where),
+            banking_where + ".fine_table_end",
+            16,
+        )
+        bank_read_fake = parse_int(
+            require(banking, "read_fake", banking_where),
+            banking_where + ".read_fake",
+            8,
+        )
 
     return {
         "name": name,
@@ -392,37 +453,15 @@ def load_manifest(path):
         "pcm_loop_sentinel": pcm_loop_sentinel,
         "pcm_loop": pcm_loop,
         "pcm_wavetable_marker": pcm_wavetable_marker,
-        "bank_window_lo": parse_int(
-            require(banking, "window_lo", banking_where), banking_where + ".window_lo", 16
-        ),
-        "bank_window_hi": parse_int(
-            require(banking, "window_hi", banking_where), banking_where + ".window_hi", 16
-        ),
-        "bank_entry_page": parse_int(
-            require(banking, "entry_page", banking_where),
-            banking_where + ".entry_page",
-            8,
-        ),
-        "fine_table_page": parse_int(
-            require(banking, "fine_table_page", banking_where),
-            banking_where + ".fine_table_page",
-            8,
-        ),
-        "fine_table_base": parse_int(
-            require(banking, "fine_table_base", banking_where),
-            banking_where + ".fine_table_base",
-            16,
-        ),
-        "fine_table_end": parse_int(
-            require(banking, "fine_table_end", banking_where),
-            banking_where + ".fine_table_end",
-            16,
-        ),
-        "bank_read_fake": parse_int(
-            require(banking, "read_fake", banking_where),
-            banking_where + ".read_fake",
-            8,
-        ),
+        "banking_mode": banking_mode,
+        "banking_mode_explicit": banking_mode_explicit,
+        "bank_window_lo": bank_window_lo,
+        "bank_window_hi": bank_window_hi,
+        "bank_entry_page": bank_entry_page,
+        "fine_table_page": fine_table_page,
+        "fine_table_base": fine_table_base,
+        "fine_table_end": fine_table_end,
+        "bank_read_fake": bank_read_fake,
         "banking_notes": banking_notes,
     }
 
@@ -448,16 +487,21 @@ def render_player(player):
         "    image_base: 0x%04X," % player["image_base"],
         "    entry: 0x%04X," % player["entry"],
         "    song_image_offset: 0x%04X," % player["song_image_offset"],
-        "    // `$%04X..$%04X`: `$%04X..$%04X` is banked-window page %d's lower half and"
-        % (
-            player["song_base"],
-            player["song_limit"] - 1,
-            player["bank_window_lo"],
-            player["song_limit"] - 1,
-            player["bank_entry_page"],
-        ),
-        "    // `$%04X` starts the fixed fine-pitch table page."
-        % player["fine_table_base"],
+    ]
+    if player["banking_mode"] == "banked":
+        lines += [
+            "    // `$%04X..$%04X`: `$%04X..$%04X` is banked-window page %d's lower half and"
+            % (
+                player["song_base"],
+                player["song_limit"] - 1,
+                player["bank_window_lo"],
+                player["song_limit"] - 1,
+                player["bank_entry_page"],
+            ),
+            "    // `$%04X` starts the fixed fine-pitch table page."
+            % player["fine_table_base"],
+        ]
+    lines += [
         "    song_max: 0x%04X - 0x%04X,"
         % (player["song_limit"], player["song_base"]),
         "    stack_init: 0x%04X," % player["stack_init"],
@@ -547,24 +591,36 @@ def render_player(player):
         "/// `insIdx` marker selecting wavetable instead of PCM on channel 2.",
         "pub const %s_PCM_WAVETABLE_MARKER: u8 = 0x%02X;"
         % (prefix, player["pcm_wavetable_marker"]),
-        "/// Banked-window low address.",
-        "pub const %s_BANK_WINDOW_LO: u16 = 0x%04X;"
-        % (prefix, player["bank_window_lo"]),
-        "/// Banked-window high address.",
-        "pub const %s_BANK_WINDOW_HI: u16 = 0x%04X;"
-        % (prefix, player["bank_window_hi"]),
-        "/// Startup bank page the player saves and restores.",
-        "pub const %s_BANK_ENTRY_PAGE: u8 = %d;" % (prefix, player["bank_entry_page"]),
-        "/// Bank page holding the fine-pitch table.",
-        "pub const %s_FINE_TABLE_PAGE: u8 = %d;" % (prefix, player["fine_table_page"]),
-        "/// Fixed fine-pitch table base address.",
-        "pub const %s_FINE_TABLE_BASE: u16 = 0x%04X;"
-        % (prefix, player["fine_table_base"]),
-        "/// Fixed fine-pitch table inclusive end address.",
-        "pub const %s_FINE_TABLE_END: u16 = 0x%04X;"
-        % (prefix, player["fine_table_end"]),
-        "/// Value read back from the write-only bank-enable register.",
-        "pub const %s_BANK_READ_FAKE: u8 = 0x%02X;" % (prefix, player["bank_read_fake"]),
+    ]
+    if player["banking_mode"] == "banked":
+        lines += [
+            "/// Banked-window low address.",
+            "pub const %s_BANK_WINDOW_LO: u16 = 0x%04X;"
+            % (prefix, player["bank_window_lo"]),
+            "/// Banked-window high address.",
+            "pub const %s_BANK_WINDOW_HI: u16 = 0x%04X;"
+            % (prefix, player["bank_window_hi"]),
+            "/// Startup bank page the player saves and restores.",
+            "pub const %s_BANK_ENTRY_PAGE: u8 = %d;" % (prefix, player["bank_entry_page"]),
+            "/// Bank page holding the fine-pitch table.",
+            "pub const %s_FINE_TABLE_PAGE: u8 = %d;" % (prefix, player["fine_table_page"]),
+            "/// Fixed fine-pitch table base address.",
+            "pub const %s_FINE_TABLE_BASE: u16 = 0x%04X;"
+            % (prefix, player["fine_table_base"]),
+            "/// Fixed fine-pitch table inclusive end address.",
+            "pub const %s_FINE_TABLE_END: u16 = 0x%04X;"
+            % (prefix, player["fine_table_end"]),
+            "/// Value read back from the write-only bank-enable register.",
+            "pub const %s_BANK_READ_FAKE: u8 = 0x%02X;"
+            % (prefix, player["bank_read_fake"]),
+        ]
+    if player["banking_mode_explicit"]:
+        lines += [
+            "/// Banking mode from the manifest.",
+            "pub const %s_BANKING_MODE: &str = %s;"
+            % (prefix, rust_str(player["banking_mode"])),
+        ]
+    lines += [
         "/// Banking behavior notes from the manifest.",
         "pub const %s_BANKING_NOTES: &[&str] = &[" % prefix,
     ]

@@ -9,6 +9,35 @@ The 0x06 player (`fx06.json`) is complete. `v03.json` and `v04.json` are TODO
 stubs: the generator reads and validates their identity but skips them until
 `status` becomes `"ready"` and every field is filled.
 
+## Banking modes
+
+`banking.mode` is optional. Omitting it means `"banked"`, the legacy shape, so
+an existing manifest keeps validating and rendering exactly as before: the
+`banking` object must supply `window_lo`, `window_hi`, `entry_page`,
+`fine_table_page`, `fine_table_base`, `fine_table_end`, and `read_fake` in
+addition to `notes`. The generator emits the bank-window/fine-table comments
+and the `PLAYER_<NAME>_BANK_*` / `PLAYER_<NAME>_FINE_TABLE_*` constants, and
+emits no `PLAYER_<NAME>_BANKING_MODE` constant.
+
+The only other valid value is `"unbanked"`:
+
+```json
+"banking": {
+  "mode": "unbanked",
+  "notes": ["..."]
+}
+```
+
+An unbanked manifest carries only `mode` and `notes`; bank-window/fine-table
+keys are rejected rather than silently ignored. The generator skips the
+bank-window/fine-table comments and all bank constants, emits
+`PLAYER_<NAME>_BANKING_MODE = "unbanked"`, and still emits
+`PLAYER_<NAME>_BANKING_NOTES`. An explicit `"mode": "banked"` is accepted as
+the same banked shape but tags the generated spec with
+`PLAYER_<NAME>_BANKING_MODE = "banked"`; omitting `mode` stays the
+backward-compatible default. The player's fixed memory map and any
+page-0/video-mirror assumptions belong in `notes`.
+
 ## Adding a player
 
 1. **Write the manifest.** Copy `fx06.json` to `<name>.json` and fill in:
@@ -23,7 +52,7 @@ stubs: the generator reads and validates their identity but skips them until
    - `effects` (`id`, `name`, `param` for every vocabulary entry);
    - `pcm` (`enabled`, `mode`, `channels`, `rate_hz`, sentinels, loop mode,
      wavetable marker);
-   - `banking` (window, pages, fine-table range, read-fake byte, prose notes).
+   - `banking` (`notes`, optional `mode`; banked window/pages/fine-table/read-fake fields, or the unbanked `mode` + `notes` shape described above).
 
 2. **Pin the blob.** Put the assembled image under `core/tests/fixtures/` and
    record its full SHA-256, byte length, and the SHA-256/length of its code
