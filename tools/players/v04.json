@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "name": "v04",
+  "status": "todo",
+  "variant": "0x04",
+  "TODO": "Copy tools/players/fx06.json once the v04 player blob and its ASM land, fill every field, then set status to ready.",
+  "image": "TODO",
+  "entry": "TODO",
+  "image_base": "TODO",
+  "song_image_offset": "TODO",
+  "song_base": "TODO",
+  "song_max": "TODO",
+  "song_limit": "TODO",
+  "stack_init": "TODO",
+  "dac_addr": "TODO",
+  "channels": "TODO",
+  "channel_layout": "TODO",
+  "boot_stop": "TODO",
+  "effects": "TODO",
+  "pcm": "TODO",
+  "banking": "TODO"
+}

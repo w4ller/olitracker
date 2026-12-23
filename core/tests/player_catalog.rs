@@ -5,8 +5,9 @@ use olitracker_core::mc6809::DAC_DATA;
 use olitracker_core::mc6809_player::{
     Player, IMAGE_BASE, MAX_SONG_BYTES, SONG_BASE, SONG_IMAGE_OFFSET,
 };
-use olitracker_core::player_catalog::{Mc6809PlayerSpec, PLAYER_FX06};
+use olitracker_core::player_catalog::{self, Mc6809PlayerSpec, PLAYER_FX06};
 use olitracker_core::sha256;
+use olitracker_core::variant::for_variant;
 use olitracker_core::wav;
 
 const FX_FIXTURE: &str = "spike_6809_main_pcm_loop_fx06.bin";
@@ -81,6 +82,173 @@ fn catalog_spec_constants_match_the_player_module_constants() {
     assert_eq!(spec.stack_init, 0x5FFF);
     assert_eq!(spec.dac_addr, 0xA7CD);
     assert_eq!(spec.dac_addr, DAC_DATA);
+}
+
+#[test]
+fn catalog_manifest_sha_and_song_geometry_match_the_blob() {
+    let fx = fixture(FX_FIXTURE);
+
+    assert_eq!(
+        player_catalog::PLAYER_FX06_IMAGE_SHA256, FX_FIXTURE_SHA256,
+        "manifest image SHA-256 must match the committed fixture pin"
+    );
+    assert_eq!(
+        sha256::hex(&fx),
+        player_catalog::PLAYER_FX06_IMAGE_SHA256,
+        "manifest image SHA-256 must match the blob bytes on disk"
+    );
+    assert_eq!(player_catalog::PLAYER_FX06_IMAGE_BYTES, FX_FIXTURE_BYTES);
+    assert_eq!(fx.len(), player_catalog::PLAYER_FX06_IMAGE_BYTES);
+
+    assert_eq!(player_catalog::PLAYER_FX06_CODE_BYTES, 4_096);
+    assert_eq!(
+        player_catalog::PLAYER_FX06_CODE_BYTES,
+        PLAYER_FX06.song_image_offset
+    );
+    assert_eq!(player_catalog::PLAYER_FX06_CODE_SHA256, FX06_TEMPLATE_SHA256);
+    assert_eq!(
+        sha256::hex(&fx[..player_catalog::PLAYER_FX06_CODE_BYTES]),
+        player_catalog::PLAYER_FX06_CODE_SHA256,
+        "manifest code-template SHA-256 must match image[..song_image_offset]"
+    );
+
+    assert_eq!(player_catalog::PLAYER_FX06_SONG_BASE, SONG_BASE);
+    assert_eq!(
+        player_catalog::PLAYER_FX06_SONG_LIMIT,
+        olitracker_core::fx::FINE_BASE
+    );
+    assert_eq!(
+        PLAYER_FX06.song_max,
+        (player_catalog::PLAYER_FX06_SONG_LIMIT
+            - player_catalog::PLAYER_FX06_SONG_BASE) as usize,
+        "manifest song_max must equal the song_base-derived payload window"
+    );
+    assert_eq!(
+        player_catalog::PLAYER_FX06_SONG_BASE as usize + PLAYER_FX06.song_max,
+        player_catalog::PLAYER_FX06_SONG_LIMIT as usize
+    );
+    assert_eq!(
+        player_catalog::PLAYER_FX06_SONG_BASE as usize + PLAYER_FX06.song_max,
+        olitracker_core::fx::FINE_BASE as usize
+    );
+}
+
+#[test]
+fn catalog_manifest_metadata_matches_the_variant_and_player_modules() {
+    let profile = for_variant(0x06).expect("0x06 variant profile");
+
+    assert_eq!(player_catalog::PLAYER_FX06_CHANNELS, profile.channels);
+    assert_eq!(
+        player_catalog::PLAYER_FX06_WAVETABLE_CHANNELS,
+        &[0usize, 1][..]
+    );
+    assert_eq!(player_catalog::PLAYER_FX06_PCM_CHANNELS, &[2usize][..]);
+    assert_eq!(
+        player_catalog::PLAYER_FX06_VOLUME_ONLY_CHANNELS,
+        &[0usize, 1][..]
+    );
+
+    let effect_ids: Vec<u8> = player_catalog::PLAYER_FX06_EFFECTS
+        .iter()
+        .map(|(id, _, _)| *id)
+        .collect();
+    assert_eq!(
+        effect_ids,
+        vec![0x00u8, 0x01, 0x02, olitracker_core::fx::FX_NONE]
+    );
+    for allowed in profile.allowed_effects {
+        assert!(
+            effect_ids.contains(allowed),
+            "manifest effects must include allowed effect 0x{allowed:02X}"
+        );
+    }
+
+    assert_eq!(player_catalog::PLAYER_FX06_PCM_ENABLED, profile.ch2_pcm_flags);
+    assert_eq!(
+        player_catalog::PLAYER_FX06_PCM_NOTE_OFF,
+        profile.ch2_pcm_note_off
+    );
+    assert_eq!(
+        player_catalog::PLAYER_FX06_PCM_NOTE_INHERIT,
+        profile.ch2_pcm_note_inherit
+    );
+    assert_eq!(
+        player_catalog::PLAYER_FX06_PCM_LOOP_START_SENTINEL,
+        profile.one_shot_sentinel
+    );
+    assert_eq!(player_catalog::PLAYER_FX06_PCM_RATE_HZ, 5_000);
+    assert_eq!(
+        player_catalog::PLAYER_FX06_PCM_NOTE_OFF,
+        olitracker_core::fx::CH2_NOTE_OFF
+    );
+    assert_eq!(
+        player_catalog::PLAYER_FX06_PCM_NOTE_INHERIT,
+        olitracker_core::fx::LEGACY_KEEP
+    );
+    assert_eq!(
+        player_catalog::PLAYER_FX06_PCM_WAVETABLE_MARKER,
+        olitracker_core::fx::WAVETABLE_MARKER
+    );
+    assert_eq!(player_catalog::PLAYER_FX06_PCM_MODE, "pcm_or_wavetable");
+    assert_eq!(player_catalog::PLAYER_FX06_PCM_LOOP, "one_shot");
+
+    assert_eq!(
+        player_catalog::PLAYER_FX06_BOOT_STOP_RULE,
+        "first_write_to_dac_addr"
+    );
+    assert_eq!(player_catalog::PLAYER_FX06_BOOT_STOP_DAC_ADDR, DAC_DATA);
+    assert!(player_catalog::PLAYER_FX06_BOOT_STOP_CONSUME);
+    assert_eq!(player_catalog::PLAYER_FX06_BOOT_CYCLE_LIMIT, 2_000_000);
+    assert_eq!(
+        player_catalog::PLAYER_FX06_FIRST_WRITE_CYCLE_LIMIT,
+        1_000_000
+    );
+
+    assert_eq!(player_catalog::PLAYER_FX06_BANK_ENTRY_PAGE, 0);
+    assert_eq!(
+        player_catalog::PLAYER_FX06_FINE_TABLE_PAGE,
+        olitracker_core::mc6809_player::FINE_PAGE
+    );
+    assert_eq!(
+        player_catalog::PLAYER_FX06_FINE_TABLE_BASE,
+        olitracker_core::fx::FINE_BASE
+    );
+    assert_eq!(
+        player_catalog::PLAYER_FX06_FINE_TABLE_END,
+        olitracker_core::fx::FINE_BASE
+            + (olitracker_core::fx::FINE_NOTES as u16 * olitracker_core::fx::FINE_STEP)
+            - 1
+    );
+    assert_eq!(
+        player_catalog::PLAYER_FX06_BANK_WINDOW_LO,
+        olitracker_core::mc6809::BANK_WINDOW_LO
+    );
+    assert_eq!(
+        player_catalog::PLAYER_FX06_BANK_WINDOW_HI,
+        olitracker_core::mc6809::BANK_WINDOW_HI
+    );
+    assert_eq!(
+        player_catalog::PLAYER_FX06_BANK_READ_FAKE,
+        olitracker_core::mc6809::BANK_READ_FAKE
+    );
+    assert_eq!(player_catalog::PLAYER_FX06_BANKING_NOTES.len(), 4);
+    assert!(player_catalog::PLAYER_FX06_BANKING_NOTES
+        .iter()
+        .all(|note| !note.is_empty()));
+
+    assert_eq!(
+        player_catalog::PLAYER_FX06_PROVENANCE.repository,
+        "olitracker3v_asm"
+    );
+    assert_eq!(
+        player_catalog::PLAYER_FX06_PROVENANCE.source,
+        "main_pcm_loop_fx06.asm"
+    );
+    assert_eq!(player_catalog::PLAYER_FX06_PROVENANCE.branch, "th3-06-fx");
+    assert_eq!(
+        player_catalog::PLAYER_FX06_PROVENANCE.fixture_commit,
+        "3ddb6773ff8c08c6fd523564fe6accdfd69ffe29"
+    );
 }
 
 fn assert_render_matches_from_image(spec: &'static Mc6809PlayerSpec, fixture_name: &str) {

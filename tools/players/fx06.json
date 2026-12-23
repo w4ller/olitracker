@@ -1,0 +1,92 @@
+{
+  "schema": 1,
+  "name": "fx06",
+  "status": "ready",
+  "variant": "0x06",
+  "description": "The real `main_pcm_loop_fx06.asm` player from the committed fx06 fixture.",
+  "image": {
+    "path": "core/tests/fixtures/spike_6809_main_pcm_loop_fx06.bin",
+    "bytes": 7925,
+    "sha256": "acb60526330f4ff2041fecdcc564081d7b502f11127d47d1aef4ad0c3a600357",
+    "code_bytes": 4096,
+    "code_sha256": "548d7c9ca4701e4f1d727421e2bd8fea8df6559cc0d914e8a481fc167d260999",
+    "provenance": {
+      "repository": "olitracker3v_asm",
+      "source": "main_pcm_loop_fx06.asm",
+      "branch": "th3-06-fx",
+      "embedded_song": "songs/test_v06_fx.bin",
+      "assembler": "asm6809",
+      "command": "asm6809 main_pcm_loop_fx06.asm -o spike_6809_main_pcm_loop_fx06.bin",
+      "fixture_commit": "3ddb6773ff8c08c6fd523564fe6accdfd69ffe29",
+      "note": "Committed in olitracker commit 3ddb677; assembled from the sibling olitracker3v_asm repository with songs/test_v06_fx.bin staged for INCLUDEBIN. The synth fixture (spike_6809_main_pcm_loop_fx06_synth.bin, SHA-256 dc2c9cd832e491fe04628929061bc69b31798f13b22e7c81489769869c438c93) shares the same 4096-byte code template."
+    }
+  },
+  "entry": "0x2100",
+  "image_base": "0x2100",
+  "song_image_offset": "0x1000",
+  "song_base": "0x3100",
+  "song_max": "0x4F00",
+  "song_limit": "0x8000",
+  "stack_init": "0x5FFF",
+  "dac_addr": "0xA7CD",
+  "channels": 3,
+  "channel_layout": {
+    "wavetable": [0, 1],
+    "volume_only": [0, 1]
+  },
+  "boot_stop": {
+    "rule": "first_write_to_dac_addr",
+    "dac_addr": "0xA7CD",
+    "consume": true,
+    "boot_cycle_limit": 2000000,
+    "first_write_cycle_limit": 1000000
+  },
+  "effects": [
+    {
+      "id": "0x00",
+      "name": "arpeggio",
+      "param": "0xXY: X semitones on tick 1, Y on tick 2, base note on tick 0"
+    },
+    {
+      "id": "0x01",
+      "name": "slide_up",
+      "param": "8-bit unsigned delta added to the phase increment every tick"
+    },
+    {
+      "id": "0x02",
+      "name": "slide_down",
+      "param": "same delta subtracted from the phase increment every tick"
+    },
+    {
+      "id": "0x03",
+      "name": "none",
+      "param": "reserved; the player rewrites (0x00, 0x00) to this pair"
+    }
+  ],
+  "pcm": {
+    "enabled": true,
+    "mode": "pcm_or_wavetable",
+    "channels": [2],
+    "rate_hz": 5000,
+    "note_off": "0x60",
+    "note_inherit": "0xFF",
+    "loop_start_sentinel": "0xFFFF",
+    "loop": "one_shot",
+    "wavetable_marker": "0x80"
+  },
+  "banking": {
+    "window_lo": "0x6000",
+    "window_hi": "0x9FFF",
+    "entry_page": 0,
+    "fine_table_page": 6,
+    "fine_table_base": "0x8000",
+    "fine_table_end": "0x97FF",
+    "read_fake": "0x5A",
+    "notes": [
+      "$6000..$7FFF is the lower half of banked-window page 0, the startup page the player saves and restores after each fine-table page-6 switch.",
+      "$8000 starts the fixed page-6 fine-pitch table ($8000..$97FF), so the contiguous song payload stops at $7FFF.",
+      "The Rust boot loader pins page 0, enables the $A7E7 write gate, and writes the $6000..$7FFF payload tail through page 0's physical backing store.",
+      "The 0x06 player saves the live page and restores it after building the fine table; no player variable is pre-seeded."
+    ]
+  }
+}

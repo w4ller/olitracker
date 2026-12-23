@@ -33,6 +33,9 @@ jobs:
       - name: measured.rs matches the vendored listings
         run: python3 tools/gen_profiles.py --check --source vendor
 
+      - name: player_catalog.rs matches the player manifests
+        run: python3 tools/gen_player_catalog.py --check
+
       - name: Rust toolchain (workspace rust-version)
         uses: dtolnay/rust-toolchain@1.75.0
 

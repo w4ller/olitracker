@@ -27,7 +27,7 @@
 | `engine` | Tick-based 6-bit DAC synthesis (C_LOOP clock, zero-order hold, 16-bit phase accumulators; row clock = frozen `samples_per_row`+`NextRow`). |
 | `mc6809` | Std-only 6809 CPU + banked-window RAM model (page register, `BANK_READ_FAKE`) used by the offline player renderer. |
 | `mc6809_player` | Runs a pinned 0x06 player image in `mc6809`: boots the payload, captures DAC writes with cycle timestamps, resamples to host rate (`render_song` / `render_authored`). |
-| `player_catalog` | Compile-time catalog of pinned player blobs (`Mc6809PlayerSpec`); `PLAYER_FX06` embeds the fx06 fixture, `$2100` code, `$3100..$7FFF` payload (`SONG_MAX = 0x4F00`). |
+| `player_catalog` | Manifest-driven compile-time catalog of pinned player blobs (`tools/players/*.json` -> `tools/gen_player_catalog.py --check` in CI). `Mc6809PlayerSpec`/`PLAYER_FX06` embed the fx06 fixture (`$2100` code, `$3100..$7FFF` payload, `SONG_MAX = 0x4F00`); generated `PLAYER_FX06_*` consts carry SHA/provenance/boot-stop/channel/effect/PCM/banking metadata. |
 | `metronome` | Ideal row clock on the 1 MHz CPU-cycle timebase (fractional accumulator, host-rate independent). Musical clock, decoupled from the frozen `samples_per_row`. |
 | `th3`    | TH3 exporter. 0x03 implemented (scan -> tempo table -> patterns+RLE -> header/sections). 0x04/0x05 TODO. |
 | `th3_v06` | In-memory TH3 0x06 serializer (`serialize_v06`) for authored songs (Decision 21); no disk I/O, no exporter. |

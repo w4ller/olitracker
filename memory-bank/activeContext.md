@@ -1401,3 +1401,35 @@ rollout to 0x03/0x04 (Decision 21).
   playback, headless authored 0x06 Emulated render non-silent through
   `AudioShared::next_dac`). Full UI 225 passed / 1 ignored; measured path and
   `fx06_golden` untouched. Docs: `DECISIONS.md` 21, `UI_SPEC.md`.
+
+## Manifest-driven player catalog (done)
+
+- `tools/players/fx06.json` is the source of truth for the pinned 0x06 blob:
+  image path/length/SHA-256 + code-template SHA-256, provenance, layout
+  (`image_base`, `entry`, `song_image_offset`, `song_base`, `song_max`,
+  `song_limit`, `stack_init`, `dac_addr`), channels/layout, boot-stop rule +
+  cycle limits, effect vocabulary, PCM config and banking notes.
+- `tools/players/v03.json` and `v04.json` are explicit `status: "todo"` stubs;
+  the generator validates their identity but skips them until a player lands.
+- `tools/gen_player_catalog.py` (stdlib only) reads every manifest, verifies
+  blob bytes/length/SHA-256, code-template SHA-256 and address geometry
+  (`image_base + song_image_offset == song_base`,
+  `song_base + song_max == song_limit`), and regenerates
+  `core/src/player_catalog.rs`; `--check` prints a unified diff and exits 1 on
+  drift. CI runs it next to `gen_profiles.py --check`, before the Rust
+  toolchain step.
+- The existing `Mc6809PlayerSpec` struct and `PLAYER_FX06` fields/values are
+  unchanged. The generated catalog adds `PlayerProvenance` and
+  `PLAYER_FX06_*` consts for SHA/length/provenance, song geometry, channels,
+  effects, boot-stop, PCM and banking.
+- `core/tests/player_catalog.rs` keeps its existing pins and adds guards:
+  manifest SHA-256 matches the blob and code template, `song_max ==
+  song_limit - song_base == MAX_SONG_BYTES`, and the metadata agrees with
+  `VariantProfile`, `fx` and the player/mc6809 constants.
+- Validation: `gen_player_catalog.py --check` OK;
+  `cargo test -p olitracker-core --test player_catalog` 5/5;
+  `cargo build --workspace --all-targets --locked` warning-free. Workspace
+  tests still have only the pre-existing external `songs_conformance` failures
+  (root 2's `main_pcm_loop_fx06.asm` lacks the `INCLUDEBIN` line and `songs/`
+  contains an extra `test_v06_synth.bin` manifest entry), unrelated to this
+  change.

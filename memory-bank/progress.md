@@ -1172,6 +1172,20 @@
       the same `$4F00` fixture (first non-zero playback write total cycle
       584208 vs first playback write 408909).
 
+- [x] **Manifest-driven player catalog:** `tools/players/fx06.json` records
+      the pinned blob SHA-256/code-template SHA-256, provenance, layout
+      (including `song_base`/`song_limit`), boot-stop, channels, effect
+      vocabulary, PCM config and banking notes; `v03.json`/`v04.json` are
+      `status: "todo"` stubs. New stdlib `tools/gen_player_catalog.py`
+      validates blob bytes/SHA/geometry and regenerates
+      `core/src/player_catalog.rs`, with `--check` gated in CI. Existing
+      `Mc6809PlayerSpec`/`PLAYER_FX06` stay unchanged; new `PlayerProvenance`
+      + `PLAYER_FX06_*` consts expose the metadata. `player_catalog` tests keep
+      the old pins and add manifest-SHA / `song_max == song_limit - song_base`
+      drift guards plus metadata-vs-VariantProfile checks (5/5 green, build
+      warning-free; only pre-existing external `songs_conformance` failures
+      remain). Docs: `tools/players/README.md`, `DECISIONS.md` 21.
+
 ## In progress
 - [ ] Clean up the asm-sibling checkout that keeps failing `songs_conformance`.
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
