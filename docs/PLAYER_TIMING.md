@@ -603,6 +603,44 @@ is pinned separately by `fx06_duration.rs`.
   **Rollback warnings:** replay without bank emulation advertises itself; the
   synth fixture is hardware-daemon only, never used for parity claims.
 
+### Offline renderer v03/v04 MAME cross-validation (landed)
+
+`core/tests/player_mame_trace.rs` boots both committed fixture songs through
+`Player::from_spec(&PLAYER_V03)` / `Player::from_spec(&PLAYER_V04)` and
+replays the cycle-relative golden traces
+`core/tests/fixtures/v03_mame_dac.txt` and
+`core/tests/fixtures/v04_mame_dac.txt`. The goldens come from fresh MAME 0.289
+(`pro128`, 2026-12-23 UTC) runs of `tools/mame/probe_players.lua` with the same
+fixtures. The consumed `$3F` boot write is stripped, and the cycle column is
+relative to the first playback DAC write (MAME `totalcycles`; the ~200k-cycle
+autoboot lead-in is irrelevant, so only the boot-to-first-write gap is
+compared).
+
+| Player | Fixture | MAME boot -> first playback write (`totalcycles`) | `first_write_cycles` (MAME = renderer) | `boot_cycles` (renderer) | Playback events | Distinct DAC values |
+|--------|---------|---------------------------------------------------|----------------------------------------|--------------------------|----------------:|--------------------:|
+| v03 | `spike_6809_main.bin` | `200033 -> 201852` | `1_819` | `38` | `5_098` | `62` |
+| v04 | `spike_6809_main_pcm_loop.bin` | `200033 -> 202185` | `2_152` | `38` | `3_997` | `47` |
+
+The first playback writes are v03 `$02` and v04 `$0B` (11), matching the
+catalog assertions. Both `boot_cycles` and `first_write_cycles` are far inside
+the shared guards (`2_000_000` / `1_000_000`). Every golden event matches on
+`(cycle, value)` exactly: DAC value sequence, per-event cycle and cycle delta
+all match MAME with **zero offset and zero growing drift**, stronger than the
+`±2`-cycle period tolerance used for the fx06 pin.
+
+| Player | Base cadence | Row-boundary gaps after every 775th (v03) / 622nd (v04) output | Histogram (all 5097 / 3996 gaps) |
+|--------|--------------|----------------------------------------------------------------|---------------------------------|
+| v03 | `160` cycles | gap indices `774, 1549, 2324, 3099, 3874, 4649` -> `415, 276, 276, 418, 276, 276` | `160×5_091, 276×4, 415, 418` |
+| v04 | `200` in-range (opening 75 gaps, indices `0..74`) / `204` out-of-range | gap indices `621, 1243, 1865, 2487, 3109, 3731` -> `560, 338, 338, 480, 338, 338` | `200×75, 204×3_915, 338×4, 480, 560` |
+
+The committed test pins both event counts, both distinct-value counts, the
+exact histograms and the row-boundary gap positions; any changed value or cycle
+fails with the first differing event index. Golden provenance (MAME version,
+run date, fixture SHA-256 and MAME absolute boot/playback cycles) is in each
+file's header. To refresh, run the two probe invocations in
+`docs/MAME_PROBE_V03_V04.md`, then rewrite each golden with the post-boot `DAC`
+lines and cycles relative to the first playback write.
+
 ## 12. Reproduce
 
 ```
@@ -612,6 +650,7 @@ python3 tools/cycle6809.py --lst target/asm/main_pcm_loop.lst   --loop oliv3_Mai
 python3 tools/cycle6809.py --lst target/asm/main_pcm_loop.lst   --loop oliv3_MainLoopWave  --verbose
 python3 tools/cycle6809.py --lst target/asm/main.lst --entry oliv3_NextRow
 cd core && cargo test --test player_timing
+cargo test -p olitracker-core --test player_mame_trace -- --nocapture # v03/v04 DAC trace vs fresh MAME 0.289 goldens
 cargo test -p olitracker-core --test fx06_duration -- --nocapture   # 0x06 audio clock on the synthetic fixture: 122.30 BPM hardware / 126.90 preview (10 s @ 48 kHz)
 cargo test -p olitracker-core --test fx06_duration -- --ignored     # external validation vs Furnace test_v06_fx.bin (delta ~ -0.02 BPM)
 cargo test -p olitracker-core --test fx06_row_timing -- --nocapture # 0x06 per-row model (structural rows + mean BPM)

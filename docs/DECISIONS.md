@@ -472,3 +472,38 @@ byte-identical.
     `INCLUDEBIN`, so `SONGEND` was always `$3100`) and is now active, moved
     after the `INCLUDEBIN` block (root 2 `60c1001`); the
     placement-after-`INCLUDEBIN` rule applies to all future `SONGEND` guards.
+    Erratum: the "generic v03/v04 offline rendering remains a follow-up"
+    sentence is superseded by commit `13bee56` (this repo), which makes
+    `Player::from_spec` load both catalog specs; Decision 25 pins the resulting
+    DAC output against fresh MAME 0.289 traces.
+
+## 0x03/0x04 offline renderer cross-validation
+
+25. **The spec-driven 6809 renderer matches MAME 0.289 DAC-for-DAC on v03 and
+    v04, so those traces are now golden pins.** Fresh MAME 0.289 (`pro128`,
+    2026-12-23 UTC) runs of `tools/mame/probe_players.lua` on
+    `spike_6809_main.bin` (v03) and `spike_6809_main_pcm_loop.bin` (v04)
+    produced natural-boot traces whose post-`$3F` playback portions contain
+    **5098** and **3997** DAC events (62 and 47 distinct values), starting at
+    `totalcycles` 201852 / 202185 after the boot write at 200033. Relative to
+    the first playback write, `Player::from_spec` reproduces every
+    `(cycle, value)` pair exactly, with first playback writes at
+    `first_write_cycles` **1819** / **2152** (MAME boot-to-first-write gap =
+    renderer), `boot_cycles` **38**, and all guards (`2_000_000` boot /
+    `1_000_000` first-write) far from the observed values. The cycle deltas are
+    identical event-for-event (**zero offset, zero drift**, stronger than the
+    fx06 `±2`-cycle period tolerance): v03 has base tick **160** (5091 gaps)
+    with row-boundary gaps after every 775th output at indices
+    774/1549/2324/3099/3874/4649 -> `415/276/276/418/276/276`; v04 has **204**
+    out-of-range gaps (3915) plus **200** in-range gaps (75, the opening gaps
+    0..74) and row-boundary gaps after every 622nd output at indices
+    621/1243/1865/2487/3109/3731 -> `560/338/338/480/338/338`.
+    The cycle-relative transcripts are committed as
+    `core/tests/fixtures/v03_mame_dac.txt` and
+    `core/tests/fixtures/v04_mame_dac.txt` (provenance headers carry MAME
+    version/date, fixture SHA-256 and absolute boot/first-write cycles) and are
+    replayed by `core/tests/player_mame_trace.rs`. The players remain
+    unchanged: no asm or fixture byte edits. Any future value or cycle change
+    fails in that test with the first differing event index; do not retune the
+    golden without a new MAME run. Full tables are in `docs/PLAYER_TIMING.md`
+    §11 ("Offline renderer v03/v04 MAME cross-validation").

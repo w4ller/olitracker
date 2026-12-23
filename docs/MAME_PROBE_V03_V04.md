@@ -47,6 +47,12 @@ mame pro128 -debug -debugger none \
   -video none -sound none -seconds_to_run 1
 ```
 
+The post-`$3F` playback `DAC` lines from these traces are normalized into the
+cycle-relative goldens `core/tests/fixtures/v03_mame_dac.txt` and
+`core/tests/fixtures/v04_mame_dac.txt` and replayed by
+`core/tests/player_mame_trace.rs`; the cross-validation figures are in
+`docs/PLAYER_TIMING.md` §11.
+
 ## Observed stack pointer
 
 Neither player loads `S`: `main.asm` and `main_pcm_loop.asm` contain no

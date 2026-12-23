@@ -40,6 +40,10 @@ v03/v04 stack and memory-ceiling report (`docs/MAME_PROBE_V03_V04.md`). It
 takes `PROBE_TAG`, `PROBE_BASE`, `PROBE_ENTRY`, `PROBE_SONG_END` and
 `PROBE_FIXTURE`, and writes `/tmp/probe_<tag>_summary.txt` plus
 `/tmp/probe_<tag>_events.trace`; see the report for the exact invocations.
+The post-`$3F` playback `DAC` lines from each trace are normalized into
+`core/tests/fixtures/<tag>_mame_dac.txt` (cycle-relative to the first playback
+write) and pinned by `core/tests/player_mame_trace.rs`; see
+`docs/PLAYER_TIMING.md` §11.
 
 ## ROM requirement
 
