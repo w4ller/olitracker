@@ -1325,10 +1325,12 @@ Renderer v1 closed in four commits (`5d8a730`, `ee53915`, `f8afd22`, `42a4222`);
 rendering is 100x-class (offline). No interleaved emulation or real-time preview
 exists.
 
-Next pending: this docs commit; the asm-sibling checkout cleanup that keeps
-failing `songs_conformance`; re-title the row-model residual as fast-path
-cross-validation (Decision 21); the golden-output snapshot test for the
-`Engine`.
+Next pending (current): the user-owned asm-sibling cleanup in root 2 — add the
+missing `test_v06_synth.bin` manifest entry, restore the
+`INCLUDEBIN "songs/test_v06_fx.bin"` line in `main_pcm_loop_fx06.asm` (fixing
+the two `songs_conformance` failures), and add the new guard
+`IF SONGEND>$8000 FATAL SONGDATA_OVERLAPS_FINE_TABLE`; then the emulated
+rollout to 0x03/0x04 (Decision 21).
 
 ## 0x06 fast-path cross-validation (done)
 

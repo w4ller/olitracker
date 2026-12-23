@@ -1116,14 +1116,22 @@
     `EXPORT_MATRIX.md`, `PLAYER_TIMING.md`, `activeContext.md`.
 
 - [x] **0x06 offline renderer v1** — closed in four commits (`5d8a730`,
-      `ee53915`, `f8afd22`, `42a4222`); rendering is 100x-class (offline). No
-      interleaved emulation or real-time preview exists.
+      `ee53915`, `f8afd22`, `42a4222`); rendering is 100x-class (offline). At
+      v1 there was no interleaved emulation or real-time preview; the opt-in
+      emulated UI preview landed later (below).
 
-- [x] **0x06 fast-path cross-validation + Engine golden:** rows 0..=63 probe on
-      both committed fixtures; Option C accepts the residual as unexplained but
-      bounded (`[-400,+1200]` after the known 204-cycle MainLoop term); pin
-      model rows, 204-class counts and the default 48 kHz/10 s WAV checksum in
-      `core/tests/fx06_golden.rs`; docs `PLAYER_TIMING.md` §11.
+- [x] **0x06 renderer docs commit (`318b3f1`):** recorded the renderer v1
+      landing, the Furnace fx convention and the renderer safety warnings in
+      `DECISIONS.md`, `PLAYER_TIMING.md`, `TH3_FORMAT.md`, `UI_SPEC.md` and the
+      memory bank.
+
+- [x] **0x06 fast-path cross-validation + Engine golden (`85baf95`):**
+      re-titled the row-model residual as fast-path cross-validation with
+      Option C pinned; rows 0..=63 probe on both committed fixtures; Option C
+      accepts the residual as unexplained but bounded (`[-400,+1200]` after the
+      known 204-cycle MainLoop term); pin model rows, 204-class counts and the
+      default 48 kHz/10 s WAV checksum in `core/tests/fx06_golden.rs`; docs
+      `PLAYER_TIMING.md` §11.
 - [x] **Authored 0x06 in-memory TH3 byte serializer (Decision 21):** new
       `core/src/th3_v06.rs` `serialize_v06` packs the canonical
       `engine::authored_v06_bundle` assets/kit + quantized wavetables into the
@@ -1165,10 +1173,7 @@
       584208 vs first playback write 408909).
 
 ## In progress
-- [ ] Docs commit recording the 0x06 renderer v1 landing (this one).
 - [ ] Clean up the asm-sibling checkout that keeps failing `songs_conformance`.
-- [ ] Re-title the row-model residual as fast-path cross-validation (Decision 21).
-- [ ] Add the golden-output snapshot test for the `Engine`.
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
 - [ ] User smoke test of the UI audio preview (`cargo run -p olitracker-ui`).
 - [ ] User smoke test of the opt-in emulated 0x06 preview: the `0x06 engine`

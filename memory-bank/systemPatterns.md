@@ -8,12 +8,11 @@
 - `Engine` owns an `Arc<Song>` snapshot (not a borrow), so it can be moved into
   the cpal audio callback. `Engine::new(song, host_rate, loop_playback)` — UI
   preview passes `loop_playback = true`, headless render passes `false`.
+- `AudioShared::emulated` (UI mixer) is the bounded one-shot buffer for the
+  opt-in 0x06 emulated preview: no live row playhead and no per-channel mute;
+  the measured `Engine` stays the default and owns both.
 - Audio output (`cpal`) lives only in `ui`; `core` stays std-only. The UI writes
   the engine's mono signal into every device channel and supports f32/i16/u16.
-  The opt-in 0x06 emulated preview adds `AudioShared::emulated` (a bounded
-  pre-rendered 6809 buffer) as a second one-shot song source on that same
-  mixer; the measured `Engine` stays the default and the emulated buffer does
-  not own the playhead or per-channel mute.
 - Variant IDs, players and machines are bound by `docs/EXPORT_MATRIX.md`. A
   frozen variant is never modified for new hardware: allocate the next ID, add
   an exporter path and a new 6809 player, reuse the Rust synthesis core.
@@ -26,8 +25,12 @@
 | `freq`   | 97-entry frequency tables (ref note 36, per-variant ref values), PCM 16.16 increment (root note 51). |
 | `volume` | 16x22 volume attenuation table, bit-identical to thomsonCommon.cpp. |
 | `engine` | Tick-based 6-bit DAC synthesis (C_LOOP clock, zero-order hold, 16-bit phase accumulators; row clock = frozen `samples_per_row`+`NextRow`). |
+| `mc6809` | Std-only 6809 CPU + banked-window RAM model (page register, `BANK_READ_FAKE`) used by the offline player renderer. |
+| `mc6809_player` | Runs a pinned 0x06 player image in `mc6809`: boots the payload, captures DAC writes with cycle timestamps, resamples to host rate (`render_song` / `render_authored`). |
+| `player_catalog` | Compile-time catalog of pinned player blobs (`Mc6809PlayerSpec`); `PLAYER_FX06` embeds the fx06 fixture, `$2100` code, `$3100..$7FFF` payload (`SONG_MAX = 0x4F00`). |
 | `metronome` | Ideal row clock on the 1 MHz CPU-cycle timebase (fractional accumulator, host-rate independent). Musical clock, decoupled from the frozen `samples_per_row`. |
 | `th3`    | TH3 exporter. 0x03 implemented (scan -> tempo table -> patterns+RLE -> header/sections). 0x04/0x05 TODO. |
+| `th3_v06` | In-memory TH3 0x06 serializer (`serialize_v06`) for authored songs (Decision 21); no disk I/O, no exporter. |
 | `wav`    | Minimal 16-bit mono WAV writer for headless tests. |
 
 ## Encoding patterns worth knowing

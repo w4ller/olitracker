@@ -31,20 +31,41 @@ inspector already depend on that pairing. Therefore:
 - Raising/lowering the numbers in [TH3_FORMAT.md](TH3_FORMAT.md) is never
   allowed as a "cleanup".
 
-## Variant IDs beyond 0x05
+## Variant 0x06 (experimental; preview only)
 
-`0x06` is **already claimed**: the experimental Thomson fx player
+`0x06` is **already claimed** by the experimental Thomson fx player
 `main_pcm_loop_fx06.asm` (exporter counterpart `thomsonBin2ch1pcmFx.cpp`, asm
-branch `th3-06-fx`) uses it. Its layout is documented as *experimental* in
-[TH3_FORMAT.md](TH3_FORMAT.md). It is neither frozen nor an export target:
-olitracker implements a **read-only importer and preview** (`Target::Th3V06`,
-a `VariantProfile`, the tick simulator in `core::fx`, imported tables in
-`Song::th3_v06` when present, and canonical synthesized assets for an authored
-song) but **no exporter** — `th3::export(Th3V06)` refuses it. Authored 0x06
-channel 2 supports wavetable and PCM sample instruments; sample instruments
-resolve through `Song::samples` into a synthesized kit at `Engine::new`
-(imported files keep their own tables/samples). The next free ID is therefore
+branch `th3-06-fx`). Its layout is documented as *experimental* in
+[TH3_FORMAT.md](TH3_FORMAT.md). It is neither frozen nor an export target, and
+`th3::export(Th3V06)` stays refused unchanged. The next free ID is therefore
 `0x07`.
+
+- **Raw imported bytes:** `Song::v06_raw: Option<Arc<[u8]>>` retains the exact
+  imported 0x06 container bytes (set by `import_th3` for variant 0x06 only). It
+  is in-memory only and is never written to `.olt`: the `[th3_v06]` tables
+  round-trip, but raw bytes are available again only by re-importing the `.bin`.
+- **In-memory serializer (Decision 21):** `core::th3_v06::serialize_v06(song)`
+  packs the canonical authored assets/kit plus quantized wavetables into the
+  exact 0x06 container layout in memory. It performs no disk I/O and does not
+  enable an exporter; authored channel 2 supports wavetable and PCM sample
+  instruments through the same canonical kit as the measured engine.
+- **Emulated preview:** `EngineMode::Emulated` is an opt-in, per-session
+  transport toggle for 0x06 only (default `Measured`; greyed out on other
+  targets; reset on New/Open/Import and when leaving 0x06; switching while
+  playing stops playback). It renders the real 6809 player in memory for a
+  bounded **10 s** buffer at host rate via `Player::render_authored` (authored,
+  through `serialize_v06`) or `render_song` (imported, through
+  `Song::v06_raw`), then feeds `AudioShared::emulated`; nothing is cached on
+  disk. The buffer is one-shot, has no live row playhead and is a full mix, so
+  per-channel mute remains measured-only; the measured `Engine` stays the
+  default path.
+- **Player catalog:** `core::player_catalog::Mc6809PlayerSpec` / `PLAYER_FX06`
+  embeds the pinned fixture blob (`spike_6809_main_pcm_loop_fx06.bin`, SHA-256
+  `acb60526…`; its 4096-byte code template has SHA-256 `548d7c9c…`) and pins
+  the emulator
+  memory layout: image base `$2100`, payload base `$3100`, `SONG_MAX = 0x4F00`
+  (`$3100..$7FFF`, with `$6000..$7FFF` in banked-window page 0 below the fixed
+  `$8000..$97FF` fine-pitch table), and DAC port `$A7CD`.
 
 ## Adding a machine (example: Tandy Colour Computer)
 
@@ -70,10 +91,12 @@ so nobody "extends" 0x03/0x04/0x05 for it.
 | `0x03`  | implemented            | implemented               | yes (cpal) |
 | `0x04`  | implemented            | implemented               | yes (cpal) |
 | `0x05`  | implemented            | implemented               | yes (cpal) |
-| `0x06`  | refused (experimental) | preview-only (imported or authored) | yes (experimental; imported tables verbatim + authored canonical) |
+| `0x06`  | refused (experimental) | preview-only (measured + opt-in emulated 6809) | yes (experimental; imported tables verbatim + authored canonical) |
 
 All three exporters are implemented and byte-level tested (structure size,
 committed-file snapshots, Legacy/Exact tempo-table-only diff) in
 `core/tests/export_variants.rs`. 0x04 and 0x05 still need a real-hardware /
 DCmoto playback check (see `memory-bank/progress.md`); the DAC engine already
 synthesises all three targets, so UI preview works for any selected target.
+0x06 remains preview-only — in-memory serializer plus the opt-in emulated 6809
+player — and `th3::export(Th3V06)` stays refused.
