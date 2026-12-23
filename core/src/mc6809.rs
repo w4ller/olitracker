@@ -2556,6 +2556,14 @@ mod tests {
         assert_eq!(w[0].addr, 0x9FFF);
         assert_eq!(w[0].value, 0x11);
         assert_eq!(c.bank().unwrap().read_phys(6, 0x1FFF), 0x11);
+        // $9FFF is the inclusive upper edge of the bank window; $A000 is
+        // outside it and stays on flat RAM.
+        assert_eq!(c.read8(0x9FFF), 0x11);
+        assert_eq!(
+            c.bank().unwrap().window_phys(0x9FFF),
+            6 * BANK_PAGE_STRIDE + 0x1FFF
+        );
+        assert_eq!(c.read8(0xA000), c.ram[0xA000]);
 
         // Closing the $A7E7 bit-4 gate makes $A7E5 writes no-ops, while the
         // window keeps reading the page that was already mapped.

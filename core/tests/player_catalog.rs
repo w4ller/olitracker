@@ -3,15 +3,19 @@ use std::path::{Path, PathBuf};
 
 use olitracker_core::mc6809::DAC_DATA;
 use olitracker_core::mc6809_player::{
-    Player, IMAGE_BASE, MAX_SONG_BYTES, SONG_BASE, SONG_IMAGE_OFFSET,
+    Player, PlayerError, IMAGE_BASE, MAX_SONG_BYTES, SONG_BASE, SONG_IMAGE_OFFSET,
 };
-use olitracker_core::player_catalog::{self, Mc6809PlayerSpec, PLAYER_FX06};
+use olitracker_core::player_catalog::{
+    self, Mc6809PlayerSpec, PLAYER_FX06, PLAYER_SPECS, PLAYER_V03, PLAYER_V04,
+};
 use olitracker_core::sha256;
 use olitracker_core::variant::for_variant;
 use olitracker_core::wav;
 
 const FX_FIXTURE: &str = "spike_6809_main_pcm_loop_fx06.bin";
 const SYNTH_FIXTURE: &str = "spike_6809_main_pcm_loop_fx06_synth.bin";
+const V03_FIXTURE: &str = "spike_6809_main.bin";
+const V04_FIXTURE: &str = "spike_6809_main_pcm_loop.bin";
 
 const FX_FIXTURE_BYTES: usize = 7_925;
 const SYNTH_FIXTURE_BYTES: usize = 6_068;
@@ -82,6 +86,259 @@ fn catalog_spec_constants_match_the_player_module_constants() {
     assert_eq!(spec.stack_init, 0x5FFF);
     assert_eq!(spec.dac_addr, 0xA7CD);
     assert_eq!(spec.dac_addr, DAC_DATA);
+    assert_eq!(spec.song_limit, 0x8000);
+    assert_eq!(spec.song_limit, player_catalog::PLAYER_FX06_SONG_LIMIT);
+    assert_eq!(
+        spec.boot_cycle_limit,
+        player_catalog::PLAYER_FX06_BOOT_CYCLE_LIMIT
+    );
+    assert_eq!(
+        spec.first_write_cycle_limit,
+        player_catalog::PLAYER_FX06_FIRST_WRITE_CYCLE_LIMIT
+    );
+    assert_eq!(spec.boot_cycle_limit, 2_000_000);
+    assert_eq!(spec.first_write_cycle_limit, 1_000_000);
+    assert_eq!(spec.banking_mode, "banked");
+}
+
+#[test]
+fn catalog_contains_v03_and_v04_specs_with_documented_windows() {
+    assert_eq!(PLAYER_SPECS.len(), 3);
+    assert_eq!(
+        PLAYER_SPECS
+            .iter()
+            .map(|spec| spec.variant)
+            .collect::<Vec<_>>(),
+        vec![0x03, 0x04, 0x06]
+    );
+
+    assert_eq!(PLAYER_V03.name, "v03");
+    assert_eq!(PLAYER_V03.variant, 0x03);
+    assert_eq!(PLAYER_V03.image_base, 0x3000);
+    assert_eq!(PLAYER_V03.entry, 0x3000);
+    assert_eq!(PLAYER_V03.song_image_offset, 0x3000);
+    assert_eq!(PLAYER_V03.song_max, 0x4000);
+    assert_eq!(PLAYER_V03.song_limit, 0xA000);
+    assert_eq!(PLAYER_V03.song_limit, player_catalog::PLAYER_V03_SONG_LIMIT);
+    assert_eq!(PLAYER_V03.stack_init, 0x20B3);
+    assert_eq!(PLAYER_V03.dac_addr, DAC_DATA);
+    assert_eq!(PLAYER_V03.banking_mode, "unbanked");
+    assert_eq!(
+        PLAYER_V03.banking_mode,
+        player_catalog::PLAYER_V03_BANKING_MODE
+    );
+    assert_eq!(
+        PLAYER_V03.boot_cycle_limit,
+        player_catalog::PLAYER_V03_BOOT_CYCLE_LIMIT
+    );
+    assert_eq!(
+        PLAYER_V03.first_write_cycle_limit,
+        player_catalog::PLAYER_V03_FIRST_WRITE_CYCLE_LIMIT
+    );
+    assert_eq!(
+        player_catalog::PLAYER_V03_SONG_BASE as usize + PLAYER_V03.song_max,
+        PLAYER_V03.song_limit as usize
+    );
+
+    assert_eq!(PLAYER_V04.name, "v04");
+    assert_eq!(PLAYER_V04.variant, 0x04);
+    assert_eq!(PLAYER_V04.image_base, 0x2100);
+    assert_eq!(PLAYER_V04.entry, 0x2100);
+    assert_eq!(PLAYER_V04.song_image_offset, 0x1000);
+    assert_eq!(PLAYER_V04.song_max, 0x6F00);
+    assert_eq!(PLAYER_V04.song_limit, 0xA000);
+    assert_eq!(PLAYER_V04.song_limit, player_catalog::PLAYER_V04_SONG_LIMIT);
+    assert_eq!(PLAYER_V04.stack_init, 0x20B3);
+    assert_eq!(PLAYER_V04.dac_addr, DAC_DATA);
+    assert_eq!(PLAYER_V04.banking_mode, "unbanked");
+    assert_eq!(
+        PLAYER_V04.banking_mode,
+        player_catalog::PLAYER_V04_BANKING_MODE
+    );
+    assert_eq!(
+        PLAYER_V04.boot_cycle_limit,
+        player_catalog::PLAYER_V04_BOOT_CYCLE_LIMIT
+    );
+    assert_eq!(
+        PLAYER_V04.first_write_cycle_limit,
+        player_catalog::PLAYER_V04_FIRST_WRITE_CYCLE_LIMIT
+    );
+    assert_eq!(
+        player_catalog::PLAYER_V04_SONG_BASE as usize + PLAYER_V04.song_max,
+        PLAYER_V04.song_limit as usize
+    );
+
+    for spec in [&PLAYER_V03, &PLAYER_V04, &PLAYER_FX06] {
+        assert_eq!(
+            spec.image_base as usize + spec.song_image_offset + spec.song_max,
+            spec.song_limit as usize,
+            "{}: payload window must end at song_limit",
+            spec.name
+        );
+    }
+}
+
+fn assert_boots_within_documented_guards(spec: &'static Mc6809PlayerSpec, fixture_name: &str) {
+    let image = fixture(fixture_name);
+    let raw = &image[spec.song_image_offset..];
+    let player = Player::from_spec(spec).expect("load player from catalog spec");
+
+    let capture = player
+        .capture(raw, 200_000)
+        .unwrap_or_else(|err| panic!("{}: boot failed: {err}", spec.name));
+
+    assert!(
+        capture.boot_cycles > 0 && capture.boot_cycles <= spec.boot_cycle_limit,
+        "{}: boot reset path took {} cycles, guard is {}",
+        spec.name,
+        capture.boot_cycles,
+        spec.boot_cycle_limit
+    );
+    assert!(
+        capture.first_write_cycles > 0
+            && capture.first_write_cycles <= spec.first_write_cycle_limit,
+        "{}: first playback write took {} cycles after boot, guard is {}",
+        spec.name,
+        capture.first_write_cycles,
+        spec.first_write_cycle_limit
+    );
+    assert_eq!(
+        capture.dac.first().map(|w| w.cycle),
+        Some(0),
+        "{}: timestamps must be relative to the first playback write",
+        spec.name
+    );
+    assert!(
+        capture.dac.len() > 1,
+        "{}: capture must contain playback DAC writes",
+        spec.name
+    );
+    let expected_first = match spec.variant {
+        0x03 => 2,
+        0x04 => 11,
+        other => panic!("{}: unexpected variant {other:#04X}", spec.name),
+    };
+    assert_eq!(
+        capture.dac[0].value, expected_first,
+        "{}: the first captured write must be row 0, not the consumed $3F boot write",
+        spec.name
+    );
+    assert!(
+        capture.dac.iter().all(|w| w.value <= 0x3F),
+        "{}: DAC writes must stay in the 6-bit range",
+        spec.name
+    );
+    assert!(
+        capture.dac.windows(2).all(|w| w[1].cycle >= w[0].cycle),
+        "{}: DAC timestamps must be monotonic",
+        spec.name
+    );
+
+    match spec.banking_mode {
+        "unbanked" => assert!(
+            capture.cpu.bank().is_none(),
+            "{}: unbanked player must not install the banked window",
+            spec.name
+        ),
+        "banked" => assert!(
+            capture.cpu.bank().is_some(),
+            "{}: banked player must install the banked window",
+            spec.name
+        ),
+        other => panic!("{}: unexpected banking mode {other}", spec.name),
+    }
+}
+
+#[test]
+fn v03_and_v04_players_boot_within_documented_guards() {
+    assert_boots_within_documented_guards(&PLAYER_V03, V03_FIXTURE);
+    assert_boots_within_documented_guards(&PLAYER_V04, V04_FIXTURE);
+}
+
+#[test]
+fn from_image_detects_v03_and_v04_catalog_templates() {
+    for (spec, fixture_name) in [(&PLAYER_V03, V03_FIXTURE), (&PLAYER_V04, V04_FIXTURE)] {
+        let image = fixture(fixture_name);
+        let raw = &image[spec.song_image_offset..];
+
+        // The detected template must enforce the same variant and payload
+        // ceiling as the explicit catalog spec.
+        let player = Player::from_image(&image).expect("detect template from fixture");
+        assert_eq!(
+            player.render_raw(raw, 48_000, 0).expect("valid payload"),
+            Vec::<f32>::new()
+        );
+        let mut foreign = raw.to_vec();
+        foreign[3] = if spec.variant == 0x03 { 0x04 } else { 0x03 };
+        assert_eq!(
+            player.render_raw(&foreign, 48_000, 0),
+            Err(PlayerError::UnsupportedVariant(foreign[3])),
+            "{}: detected template must enforce its own variant",
+            spec.name
+        );
+        let mut too_large = raw.to_vec();
+        too_large.resize(spec.song_max + 1, 0);
+        assert_eq!(
+            player.render_raw(&too_large, 48_000, 0),
+            Err(PlayerError::SongTooLarge {
+                got: spec.song_max + 1,
+                max: spec.song_max,
+            }),
+            "{}: detected template must enforce its own payload ceiling",
+            spec.name
+        );
+    }
+}
+
+#[test]
+fn catalog_payload_windows_accept_the_documented_maximum_for_v03_and_v04() {
+    for (spec, fixture_name) in [(&PLAYER_V03, V03_FIXTURE), (&PLAYER_V04, V04_FIXTURE)] {
+        let image = fixture(fixture_name);
+        let player = Player::from_spec(spec).expect("load player from catalog spec");
+        let original = image[spec.song_image_offset..].to_vec();
+        let mut raw = original.clone();
+        raw.resize(spec.song_max, 0);
+        assert_eq!(
+            player.render_raw(&raw, 48_000, 0),
+            Ok(Vec::new()),
+            "{}: payload of exactly song_max must be accepted",
+            spec.name
+        );
+
+        // Boot the maximum-size payload and verify the last byte landed at
+        // song_limit - 1 ($9FFF). Trailing bytes are unreachable from the
+        // original song, so playback must be unchanged.
+        raw[spec.song_max - 1] = 0xA5;
+        let capture = player
+            .capture(&raw, 50_000)
+            .unwrap_or_else(|err| panic!("{}: max payload boot failed: {err}", spec.name));
+        assert_eq!(
+            capture.cpu.read8(spec.song_limit - 1),
+            0xA5,
+            "{}: last payload byte must be loaded at ${:04X}",
+            spec.name,
+            spec.song_limit - 1
+        );
+        let baseline = player
+            .capture(&original, 50_000)
+            .unwrap_or_else(|err| panic!("{}: baseline boot failed: {err}", spec.name));
+        assert_eq!(
+            capture.dac, baseline.dac,
+            "{}: unreachable trailing bytes must not change playback",
+            spec.name
+        );
+
+        raw.push(0);
+        assert_eq!(
+            player.render_raw(&raw, 48_000, 0),
+            Err(PlayerError::SongTooLarge {
+                got: spec.song_max + 1,
+                max: spec.song_max,
+            }),
+            "{}: song_max + 1 must be rejected",
+            spec.name
+        );
+    }
 }
 
 #[test]
@@ -278,4 +535,6 @@ fn assert_render_matches_from_image(spec: &'static Mc6809PlayerSpec, fixture_nam
 fn from_spec_render_matches_from_image_on_both_fixtures() {
     assert_render_matches_from_image(&PLAYER_FX06, FX_FIXTURE);
     assert_render_matches_from_image(&PLAYER_FX06, SYNTH_FIXTURE);
+    assert_render_matches_from_image(&PLAYER_V03, V03_FIXTURE);
+    assert_render_matches_from_image(&PLAYER_V04, V04_FIXTURE);
 }
