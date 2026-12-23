@@ -659,16 +659,19 @@
       - `core/examples/export_olt.rs`: `.olt` -> TH3 `.bin` (std-only, `--out`),
         then imports what it wrote and **fails** (exit 1) unless the re-export is
         byte-identical, so a non-round-trippable song cannot be committed.
-      - Root 2 now commits one listenable song per variant: `test_v03/v04/v05.bin`
-        authored from `songs/src/*.olt`, plus `test_v06_fx.bin` (the fx player's
-        own 3829-byte song; the old target `progidi.bin` was 7202 B and did not
-        fit `$3100..$3FFF`). `songs/manifest.txt` is the contract (variant,
-        player, source, size, SHA-256, round-trip verdict, allowed warnings) and
-        `songs/README.md` explains each song. All four `INCLUDEBIN` sites became
-        `IF LOCAL_SONG / songs_local/<player>.bin / ELSE / songs/test_vNN.bin`,
-        with `songs_local/` git-ignored; without the define (asm6809 treats an
-        undefined symbol as 0) a plain build uses the committed song, and lwasm
-        needs `-DLOCAL_SONG=0`. A clean clone now assembles all four players.
+      - Root 2 now commits one listenable song per embedded-player variant:
+        `test_v03/v04/v05.bin` authored from `songs/src/*.olt`, plus
+        `test_v06_fx.bin` (the fx player's own 3829-byte song; the old target
+        `progidi.bin` was 7202 B and did not fit `$3100..$3FFF`); later the
+        manifest-only 0x06 synth bench `test_v06_synth.bin` (`player none`)
+        joined it, making five entries. `songs/manifest.txt` is the contract
+        (variant, player, source, size, SHA-256, round-trip verdict, allowed
+        warnings) and `songs/README.md` explains each song. All four
+        `INCLUDEBIN` sites became `IF LOCAL_SONG / songs_local/<player>.bin /
+        ELSE / songs/test_vNN.bin`, with `songs_local/` git-ignored; without the
+        define (asm6809 treats an undefined symbol as 0) a plain build uses the
+        committed song, and lwasm needs `-DLOCAL_SONG=0`. A clean clone now
+        assembles all four players.
       - Content measured in the inspector: v03 = 3 channels, ch0 13 FULL + 15
         VOLONLY (vol 14 -> 0), ch2 1 FULL + 3 VOLONLY (12 -> 5); v04 = fades on
         ch0 *and* ch1 plus 5 PCM records (one-shot + looped sample + note-off);
@@ -1186,8 +1189,22 @@
       warning-free; only pre-existing external `songs_conformance` failures
       remain). Docs: `tools/players/README.md`, `DECISIONS.md` 21.
 
+- [x] **Player-none sentinel + five-entry fixture manifest (Decision 21):**
+      root 2 registers `test_v06_synth.bin` with `player none` (`e373477`) and
+      both conformance gates skip the player file/`INCLUDEBIN` check and
+      assembly for that sentinel (`30cef21` olitracker, `c9f9458` root 2);
+      manifest/disk agreement replaces the hard-coded four-entry check.
+      `SONGEND EQU *` moved to column 0 so asm6809 accepts the
+      `IF SONGEND>$8000 FATAL_SONGDATA_OVERLAPS_FINE_TABLE` guard; both gates
+      green (`run_tests.py` exit 0, `songs_conformance` 3/3). Docs record the
+      guard/ceiling sync requirement, the future `.lst` EQU cross-check
+      hardening, and that the manifest now has five entries (four embedded
+      songs + the manifest-only 0x06 synth bench; "four variants" entry-count
+      wording is stale).
+
 ## In progress
-- [ ] Clean up the asm-sibling checkout that keeps failing `songs_conformance`.
+- [ ] Emulated 0x03/0x04 rollout (Decision 21): Phase A audit, then fixture
+      pinning and UI/cross-validation wiring.
 - [ ] Validate demo 0x03 export with the olitracker3v inspector + DCmoto.
 - [ ] User smoke test of the UI audio preview (`cargo run -p olitracker-ui`).
 - [ ] User smoke test of the opt-in emulated 0x06 preview: the `0x06 engine`

@@ -389,7 +389,22 @@ byte-identical.
     whose only audible sample bytes lie above `$5FFF` reaches the DAC in both
     `from_spec`/`from_image` captures and in MAME 0.289 `pro128` (first
     non-zero playback write at total cycle 584208; first playback write
-    408909).
+    408909). The 0x06 asm payload guard is `SONGEND EQU *` after `SONGDATA` at
+    column 0 (asm6809 treats an indented label as an instruction), followed by
+    `IF SONGEND>$8000` / `FATAL_SONGDATA_OVERLAPS_FINE_TABLE` / `ENDIF`: a
+    payload reaching the `$8000..$97FF` fine-pitch table fails the build. The
+    asm guard, `tools/players/fx06.json` (`song_max`/`song_limit`) and the
+    manifest payload wording must be updated together; a future
+    `gen_player_catalog.py` cross-check reading the EQU from the `.lst` is an
+    accepted hardening item. The fixture manifest has five entries (the four
+    embedded-player songs across the four variants plus the manifest-only 0x06
+    synth bench). `player none` is the supported sentinel in both gates
+    (`olitracker` `songs_conformance` and root 2 `tests/run_tests.py`, mirroring
+    `source none`) for manifest-only Rust-bench fixtures: both skip the player
+    file/`INCLUDEBIN` check and assembly, and the manifest set must match
+    `songs/*.bin` instead of a hard-coded entry count. Commits: `30cef21`
+    (`olitracker`), `e373477` and `c9f9458` (`olitracker3v_asm`); the "four
+    variants" entry-count wording is stale.
 
 ## fx06 MainLoop timing
 

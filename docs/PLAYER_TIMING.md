@@ -585,7 +585,14 @@ is pinned separately by `fx06_duration.rs`.
   constants are entry/image base `$2100`, song offset `$1000` (payload
   `$3100`), max payload `$4F00` (≈19.75 KiB, `$3100..$7FFF`; the `$6000..$7FFF`
   tail is banked-window page 0 below the `$8000..$97FF` fine-pitch table),
-  stack `$5FFF`, DAC `$A7CD`.
+  stack `$5FFF`, DAC `$A7CD`. The asm source guards the window with
+  `SONGEND EQU *` at column 0 after `SONGDATA` and `IF SONGEND>$8000` /
+  `FATAL_SONGDATA_OVERLAPS_FINE_TABLE` / `ENDIF`, so a payload reaching the
+  `$8000..$97FF` fine-pitch table fails assembly. The asm guard,
+  `tools/players/fx06.json` (`song_max`/`song_limit`) and the manifest payload
+  wording must move together; a future `gen_player_catalog.py` EQU-from-`.lst`
+  cross-check is accepted hardening. The fixture manifest has five entries;
+  `player none` is the manifest-only sentinel skipped by both conformance gates.
 - **Boot:** reset path only to the player's first `$A7CD` write
   (`oliv3_InitDAC` `$3F`), consumed as boot; playback timestamps start at cycle
   0 on the next write.

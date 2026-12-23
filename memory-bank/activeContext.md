@@ -1325,12 +1325,16 @@ Renderer v1 closed in four commits (`5d8a730`, `ee53915`, `f8afd22`, `42a4222`);
 rendering is 100x-class (offline). No interleaved emulation or real-time preview
 exists.
 
-Next pending (current): the user-owned asm-sibling cleanup in root 2 — add the
-missing `test_v06_synth.bin` manifest entry, restore the
-`INCLUDEBIN "songs/test_v06_fx.bin"` line in `main_pcm_loop_fx06.asm` (fixing
-the two `songs_conformance` failures), and add the new guard
-`IF SONGEND>$8000 FATAL SONGDATA_OVERLAPS_FINE_TABLE`; then the emulated
-rollout to 0x03/0x04 (Decision 21).
+The asm-sibling cleanup has landed: `test_v06_synth.bin` is registered as
+`player none` (root 2 `e373477`), `player none` is supported by both gates
+(`30cef21` olitracker `songs_conformance`, `c9f9458` root 2 `run_tests.py`),
+the fx06 `INCLUDEBIN` is restored, and `SONGEND EQU *` sits at column 0 above
+the active `IF SONGEND>$8000 FATAL_SONGDATA_OVERLAPS_FINE_TABLE` guard. The
+fixture manifest has five entries (four embedded-player songs + the
+manifest-only 0x06 synth bench); the "four variants" entry-count wording is
+stale. Both gates are green (`run_tests.py` exit 0, `songs_conformance` 3/3).
+Next: emulated rollout to 0x03/0x04 (Decision 21), starting with the Phase A
+audit.
 
 ## 0x06 fast-path cross-validation (done)
 
@@ -1428,8 +1432,8 @@ rollout to 0x03/0x04 (Decision 21).
   `VariantProfile`, `fx` and the player/mc6809 constants.
 - Validation: `gen_player_catalog.py --check` OK;
   `cargo test -p olitracker-core --test player_catalog` 5/5;
-  `cargo build --workspace --all-targets --locked` warning-free. Workspace
-  tests still have only the pre-existing external `songs_conformance` failures
-  (root 2's `main_pcm_loop_fx06.asm` lacks the `INCLUDEBIN` line and `songs/`
-  contains an extra `test_v06_synth.bin` manifest entry), unrelated to this
-  change.
+  `cargo build --workspace --all-targets --locked` warning-free. The external
+  `songs_conformance` cleanup has since landed (root 2 `e373477`/`c9f9458`,
+  olitracker `30cef21`): `test_v06_synth.bin` is registered with
+  `player none`, the manifest has five entries and `songs_conformance` is 3/3
+  green.
