@@ -468,3 +468,7 @@ byte-identical.
     Catalog readiness is metadata/emulation-table publication only:
     `mc6809_player` still pins `PLAYER_FX06` and its RAM bounds, so generic
     v03/v04 offline rendering remains a follow-up. Root 2 commit: `24994e7`.
+    Erratum: the original fx06 guard was inert (measured before its
+    `INCLUDEBIN`, so `SONGEND` was always `$3100`) and is now active, moved
+    after the `INCLUDEBIN` block (root 2 `60c1001`); the
+    placement-after-`INCLUDEBIN` rule applies to all future `SONGEND` guards.
