@@ -22,6 +22,10 @@
 //! verdict) and does not enforce the warning allow-list there, because the
 //! manifest predates the importer and is deliberately left unchanged.
 //!
+//! Manifest-only fixtures exist for the Rust renderer test bench and have no
+//! hardware player embedding; `player none` marks them, just as `source none`
+//! marks songs without an `.olt` source.
+//!
 //! The directory is found through `OLITRACKER_SONGS_DIR`, else as a sibling
 //! checkout (`../../olitracker3v_asm/songs`). When neither exists every test
 //! returns without failing, so `cargo test` stays green on a machine without the
@@ -173,7 +177,7 @@ fn every_committed_song_round_trips() {
             );
         }
 
-        // 3. the player that embeds it (skipped for a detached songs/ copy).
+        // 3. the player that embeds it (skipped for a detached songs/ copy or `player none`).
         let repo_root = dir.parent().map(Path::to_path_buf);
         let attached = repo_root
             .as_deref()
@@ -181,15 +185,18 @@ fn every_committed_song_round_trips() {
             .unwrap_or(false);
         if let (true, Some(root)) = (attached, repo_root) {
             let player = field(song, "player");
-            let player_path = root.join(player);
-            let text = std::fs::read_to_string(&player_path)
-                .unwrap_or_else(|e| panic!("{}: read {}: {e}", song.name, player_path.display()));
-            let needle = format!("INCLUDEBIN \"songs/{}\"", song.name);
-            assert!(
-                text.contains(&needle),
-                "{}: {player} does not contain `{needle}`",
-                song.name
-            );
+            if player != "none" {
+                let player_path = root.join(player);
+                let text = std::fs::read_to_string(&player_path).unwrap_or_else(|e| {
+                    panic!("{}: read {}: {e}", song.name, player_path.display())
+                });
+                let needle = format!("INCLUDEBIN \"songs/{}\"", song.name);
+                assert!(
+                    text.contains(&needle),
+                    "{}: {player} does not contain `{needle}`",
+                    song.name
+                );
+            }
         }
 
         // 4. the round trip, for the variants this crate can represent.
