@@ -442,3 +442,29 @@ byte-identical.
     is active). Imported 0x06 stays hardware-faithful: raw RLE records with
     repeat are replayed exactly as the player would, persistence included. No
     byte change, no `.olt` change.
+
+## 0x03/0x04 payload ceiling and stack
+
+24. **The 0x03/0x04 players cap the embedded song at `$A000` at assembly time,
+    and declare no stack setup.** `olitracker3v_asm/main.asm` and
+    `main_pcm_loop.asm` end their `SONGDATA` region with `SONGEND EQU *`
+    (column 0), `IF SONGEND>$A000`, an indented
+    `FATAL_SONGDATA_OVERLAPS_IO`, and `ENDIF`, placed after the
+    `IF LOCAL_SONG`/`ELSE`/`ENDIF` `INCLUDEBIN` block so both the default and
+    local-song branches are checked; the guard emits no bytes, so both committed
+    fixture images keep their exact SHA-256. The boundary is `$A000`: `$9FFF` is
+    the last real RAM byte (the probe found no non-`$FF` bytes above the embedded
+    songs up to `$FFFF`) and `$A000` is I/O. That gives `song_limit = $A000` and
+    `song_max = $A000 - song_base` (`$4000` for v03 at `$6000`, `$6F00` for v04
+    at `$3100`); one byte more fails assembly. The stack is untouched by both
+    players: MAME 0.289 (`pro128`) starts and ends every traced song with
+    `S = $20B3`, never executes `LDS`, and only balanced `PSHS D`/`ADDD ,S++`
+    touch the painted-stack bytes `$20AF..$20B2`. `stack_init = $20B3` is
+    therefore an observed caller/ROM value, not a player setup, and the players
+    remain unchanged (no added `LDS`). Full method, trace fixtures and raw
+    excerpts are in `docs/MAME_PROBE_V03_V04.md`; the probe harness is
+    `tools/mame/probe_players.lua`. `tools/players/v03.json` and `v04.json` are
+    now `status: "ready"` and `core/src/player_catalog.rs` emits both specs.
+    Catalog readiness is metadata/emulation-table publication only:
+    `mc6809_player` still pins `PLAYER_FX06` and its RAM bounds, so generic
+    v03/v04 offline rendering remains a follow-up. Root 2 commit: `24994e7`.

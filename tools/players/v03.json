@@ -1,15 +1,9 @@
 {
   "schema": 1,
   "name": "v03",
-  "status": "todo",
+  "status": "ready",
   "variant": "0x03",
   "description": "The real `main.asm` TH3 0x03 player from the committed `spike_6809_main.bin` fixture: three wavetable channels.",
-  "TODO": "Only stack_init, song_max and song_limit remain TODO: main.asm has no stack-load instruction and no payload-ceiling guard. Every other value is grounded in the cited asm/doc lines.",
-  "todo_notes": {
-    "stack_init": "No LDS/LDS #imm in main.asm; reset (main.asm:16-22) only masks interrupts, sets DP to $4000 and calls InitDAC, so the caller/ROM owns the initial stack pointer.",
-    "song_max": "No SONGEND/FATAL guard or payload-length check in main.asm; SONGDATA starts at $6000 (main.asm:929) but the maximum payload size is not declared in the asm.",
-    "song_limit": "No upper payload limit or fine-table boundary is declared in main.asm; the embedded song tail is only 1337 bytes (main.asm:939)."
-  },
   "image": {
     "path": "core/tests/fixtures/spike_6809_main.bin",
     "bytes": 13625,
@@ -24,16 +18,16 @@
       "assembler": "asm6809",
       "command": "asm6809 main.asm -o spike_6809_main.bin",
       "fixture_commit": "9d72851ac31a81754f4c68d3c03ea607eba1c27c",
-      "note": "Assembled from olitracker3v_asm main.asm at commit 8d6099a5d9b7281b38af667bb04b311e71214b2d with songs/test_v03.bin staged for INCLUDEBIN (main.asm:936-940); asm6809 reproduces the committed bytes byte-for-byte. The 1337-byte tail at image offset 0x3000 matches songs/test_v03.bin (SHA-256 94cedfcea2f0455501f77a34cd47efd10a194d99e879593644381567485f2a1f)."
+      "note": "Assembled from olitracker3v_asm main.asm at commit 24994e79dcdf200958b2607f8e6a8721a223e6dc with songs/test_v03.bin embedded (main.asm:936-940) and the zero-byte SONGEND/$A000 guard (main.asm:941-944); asm6809 reproduces the committed fixture bytes byte-for-byte. The 1337-byte tail at image offset 0x3000 matches songs/test_v03.bin (SHA-256 94cedfcea2f0455501f77a34cd47efd10a194d99e879593644381567485f2a1f)."
     }
   },
   "entry": "0x3000",
   "image_base": "0x3000",
   "song_image_offset": "0x3000",
   "song_base": "0x6000",
-  "song_max": "TODO",
-  "song_limit": "TODO",
-  "stack_init": "TODO",
+  "song_max": "0x4000",
+  "song_limit": "0xA000",
+  "stack_init": "0x20B3",
   "dac_addr": "0xA7CD",
   "channels": 3,
   "channel_layout": {
@@ -74,7 +68,7 @@
     "mode": "unbanked",
     "notes": [
       "Fixed map: ORG $3000 (main.asm:1), entry oliv3_START at $3000 (main.asm:16), DP = $4000 via LDA #$40 / TFR A,DP (main.asm:19-20), direct-page vars ORG $4000 (main.asm:849).",
-      "Song payload SONGDATA is at ORG $6000 (main.asm:929-930) and INCLUDEBIN embeds songs/test_v03.bin (main.asm:936-940).",
+      "Song payload SONGDATA is at ORG $6000 (main.asm:929-930) and INCLUDEBIN embeds songs/test_v03.bin (main.asm:936-940), followed by the zero-byte SONGEND/$A000 guard (main.asm:941-944); the exclusive limit $A000 bounds the payload to $4000 bytes (main.asm:941-944, docs/MAME_PROBE_V03_V04.md:75-105).",
       "main.asm has no reference to the banked-window registers $A7E5 or $A7E7, no page switching and no fine-pitch table; all player addressing is fixed 16-bit.",
       "Because the image is unbanked, no window/pages/fine-table/read-fake values are supplied (tools/players/README.md:22-39)."
     ]
@@ -82,33 +76,29 @@
   "citations": {
     "schema": ["tools/gen_player_catalog.py:29 (SCHEMA = 1)."],
     "name": ["tools/players/README.md:41-45 (manifest name/filename convention); this manifest is v03.json for variant 0x03."],
-    "status": ["tools/gen_player_catalog.py:163-171 (todo manifests are identity-checked and skipped); kept todo because stack_init/song_max/song_limit have no asm value."],
+    "status": ["tools/gen_player_catalog.py:166-171,419-466,639-647 (ready manifests are validated and emitted; todo manifests are skipped); stack_init/song_max/song_limit filled from the MAME probe report docs/MAME_PROBE_V03_V04.md:50-105 and the asm guard main.asm:941-944."],
     "variant": ["olitracker3v_asm/main.asm:28-37 (header comment: TH3 version 0x03); docs/TH3_FORMAT.md:69-84."],
     "description": ["olitracker3v_asm/main.asm:47-55 (three patCounts), main.asm:586-801 (three wavetable channel decoders); docs/TH3_FORMAT.md:69-71."],
-    "TODO": ["olitracker3v_asm/main.asm:16-22 (no LDS in reset), main.asm:929-942 (no payload guard); see todo_notes."],
-    "todo_notes.stack_init": ["olitracker3v_asm/main.asm:16-22 (ORCC #$50; LDA #$40/TFR A,DP; JSR InitDAC; no LDS); grep finds no LDS in main.asm."],
-    "todo_notes.song_max": ["olitracker3v_asm/main.asm:929-942 (ORG $6000, INCLUDEBIN, END; no SONGEND/limit guard)."],
-    "todo_notes.song_limit": ["olitracker3v_asm/main.asm:929-942 (no upper limit or fine-table boundary declared; embedded tail is 1337 bytes)."],
     "image.path": ["core/tests/fixtures/spike_6809_main.bin was added in fixture commit 9d72851ac31a81754f4c68d3c03ea607eba1c27c."],
-    "image.bytes": ["Measured size of core/tests/fixtures/spike_6809_main.bin: 13625 = 12288 code bytes (ORG $3000..$5FFF) + 1337-byte embedded song tail; layout olitracker3v_asm/main.asm:1,929-939."],
-    "image.sha256": ["sha256sum core/tests/fixtures/spike_6809_main.bin = 2186bbeb8d8916366f28e24f5db7d1488de54942de2ef679641b03b905b193e0; reproduced byte-for-byte by asm6809 main.asm from olitracker3v_asm 8d6099a with songs/test_v03.bin (main.asm:936-940)."],
+    "image.bytes": ["Measured size of core/tests/fixtures/spike_6809_main.bin: 13625 = 12288 code bytes (ORG $3000..$5FFF) + 1337-byte embedded song tail; layout olitracker3v_asm/main.asm:1,929-944."],
+    "image.sha256": ["sha256sum core/tests/fixtures/spike_6809_main.bin = 2186bbeb8d8916366f28e24f5db7d1488de54942de2ef679641b03b905b193e0; reproduced byte-for-byte by asm6809 main.asm from olitracker3v_asm 24994e7 with songs/test_v03.bin (main.asm:936-940) and the zero-byte SONGEND guard (main.asm:941-944)."],
     "image.code_bytes": ["olitracker3v_asm/main.asm:1 (ORG $3000) and main.asm:929 (ORG $6000): $6000 - $3000 = $3000 = 12288; code is image bytes [0..0x3000]."],
     "image.code_sha256": ["SHA-256 of the first 12288 bytes of core/tests/fixtures/spike_6809_main.bin; code/direct-page region is olitracker3v_asm/main.asm:1-929 up to SONGDATA."],
     "image.provenance.repository": ["Source asm lives in olitracker3v_asm; fixture image lives in olitracker core/tests/fixtures/."],
     "image.provenance.source": ["olitracker3v_asm/main.asm:1-16 (assembled from ORG $3000 / oliv3_START); docs/TH3_FORMAT.md:71 (Player: main.asm)."],
-    "image.provenance.branch": ["olitracker3v_asm git branch main at source commit 8d6099a5d9b7281b38af667bb04b311e71214b2d."],
+    "image.provenance.branch": ["olitracker3v_asm git branch main at source commit 24994e79dcdf200958b2607f8e6a8721a223e6dc (guard-only successor of 8d6099a5d9b7281b38af667bb04b311e71214b2d)."],
     "image.provenance.embedded_song": ["olitracker3v_asm/main.asm:939 (INCLUDEBIN \"songs/test_v03.bin\"); tail SHA 94cedfcea2f0455501f77a34cd47efd10a194d99e879593644381567485f2a1f matches songs/test_v03.bin."],
     "image.provenance.assembler": ["olitracker3v_asm/README.md:151-161,173-183 (asm6809 full-image build)."],
-    "image.provenance.command": ["olitracker3v_asm/README.md:151-183 (asm6809 full-image build; line 157 is the main.asm command); re-run in olitracker3v_asm: asm6809 main.asm -o spike_6809_main.bin reproduces SHA 2186bbeb8d8916366f28e24f5db7d1488de54942de2ef679641b03b905b193e0."],
+    "image.provenance.command": ["olitracker3v_asm/README.md:151-183 (asm6809 full-image build; line 157 is the main.asm command); re-run in olitracker3v_asm: asm6809 main.asm -o spike_6809_main.bin reproduces SHA 2186bbeb8d8916366f28e24f5db7d1488de54942de2ef679641b03b905b193e0 at commit 24994e7."],
     "image.provenance.fixture_commit": ["olitracker commit 9d72851ac31a81754f4c68d3c03ea607eba1c27c adds core/tests/fixtures/spike_6809_main.bin."],
-    "image.provenance.note": ["Reproduction verified with asm6809 at olitracker3v_asm 8d6099a; olitracker3v_asm/main.asm:936-940 selects songs/test_v03.bin; 1337-byte tail at offset 0x3000 hashes to 94cedfcea2f0455501f77a34cd47efd10a194d99e879593644381567485f2a1f."],
-    "entry": ["olitracker3v_asm/main.asm:16 (oliv3_START) and main.asm:942 (END oliv3_START); main.asm:1 ORG $3000 -> entry $3000."],
+    "image.provenance.note": ["Reproduction verified with asm6809 at olitracker3v_asm 24994e7; olitracker3v_asm/main.asm:936-940 selects songs/test_v03.bin and main.asm:941-944 guards SONGEND>$A000; 1337-byte tail at offset 0x3000 hashes to 94cedfcea2f0455501f77a34cd47efd10a194d99e879593644381567485f2a1f."],
+    "entry": ["olitracker3v_asm/main.asm:16 (oliv3_START) and main.asm:946 (END oliv3_START); main.asm:1 ORG $3000 -> entry $3000."],
     "image_base": ["olitracker3v_asm/main.asm:1 (ORG $3000)."],
     "song_image_offset": ["olitracker3v_asm/main.asm:1 (ORG $3000), main.asm:929 (ORG $6000): $6000 - $3000 = $3000."],
     "song_base": ["olitracker3v_asm/main.asm:929-930 (ORG $6000 / SONGDATA)."],
-    "song_max": ["TODO: no payload ceiling in olitracker3v_asm/main.asm:929-942; see todo_notes.song_max."],
-    "song_limit": ["TODO: no payload end/fine-table boundary in olitracker3v_asm/main.asm:929-942; see todo_notes.song_limit."],
-    "stack_init": ["TODO: no LDS/stack setup in olitracker3v_asm/main.asm:16-22; see todo_notes.stack_init."],
+    "song_max": ["olitracker3v_asm/main.asm:929 (ORG $6000) and main.asm:941-944 (SONGEND EQU * / IF SONGEND>$A000 guard); exclusive limit $A000 from docs/MAME_PROBE_V03_V04.md:75-105; $A000 - $6000 = $4000."],
+    "song_limit": ["olitracker3v_asm/main.asm:941-944 (SONGEND>$A000 fails assembly); docs/MAME_PROBE_V03_V04.md:75-105 ($9FFF is RAM, $A000 is I/O, no non-FF bytes above song); exclusive limit $A000."],
+    "stack_init": ["docs/MAME_PROBE_V03_V04.md:50-73 (MAME S=20B3 at boot, S0, all samples and final; only $20AF..$20B2 painted-stack bytes changed); olitracker3v_asm/main.asm:16-22 has no LDS and the player leaves S untouched."],
     "dac_addr": ["olitracker3v_asm/main.asm:7 (DAC_DATA EQU $A7CD); boot write main.asm:828-829 and playback write main.asm:281."],
     "channels": ["olitracker3v_asm/main.asm:47-55 (patCount0..2), main.asm:586-801 (three channel decoders); docs/TH3_FORMAT.md:69-71."],
     "channel_layout.wavetable": ["olitracker3v_asm/main.asm:612-627 (ch0), 683-698 (ch1), 754-769 (ch2) load waveTableAddrs/freqPtr; docs/TH3_FORMAT.md:91-95 (wavetable instruments only)."],
@@ -134,6 +124,6 @@
     "pcm.loop": ["none: no PCM playback path in olitracker3v_asm/main.asm; docs/TH3_FORMAT.md:69-133."],
     "pcm.wavetable_marker": ["0x00: no bit-7 PCM marker in olitracker3v_asm/main.asm (all instrument indices go to waveTableAddrs); marker is 0x04-only at docs/TH3_FORMAT.md:149-150."],
     "banking.mode": ["olitracker3v_asm/main.asm:1,19-20,849,929-930 fixes ORGs $3000/$4000/$6000 and has no $A7E5/$A7E7 references; unbanked manifest shape at tools/players/README.md:22-39."],
-    "banking.notes": ["olitracker3v_asm/main.asm:1 (ORG $3000), 19-20 (DP=$4000), 849 (vars ORG $4000), 929-930 (SONGDATA ORG $6000), 936-940 (INCLUDEBIN); no banked-window/fine-table code in main.asm; tools/players/README.md:31-39."]
+    "banking.notes": ["olitracker3v_asm/main.asm:1 (ORG $3000), 19-20 (DP=$4000), 849 (vars ORG $4000), 929-930 (SONGDATA ORG $6000), 936-940 (INCLUDEBIN), 941-944 (SONGEND/$A000 guard); docs/MAME_PROBE_V03_V04.md:75-105; no banked-window/fine-table code in main.asm; tools/players/README.md:31-39."]
   }
 }

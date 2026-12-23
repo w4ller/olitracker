@@ -5,9 +5,10 @@ and their memory-layout metadata. `tools/gen_player_catalog.py` reads the
 manifests and generates `core/src/player_catalog.rs`; there is no runtime JSON
 parsing and the core crate stays std-only.
 
-The 0x06 player (`fx06.json`) is complete. `v03.json` and `v04.json` are TODO
-stubs: the generator reads and validates their identity but skips them until
-`status` becomes `"ready"` and every field is filled.
+The 0x06 (`fx06.json`), 0x03 (`v03.json`) and 0x04 (`v04.json`) players are
+complete and emit catalog entries once `status` is `"ready"`. The v03/v04
+`stack_init` and `$A000` payload-limit values are grounded in the committed
+MAME probe report `docs/MAME_PROBE_V03_V04.md`.
 
 ## Banking modes
 

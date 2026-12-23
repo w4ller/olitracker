@@ -1178,8 +1178,9 @@
 - [x] **Manifest-driven player catalog:** `tools/players/fx06.json` records
       the pinned blob SHA-256/code-template SHA-256, provenance, layout
       (including `song_base`/`song_limit`), boot-stop, channels, effect
-      vocabulary, PCM config and banking notes; `v03.json`/`v04.json` are
-      `status: "todo"` stubs. New stdlib `tools/gen_player_catalog.py`
+      vocabulary, PCM config and banking notes; `v03.json`/`v04.json` were
+      `status: "todo"` stubs and are now `status: "ready"` after the MAME probe
+      below. New stdlib `tools/gen_player_catalog.py`
       validates blob bytes/SHA/geometry and regenerates
       `core/src/player_catalog.rs`, with `--check` gated in CI. Existing
       `Mc6809PlayerSpec`/`PLAYER_FX06` stay unchanged; new `PlayerProvenance`
@@ -1201,6 +1202,27 @@
       hardening, and that the manifest now has five entries (four embedded
       songs + the manifest-only 0x06 synth bench; "four variants" entry-count
       wording is stale).
+
+- [x] **v03/v04 ready: MAME stack/RAM probe + `$A000` payload guard (Decision
+      24):** `tools/mame/probe_players.lua` ran both committed fixtures under
+      MAME 0.289 `pro128` and found `S = $20B3` at boot/`S0`/every sample/final
+      (no `LDS`; only balanced `PSHS D`/`ADDD ,S++`, touching `$20AF..$20B2`).
+      `$9FFF` saves/restores RAM, `$A000` is I/O, and no non-`$FF` bytes sit
+      above either embedded song through `$FFFF`, giving exclusive
+      `song_limit = $A000` (`song_max = $4000` v03 / `$6F00` v04). Added a
+      zero-byte `SONGEND EQU *` (column 0) / `IF SONGEND>$A000` / indented
+      `FATAL_SONGDATA_OVERLAPS_IO` / `ENDIF` guard after the `INCLUDEBIN`
+      blocks in both players (`main.asm:941-944`,
+      `main_pcm_loop.asm:1243-1246`; root 2 `24994e7`); reassembly is
+      byte-identical (13625 B / 5358 B fixtures), boundary synthetic
+      `LOCAL_SONG` checks accept 16384/28416 and fail at +1. New
+      `docs/MAME_PROBE_V03_V04.md`; `v03.json`/`v04.json` are `ready` with
+      `stack_init=0x20B3`, `song_max`/`song_limit` filled and citations
+      updated; `core/src/player_catalog.rs` now emits `PLAYER_V03`/`PLAYER_V04`.
+      Validation: `gen_player_catalog.py --check` OK, workspace 225 UI + core
+      tests green, root 2 `tests/run_tests.py` green. `mc6809_player` still
+      hard-codes the fx06 `RAM_END`/banked loader, so generic v03/v04 offline
+      rendering remains a follow-up.
 
 ## In progress
 - [ ] Emulated 0x03/0x04 rollout (Decision 21): Phase A audit, then fixture

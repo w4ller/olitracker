@@ -1413,8 +1413,16 @@ audit.
   (`image_base`, `entry`, `song_image_offset`, `song_base`, `song_max`,
   `song_limit`, `stack_init`, `dac_addr`), channels/layout, boot-stop rule +
   cycle limits, effect vocabulary, PCM config and banking notes.
-- `tools/players/v03.json` and `v04.json` are explicit `status: "todo"` stubs;
-  the generator validates their identity but skips them until a player lands.
+- `tools/players/v03.json` and `v04.json` are now `status: "ready"`: the MAME
+  0.289 `pro128` probe (`tools/mame/probe_players.lua`, documented in
+  `docs/MAME_PROBE_V03_V04.md`) measured `stack_init = 0x20B3` (neither player
+  loads `S`; only balanced `PSHS D`/`ADDD ,S++` touch `$20AF..$20B2`) and the
+  `$9FFF` RAM / `$A000` I/O ceiling, fixing `song_limit = 0xA000` and
+  `song_max = 0x4000` (v03) / `0x6F00` (v04). Both players now end `SONGDATA`
+  with a zero-byte `SONGEND EQU *` / `IF SONGEND>$A000` / indented
+  `FATAL_SONGDATA_OVERLAPS_IO` guard after the `INCLUDEBIN` block
+  (`main.asm:941-944`, `main_pcm_loop.asm:1243-1246`) and still reassemble
+  byte-identically. The generator now emits `PLAYER_V03` and `PLAYER_V04`.
 - `tools/gen_player_catalog.py` (stdlib only) reads every manifest, verifies
   blob bytes/length/SHA-256, code-template SHA-256 and address geometry
   (`image_base + song_image_offset == song_base`,

@@ -52,6 +52,177 @@ pub struct PlayerProvenance {
     pub note: &'static str,
 }
 
+/// The real `main.asm` TH3 0x03 player from the committed `spike_6809_main.bin` fixture: three wavetable channels.
+pub const PLAYER_V03: Mc6809PlayerSpec = Mc6809PlayerSpec {
+    name: "v03",
+    variant: 0x03,
+    image: include_bytes!("../tests/fixtures/spike_6809_main.bin"),
+    image_base: 0x3000,
+    entry: 0x3000,
+    song_image_offset: 0x3000,
+    song_max: 0xA000 - 0x6000,
+    stack_init: 0x20B3,
+    dac_addr: 0xA7CD,
+};
+
+/// Full pinned image SHA-256 (the manifest's `image.sha256`).
+pub const PLAYER_V03_IMAGE_SHA256: &str = "2186bbeb8d8916366f28e24f5db7d1488de54942de2ef679641b03b905b193e0";
+/// Full pinned image length in bytes.
+pub const PLAYER_V03_IMAGE_BYTES: usize = 13_625;
+/// Player code-template SHA-256 (`image[..song_image_offset]`).
+pub const PLAYER_V03_CODE_SHA256: &str = "7a567174df81ca48f43f979faf16755caf7d8af8a62cbb2682216b4f3d1cffb5";
+/// Player code-template length in bytes.
+pub const PLAYER_V03_CODE_BYTES: usize = 12_288;
+/// Provenance of the pinned image.
+pub const PLAYER_V03_PROVENANCE: PlayerProvenance = PlayerProvenance {
+    repository: "olitracker3v_asm",
+    source: "main.asm",
+    branch: "main",
+    embedded_song: "songs/test_v03.bin",
+    assembler: "asm6809",
+    command: "asm6809 main.asm -o spike_6809_main.bin",
+    fixture_commit: "9d72851ac31a81754f4c68d3c03ea607eba1c27c",
+    note: "Assembled from olitracker3v_asm main.asm at commit 24994e79dcdf200958b2607f8e6a8721a223e6dc with songs/test_v03.bin embedded (main.asm:936-940) and the zero-byte SONGEND/$A000 guard (main.asm:941-944); asm6809 reproduces the committed fixture bytes byte-for-byte. The 1337-byte tail at image offset 0x3000 matches songs/test_v03.bin (SHA-256 94cedfcea2f0455501f77a34cd47efd10a194d99e879593644381567485f2a1f).",
+};
+/// Raw song payload load address.
+pub const PLAYER_V03_SONG_BASE: u16 = 0x6000;
+/// First address after the payload window.
+pub const PLAYER_V03_SONG_LIMIT: u16 = 0xA000;
+/// Total DAC channels.
+pub const PLAYER_V03_CHANNELS: usize = 3;
+/// Wavetable channel indices.
+pub const PLAYER_V03_WAVETABLE_CHANNELS: &[usize] = &[0, 1, 2];
+/// PCM channel indices.
+pub const PLAYER_V03_PCM_CHANNELS: &[usize] = &[];
+/// Channels that accept the volume-only flag.
+pub const PLAYER_V03_VOLUME_ONLY_CHANNELS: &[usize] = &[0, 1, 2];
+/// Effect vocabulary: `(id, name, parameter semantics)`.
+pub const PLAYER_V03_EFFECTS: &[(u8, &str, &str)] = &[
+    (0x0D, "break", "any channel; exporter truncates the order playLength to breakRow + 1; the player loads playLength into rowRemain"),
+    (0xF0, "bpm", "channel 0, value 1..=255; exporter appends a (absoluteRow BE16, samplesPerRow BE16) tempo event consumed by InitTempo/CheckTempo"),
+];
+/// Boot-stop rule identifier.
+pub const PLAYER_V03_BOOT_STOP_RULE: &str = "first_write_to_dac_addr";
+/// DAC address whose first write ends boot.
+pub const PLAYER_V03_BOOT_STOP_DAC_ADDR: u16 = 0xA7CD;
+/// Whether the boot DAC write is consumed before capture starts.
+pub const PLAYER_V03_BOOT_STOP_CONSUME: bool = true;
+/// Cycle budget for the reset path to reach the boot DAC write.
+pub const PLAYER_V03_BOOT_CYCLE_LIMIT: u64 = 2_000_000;
+/// Cycle budget to see the first playback DAC write after boot.
+pub const PLAYER_V03_FIRST_WRITE_CYCLE_LIMIT: u64 = 1_000_000;
+/// Whether the player has a PCM path.
+pub const PLAYER_V03_PCM_ENABLED: bool = false;
+/// PCM/channel-2 mode.
+pub const PLAYER_V03_PCM_MODE: &str = "none";
+/// PCM sample clock in Hz.
+pub const PLAYER_V03_PCM_RATE_HZ: u32 = 0;
+/// PCM note-off sentinel.
+pub const PLAYER_V03_PCM_NOTE_OFF: u8 = 0x00;
+/// PCM note-inherit sentinel.
+pub const PLAYER_V03_PCM_NOTE_INHERIT: u8 = 0x00;
+/// Sample-directory loop-start sentinel.
+pub const PLAYER_V03_PCM_LOOP_START_SENTINEL: u16 = 0x0000;
+/// PCM playback mode.
+pub const PLAYER_V03_PCM_LOOP: &str = "none";
+/// `insIdx` marker selecting wavetable instead of PCM on channel 2.
+pub const PLAYER_V03_PCM_WAVETABLE_MARKER: u8 = 0x00;
+/// Banking mode from the manifest.
+pub const PLAYER_V03_BANKING_MODE: &str = "unbanked";
+/// Banking behavior notes from the manifest.
+pub const PLAYER_V03_BANKING_NOTES: &[&str] = &[
+    "Fixed map: ORG $3000 (main.asm:1), entry oliv3_START at $3000 (main.asm:16), DP = $4000 via LDA #$40 / TFR A,DP (main.asm:19-20), direct-page vars ORG $4000 (main.asm:849).",
+    "Song payload SONGDATA is at ORG $6000 (main.asm:929-930) and INCLUDEBIN embeds songs/test_v03.bin (main.asm:936-940), followed by the zero-byte SONGEND/$A000 guard (main.asm:941-944); the exclusive limit $A000 bounds the payload to $4000 bytes (main.asm:941-944, docs/MAME_PROBE_V03_V04.md:75-105).",
+    "main.asm has no reference to the banked-window registers $A7E5 or $A7E7, no page switching and no fine-pitch table; all player addressing is fixed 16-bit.",
+    "Because the image is unbanked, no window/pages/fine-table/read-fake values are supplied (tools/players/README.md:22-39).",
+];
+
+/// The real `main_pcm_loop.asm` TH3 0x04 player from the committed `spike_6809_main_pcm_loop.bin` fixture: two wavetable channels plus channel 2 PCM/wavetable.
+pub const PLAYER_V04: Mc6809PlayerSpec = Mc6809PlayerSpec {
+    name: "v04",
+    variant: 0x04,
+    image: include_bytes!("../tests/fixtures/spike_6809_main_pcm_loop.bin"),
+    image_base: 0x2100,
+    entry: 0x2100,
+    song_image_offset: 0x1000,
+    song_max: 0xA000 - 0x3100,
+    stack_init: 0x20B3,
+    dac_addr: 0xA7CD,
+};
+
+/// Full pinned image SHA-256 (the manifest's `image.sha256`).
+pub const PLAYER_V04_IMAGE_SHA256: &str = "04f64e97090d30cea7b5730b16ffd902f3f389a66fc7cb00d1b65ddf15e88043";
+/// Full pinned image length in bytes.
+pub const PLAYER_V04_IMAGE_BYTES: usize = 5_358;
+/// Player code-template SHA-256 (`image[..song_image_offset]`).
+pub const PLAYER_V04_CODE_SHA256: &str = "54b5ed129c3ad4322409deb225a4560d33a296c71bc13e35ecd32f3c8402d078";
+/// Player code-template length in bytes.
+pub const PLAYER_V04_CODE_BYTES: usize = 4_096;
+/// Provenance of the pinned image.
+pub const PLAYER_V04_PROVENANCE: PlayerProvenance = PlayerProvenance {
+    repository: "olitracker3v_asm",
+    source: "main_pcm_loop.asm",
+    branch: "main",
+    embedded_song: "songs/test_v04.bin",
+    assembler: "asm6809",
+    command: "asm6809 main_pcm_loop.asm -o spike_6809_main_pcm_loop.bin",
+    fixture_commit: "9d72851ac31a81754f4c68d3c03ea607eba1c27c",
+    note: "Assembled from olitracker3v_asm main_pcm_loop.asm at commit 24994e79dcdf200958b2607f8e6a8721a223e6dc with songs/test_v04.bin embedded (main_pcm_loop.asm:1238-1242) and the zero-byte SONGEND/$A000 guard (main_pcm_loop.asm:1243-1246); asm6809 reproduces the committed fixture bytes byte-for-byte. The 1262-byte tail at image offset 0x1000 matches songs/test_v04.bin (SHA-256 505dbc9c0f6fa90635f54984b3a633b1f9972319dc36b940e48f95b55de0e233).",
+};
+/// Raw song payload load address.
+pub const PLAYER_V04_SONG_BASE: u16 = 0x3100;
+/// First address after the payload window.
+pub const PLAYER_V04_SONG_LIMIT: u16 = 0xA000;
+/// Total DAC channels.
+pub const PLAYER_V04_CHANNELS: usize = 3;
+/// Wavetable channel indices.
+pub const PLAYER_V04_WAVETABLE_CHANNELS: &[usize] = &[0, 1];
+/// PCM channel indices.
+pub const PLAYER_V04_PCM_CHANNELS: &[usize] = &[2];
+/// Channels that accept the volume-only flag.
+pub const PLAYER_V04_VOLUME_ONLY_CHANNELS: &[usize] = &[0, 1];
+/// Effect vocabulary: `(id, name, parameter semantics)`.
+pub const PLAYER_V04_EFFECTS: &[(u8, &str, &str)] = &[
+    (0x0D, "break", "any channel; exporter truncates the order playLength to breakRow + 1; the player loads playLength into rowRemain"),
+    (0xF0, "bpm", "channel 0, value 1..=255; exporter appends a (absoluteRow BE16, samplesPerRow BE16) tempo event consumed by InitTempo/CheckTempo"),
+];
+/// Boot-stop rule identifier.
+pub const PLAYER_V04_BOOT_STOP_RULE: &str = "first_write_to_dac_addr";
+/// DAC address whose first write ends boot.
+pub const PLAYER_V04_BOOT_STOP_DAC_ADDR: u16 = 0xA7CD;
+/// Whether the boot DAC write is consumed before capture starts.
+pub const PLAYER_V04_BOOT_STOP_CONSUME: bool = true;
+/// Cycle budget for the reset path to reach the boot DAC write.
+pub const PLAYER_V04_BOOT_CYCLE_LIMIT: u64 = 2_000_000;
+/// Cycle budget to see the first playback DAC write after boot.
+pub const PLAYER_V04_FIRST_WRITE_CYCLE_LIMIT: u64 = 1_000_000;
+/// Whether the player has a PCM path.
+pub const PLAYER_V04_PCM_ENABLED: bool = true;
+/// PCM/channel-2 mode.
+pub const PLAYER_V04_PCM_MODE: &str = "pcm_or_wavetable";
+/// PCM sample clock in Hz.
+pub const PLAYER_V04_PCM_RATE_HZ: u32 = 5_000;
+/// PCM note-off sentinel.
+pub const PLAYER_V04_PCM_NOTE_OFF: u8 = 0x60;
+/// PCM note-inherit sentinel.
+pub const PLAYER_V04_PCM_NOTE_INHERIT: u8 = 0xFF;
+/// Sample-directory loop-start sentinel.
+pub const PLAYER_V04_PCM_LOOP_START_SENTINEL: u16 = 0xFFFF;
+/// PCM playback mode.
+pub const PLAYER_V04_PCM_LOOP: &str = "forward_or_one_shot";
+/// `insIdx` marker selecting wavetable instead of PCM on channel 2.
+pub const PLAYER_V04_PCM_WAVETABLE_MARKER: u8 = 0x80;
+/// Banking mode from the manifest.
+pub const PLAYER_V04_BANKING_MODE: &str = "unbanked";
+/// Banking behavior notes from the manifest.
+pub const PLAYER_V04_BANKING_NOTES: &[&str] = &[
+    "Fixed map: ORG $2100 (main_pcm_loop.asm:1), entry oliv3_START at $2100 (main_pcm_loop.asm:16), DP = $3000 via LDA #$30 / TFR A,DP (main_pcm_loop.asm:19-20), direct-page vars ORG $3000 (main_pcm_loop.asm:1136).",
+    "Song payload SONGDATA is at ORG $3100 (main_pcm_loop.asm:1230-1231) and INCLUDEBIN embeds songs/test_v04.bin (main_pcm_loop.asm:1238-1242), followed by the zero-byte SONGEND/$A000 guard (main_pcm_loop.asm:1243-1246); the exclusive limit $A000 bounds the payload to $6F00 bytes (main_pcm_loop.asm:1243-1246, docs/MAME_PROBE_V03_V04.md:75-105).",
+    "main_pcm_loop.asm has no reference to the banked-window registers $A7E5 or $A7E7, no page switching and no fine-pitch table; all player addressing is fixed 16-bit.",
+    "Channel 2 switches between PCM and shared wavetable through oliv3_ch2Mode (main_pcm_loop.asm:287-291,994-996,1055-1056); that is not bank switching.",
+    "Because the image is unbanked, no window/pages/fine-table/read-fake values are supplied (tools/players/README.md:22-39).",
+];
+
 /// The real `main_pcm_loop_fx06.asm` player from the committed fx06 fixture.
 pub const PLAYER_FX06: Mc6809PlayerSpec = Mc6809PlayerSpec {
     name: "fx06",

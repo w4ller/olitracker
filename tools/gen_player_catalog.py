@@ -5,8 +5,8 @@ The manifests under ``tools/players/`` are the source of truth for the pinned
 6809 player blobs and their layout metadata. This script validates each
 manifest against the blob on disk (length, full SHA-256, code-template
 SHA-256), checks the address geometry, and writes the generated Rust catalog.
-``status: "todo"`` manifests (the v03/v04 stubs) are read and reported but not
-emitted until their players land.
+``status: "todo"`` manifests are read and reported but not emitted until their
+players land.
 
 Usage:
     python3 tools/gen_player_catalog.py          # (re)write player_catalog.rs

@@ -33,6 +33,14 @@ FX06_FIXTURE=/path/to/fixture.bin FX06_TRACE=/path/to/trace.txt \
   -video none -sound none -seconds_to_run 10
 ```
 
+## v03/v04 probe (`probe_players.lua`)
+
+`tools/mame/probe_players.lua` is the generic probe used for the committed
+v03/v04 stack and memory-ceiling report (`docs/MAME_PROBE_V03_V04.md`). It
+takes `PROBE_TAG`, `PROBE_BASE`, `PROBE_ENTRY`, `PROBE_SONG_END` and
+`PROBE_FIXTURE`, and writes `/tmp/probe_<tag>_summary.txt` plus
+`/tmp/probe_<tag>_events.trace`; see the report for the exact invocations.
+
 ## ROM requirement
 
 MAME 0.289 (`mame -version` reports `0.289`) with the `pro128` and `mo6` ROM sets
