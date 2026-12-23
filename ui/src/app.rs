@@ -21,8 +21,8 @@ use cpal::{SampleFormat, StreamConfig};
 use eframe::egui;
 use olitracker_core::engine::Engine;
 use olitracker_core::import_th3;
-use olitracker_core::mc6809_player::Player;
-use olitracker_core::player_catalog::PLAYER_FX06;
+use olitracker_core::mc6809_player::{spec_for_variant, Player};
+use olitracker_core::player_catalog::Mc6809PlayerSpec;
 use olitracker_core::preview::{PreviewBank, VoiceKind};
 use olitracker_core::sample_edit;
 use olitracker_core::save;
@@ -37,7 +37,7 @@ use olitracker_core::wav;
 use crate::audio::{build_stream, AudioShared, EmulatedPlayback};
 use crate::windows;
 
-/// Bounded duration of one emulated 0x06 preview render (seconds).
+/// Bounded duration of one emulated catalog-player preview render (seconds).
 ///
 /// `Engine` has no full-song duration API, so the opt-in emulated path renders
 /// a fixed 10 s at the host rate (the same window as the `fx06_golden` output
@@ -594,18 +594,20 @@ pub enum EnterPlayMode {
     Order,
 }
 
-/// Which preview engine a 0x06 song uses.
+/// Which preview engine a song uses.
 ///
 /// Session/UI state only: never saved in `.olt`, never part of [`Song`], never
 /// undoable, and reset to [`EngineMode::Measured`] when a project is created,
-/// opened or imported (like mute/audition state). Only `Target::Th3V06` offers
-/// the emulated mode; every other target always uses the measured engine.
+/// opened or imported (like mute/audition state). The emulated mode is offered
+/// only when [`PLAYER_SPECS`](olitracker_core::player_catalog::PLAYER_SPECS)
+/// has a spec whose `variant` matches the song; every other target always uses
+/// the measured engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineMode {
     /// Fast measured-constant [`Engine`] (the default).
     Measured,
     /// Real 6809 player rendered in memory and played through the same mixer
-    /// (opt-in, 0x06 only).
+    /// (opt-in, available when the catalog has a player for the song variant).
     Emulated,
 }
 
@@ -673,11 +675,12 @@ pub struct OliTrackerApp {
     /// in `.olt`, never part of the song or the undo stack. While playing,
     /// Enter still stops the transport.
     pub enter_play_mode: EnterPlayMode,
-    /// Preview engine for 0x06: [`EngineMode::Measured`] by default, with
-    /// [`EngineMode::Emulated`] as an explicit per-session opt-in. UI state
-    /// only: never in `.olt`, never undoable, reset on New/Open/Import and when
-    /// leaving 0x06. The radio group in the transport bar is disabled on every
-    /// other target.
+    /// Preview engine: [`EngineMode::Measured`] by default, with
+    /// [`EngineMode::Emulated`] as an explicit per-session opt-in when the
+    /// catalog has a player for the song variant. UI state only: never in
+    /// `.olt`, never undoable, reset on New/Open/Import and every target
+    /// change. The radio group in the transport bar is disabled when no catalog
+    /// spec matches the song variant.
     pub engine_mode: EngineMode,
     /// Per-channel audio mute (`true` = silent), toggled by the speaker buttons in
     /// the pattern grid header.
@@ -1383,7 +1386,7 @@ impl OliTrackerApp {
         self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);
         self.confirm = None;
         // A replaced song starts with every channel audible and the measured
-        // 0x06 engine: mute and engine mode are session state, so they never
+        // engine: mute and engine mode are session state, so they never
         // travel with a project (New/Open/Import reset them). A running engine
         // is reset for mute too, otherwise the old snapshot would keep the old
         // mutes until the next Play.
@@ -2624,14 +2627,14 @@ impl OliTrackerApp {
     }
 
 
-    // --- Audio (measured engine default, opt-in emulated 0x06 path) --------
+    // --- Audio (measured engine default, opt-in emulated catalog path) -----
 
     /// Switch the song target (transport target picker).
     ///
-    /// Changing target stops playback, like changing the 0x06 preview engine:
-    /// the running engine snapshot belongs to the old target. Leaving 0x06
-    /// resets [`Self::engine_mode`] to Measured so the emulated preview can
-    /// never leak across targets.
+    /// Changing target stops playback, like changing the preview engine: the
+    /// running engine snapshot belongs to the old target. Any target change
+    /// also resets [`Self::engine_mode`] to Measured so an emulated preview
+    /// never leaks across targets.
     pub fn set_target(&mut self, target: Target) {
         if self.song.target == target {
             return;
@@ -2640,19 +2643,28 @@ impl OliTrackerApp {
             self.stop_playback();
         }
         self.song.target = target;
-        if target != Target::Th3V06 {
-            self.engine_mode = EngineMode::Measured;
-        }
+        self.engine_mode = EngineMode::Measured;
     }
 
-    /// Whether the emulated 0x06 engine toggle is available for this target.
+    /// Catalog player spec matching the song's variant, if any.
+    ///
+    /// The lookup uses [`spec_for_variant`] over the generated `PLAYER_SPECS`
+    /// manifest list (matching on `Mc6809PlayerSpec::variant`), so adding a
+    /// ready player manifest makes its variant offered here without a UI
+    /// change.
+    pub fn emulated_player_spec(&self) -> Option<&'static Mc6809PlayerSpec> {
+        spec_for_variant(self.song.target.variant_id())
+    }
+
+    /// Whether the emulated engine toggle is available for this song variant.
     pub fn engine_mode_available(&self) -> bool {
-        self.song.target == Target::Th3V06
+        self.emulated_player_spec().is_some()
     }
 
-    /// The preview engine actually used for playback. Only 0x06 can run the
-    /// emulated player; every other target resolves to Measured even if the
-    /// session field was forced.
+    /// The preview engine actually used for playback. The emulated player is
+    /// available only when the catalog has a spec for the song's variant;
+    /// otherwise playback resolves to Measured even if the session field was
+    /// forced.
     pub fn effective_engine_mode(&self) -> EngineMode {
         if self.engine_mode_available() {
             self.engine_mode
@@ -2661,11 +2673,12 @@ impl OliTrackerApp {
         }
     }
 
-    /// Select the 0x06 preview engine (session state, never song data).
+    /// Select the preview engine (session state, never song data).
     ///
     /// Changing the mode while playing stops playback — the user presses Play
-    /// again, so the two engines are never swapped mid-stream. Non-0x06 targets
-    /// reject [`EngineMode::Emulated`]. The status line reports the choice.
+    /// again, so the two engines are never swapped mid-stream. Variants whose
+    /// catalog has no player spec reject [`EngineMode::Emulated`]. The status
+    /// line reports the choice.
     pub fn set_engine_mode(&mut self, mode: EngineMode) {
         if mode == self.engine_mode {
             return;
@@ -2677,8 +2690,12 @@ impl OliTrackerApp {
         if self.playing {
             self.stop_playback();
         }
+        let engine_label = self
+            .emulated_player_spec()
+            .map(|spec| format!("0x{:02X} preview engine", spec.variant))
+            .unwrap_or_else(|| "preview engine".to_owned());
         self.status = Some(format!(
-            "0x06 preview engine: {}",
+            "{engine_label}: {}",
             match mode {
                 EngineMode::Measured => "measured (fast)",
                 EngineMode::Emulated => "emulated 6809",
@@ -2769,30 +2786,39 @@ impl OliTrackerApp {
         self.playhead.store(PLAYHEAD_IDLE, Ordering::Relaxed);
     }
 
-    /// Build the opt-in emulated 0x06 song source and install it on the shared
-    /// stream instead of the measured [`Engine`].
+    /// Build the opt-in emulated catalog-player song source and install it on
+    /// the shared stream instead of the measured [`Engine`].
     ///
-    /// Imported songs render their retained raw bytes with
-    /// [`Player::render_song`]; authored songs serialize in memory and render
-    /// with [`Player::render_authored`]. The render is bounded to
-    /// [`EMULATED_PREVIEW_SECONDS`] at the host rate and lives only in memory.
+    /// The player spec comes from [`Self::emulated_player_spec`] (the generated
+    /// catalog matched by song variant), so any catalog variant renders here
+    /// without a per-variant branch. Imported songs use their retained raw bytes
+    /// when they match the spec; authored songs serialize in memory. The render
+    /// is bounded to [`EMULATED_PREVIEW_SECONDS`] at the host rate and lives
+    /// only in memory; payload limits come from the selected spec.
     /// The measured engine's transport state (start position/order loop) does
     /// not apply to the pre-rendered buffer in this milestone.
     fn start_emulated_playback(&mut self, shared: Arc<Mutex<AudioShared>>) {
-        let player = match Player::from_spec(&PLAYER_FX06) {
+        let Some(spec) = self.emulated_player_spec() else {
+            self.stop_playback();
+            self.audio_error = Some(format!(
+                "emulated preview failed: no catalog player for {}",
+                self.song.target.name()
+            ));
+            return;
+        };
+        let player = match Player::from_spec(spec) {
             Ok(player) => player,
             Err(err) => {
                 self.stop_playback();
-                self.audio_error = Some(format!("emulated 0x06 preview failed: {err}"));
+                self.audio_error = Some(format!(
+                    "emulated 0x{:02X} preview failed: {err}",
+                    spec.variant
+                ));
                 return;
             }
         };
-        let rendered = if self.song.v06_raw.is_some() {
-            let frames = (EMULATED_PREVIEW_SECONDS * self.host_rate as f64).round() as usize;
-            player.render_song(&self.song, self.host_rate, frames)
-        } else {
-            player.render_authored(&self.song, EMULATED_PREVIEW_SECONDS, self.host_rate)
-        };
+        let rendered =
+            player.render_authored(&self.song, EMULATED_PREVIEW_SECONDS, self.host_rate);
         match rendered {
             Ok(samples) => {
                 if let Ok(mut guard) = shared.lock() {
@@ -2807,7 +2833,10 @@ impl OliTrackerApp {
             }
             Err(err) => {
                 self.stop_playback();
-                self.audio_error = Some(format!("emulated 0x06 preview failed: {err}"));
+                self.audio_error = Some(format!(
+                    "emulated 0x{:02X} preview failed: {err}",
+                    spec.variant
+                ));
             }
         }
     }
@@ -3773,6 +3802,7 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use olitracker_core::player_catalog::PLAYER_SPECS;
 
     /// A fresh, blank song (no preview notes) with the cursor at row 0, field 0.
     fn blank() -> OliTrackerApp {
@@ -6035,9 +6065,9 @@ mod tests {
         song
     }
 
-    /// Minimal authored 0x06 song (one 4-row order, note on channel 0).
-    fn authored_0x06_song() -> Song {
-        let mut song = Song::new(Target::Th3V06);
+    /// Minimal authored song for `target` (one 4-row order, note on channel 0).
+    fn authored_song(target: Target) -> Song {
+        let mut song = Song::new(target);
         song.bpm = 120;
         song.pattern_length = 4;
         song.patterns = vec![
@@ -6051,6 +6081,11 @@ mod tests {
         row.instrument = Some(0);
         row.volume = Some(15);
         song
+    }
+
+    /// Minimal authored 0x06 song (one 4-row order, note on channel 0).
+    fn authored_0x06_song() -> Song {
+        authored_song(Target::Th3V06)
     }
 
     /// A built mixer state **without opening a device**: `ensure_audio` returns an
@@ -6186,14 +6221,18 @@ mod tests {
     #[test]
     fn engine_mode_is_session_state_target_gated_and_resets_on_song_load() {
         let mut app = blank();
+        app.set_target(Target::Th3V05);
         assert_eq!(app.engine_mode, EngineMode::Measured, "Measured is the default");
-        assert!(!app.engine_mode_available(), "not offered on non-0x06 targets");
+        assert!(
+            !app.engine_mode_available(),
+            "not offered when no catalog spec matches the song variant"
+        );
         assert_eq!(app.effective_engine_mode(), EngineMode::Measured);
         app.set_engine_mode(EngineMode::Emulated);
         assert_eq!(
             app.engine_mode,
             EngineMode::Measured,
-            "a non-0x06 target rejects Emulated"
+            "a variant without a catalog player rejects Emulated"
         );
 
         app.set_target(Target::Th3V06);
@@ -6209,14 +6248,24 @@ mod tests {
             "engine mode is not song data"
         );
 
-        // Leaving 0x06 drops the emulated selection; forcing the field still
-        // resolves to Measured on every other target.
+        // A target change drops the emulated selection; forcing the field still
+        // resolves to Measured only when the new variant has no catalog player.
         app.set_target(Target::Th3V04);
-        assert_eq!(app.engine_mode, EngineMode::Measured);
+        assert_eq!(
+            app.engine_mode,
+            EngineMode::Measured,
+            "a target change resets the engine selection"
+        );
         app.song.target = Target::Th3V06;
         app.engine_mode = EngineMode::Emulated;
-        app.song.target = Target::Th3V04;
+        app.song.target = Target::Th3V05;
         assert_eq!(app.effective_engine_mode(), EngineMode::Measured);
+        app.song.target = Target::Th3V04;
+        assert_eq!(
+            app.effective_engine_mode(),
+            EngineMode::Emulated,
+            "v04's catalog spec makes Emulated effective"
+        );
 
         let dir = temp_dir("engine_mode_reset");
         let project = dir.join("song.olt");
@@ -6311,6 +6360,224 @@ mod tests {
         app.stop_playback();
         let shared = app.audio.as_ref().unwrap().lock().unwrap();
         assert!(shared.emulated.is_none(), "stopping clears the emulated source");
+    }
+
+    #[test]
+    fn catalog_players_offer_engine_mode_only_for_matching_song_variants() {
+        for spec in PLAYER_SPECS {
+            let target = Target::from_name(&format!("0x{:02X}", spec.variant))
+                .unwrap_or_else(|| panic!("catalog variant 0x{:02X} has no Target", spec.variant));
+            let mut app = blank();
+            app.set_target(target);
+            assert_eq!(
+                app.emulated_player_spec().map(|s| (s.name, s.variant)),
+                Some((spec.name, spec.variant)),
+                "{target:?}: player must be looked up from the spec variant metadata"
+            );
+            assert!(
+                app.engine_mode_available(),
+                "{target:?}: matching catalog spec offers emulated playback"
+            );
+            app.set_engine_mode(EngineMode::Emulated);
+            assert_eq!(
+                app.engine_mode,
+                EngineMode::Emulated,
+                "{target:?}: opt-in accepted for a matching catalog spec"
+            );
+            assert_eq!(
+                app.effective_engine_mode(),
+                EngineMode::Emulated,
+                "{target:?}: emulated mode is effective"
+            );
+        }
+
+        for target in [
+            Target::Th3V03,
+            Target::Th3V04,
+            Target::Th3V05,
+            Target::Th3V06,
+        ] {
+            let expected = PLAYER_SPECS
+                .iter()
+                .any(|spec| spec.variant == target.variant_id());
+            let mut app = blank();
+            app.song.target = target;
+            app.engine_mode = EngineMode::Emulated;
+            assert_eq!(
+                app.emulated_player_spec().is_some(),
+                expected,
+                "{target:?}: player lookup follows PLAYER_SPECS"
+            );
+            assert_eq!(
+                app.engine_mode_available(),
+                expected,
+                "{target:?}: availability follows PLAYER_SPECS"
+            );
+            assert_eq!(
+                app.effective_engine_mode(),
+                if expected {
+                    EngineMode::Emulated
+                } else {
+                    EngineMode::Measured
+                },
+                "{target:?}: effective mode follows catalog availability"
+            );
+            app.engine_mode = EngineMode::Measured;
+            app.set_engine_mode(EngineMode::Emulated);
+            assert_eq!(
+                app.engine_mode,
+                if expected {
+                    EngineMode::Emulated
+                } else {
+                    EngineMode::Measured
+                },
+                "{target:?}: set_engine_mode follows catalog availability"
+            );
+        }
+    }
+
+    #[test]
+    fn emulated_v03_v04_preview_reaches_first_dac_write_and_streams_values() {
+        for target in [Target::Th3V03, Target::Th3V04] {
+            let mut app = blank();
+            app.song = authored_song(target);
+            app.pattern_len_edit = app.song.pattern_length as u32;
+            app.host_rate = 48_000;
+            app.audio = Some(fake_audio(&app.song));
+            app.engine_mode = EngineMode::Emulated;
+
+            app.start_playback();
+            assert!(app.playing, "{target:?}: emulated playback started");
+            assert!(
+                app.audio_error.is_none(),
+                "{target:?}: {:?}",
+                app.audio_error
+            );
+            {
+                let mut guard = app.audio.as_ref().unwrap().lock().unwrap();
+                assert!(
+                    guard.engine.is_none(),
+                    "{target:?}: the measured engine is not the song source"
+                );
+                assert!(
+                    guard.emulated.as_ref().is_some_and(|e| e.is_active()),
+                    "{target:?}: the rendered 6809 buffer is installed"
+                );
+                let samples: Vec<u8> = (0..4_000).map(|_| guard.next_dac()).collect();
+                let first_post_boot = samples
+                    .iter()
+                    .position(|&d| d != samples[0])
+                    .unwrap_or_else(|| panic!("{target:?}: DAC stream never changes"));
+                assert!(
+                    first_post_boot < 200,
+                    "{target:?}: playback must reach the row-0 writes promptly after the \
+                     first DAC write (first change at sample {first_post_boot})"
+                );
+                assert!(
+                    samples.iter().any(|&d| d > 0),
+                    "{target:?}: playback reaches a non-silent DAC write"
+                );
+                assert!(
+                    samples.iter().any(|&d| d != samples[0]),
+                    "{target:?}: playback streams changing DAC values"
+                );
+            }
+            app.stop_playback();
+            assert!(
+                app.audio
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .emulated
+                    .is_none(),
+                "{target:?}: stopping clears the emulated source"
+            );
+        }
+    }
+
+    /// A song whose exported payload is guaranteed to exceed the catalog
+    /// player's payload ceiling: 10 unique 255-row patterns per channel with
+    /// alternating notes (every row is an incompressible 4-byte record).
+    fn oversized_song_for(target: Target) -> Song {
+        const PATTERNS: usize = 10;
+        const ROWS: usize = 255;
+        let mut song = Song::new(target);
+        song.pattern_length = ROWS;
+        let mut patterns = Vec::new();
+        for _ch in 0..3 {
+            let mut channel = Vec::new();
+            for _p in 0..PATTERNS {
+                let mut pattern = Pattern::new(ROWS);
+                for (i, row) in pattern.rows.iter_mut().enumerate() {
+                    row.note = Some(if i % 2 == 0 { 36 } else { 48 });
+                    row.instrument = Some(0);
+                    row.volume = Some(15);
+                }
+                channel.push(pattern);
+            }
+            patterns.push(channel);
+        }
+        song.patterns = patterns;
+        song.orders = (0..PATTERNS as u8).map(|i| [i, i, i]).collect();
+        song
+    }
+
+    #[test]
+    fn oversized_v03_v04_payload_is_refused_with_catalog_spec_limit() {
+        for target in [Target::Th3V03, Target::Th3V04] {
+            let spec = {
+                let mut probe = blank();
+                probe.song.target = target;
+                probe.emulated_player_spec().expect("catalog spec")
+            };
+            let song = oversized_song_for(target);
+            let exported = th3::export(&song).expect("oversize fixture exports");
+            assert!(
+                exported.len() > spec.song_max,
+                "{target:?}: fixture payload {} must exceed spec max {}",
+                exported.len(),
+                spec.song_max
+            );
+
+            let mut app = blank();
+            app.song = song;
+            app.pattern_len_edit = app.song.pattern_length as u32;
+            app.host_rate = 48_000;
+            app.audio = Some(fake_audio(&app.song));
+            app.engine_mode = EngineMode::Emulated;
+
+            app.start_playback();
+            assert!(
+                !app.playing,
+                "{target:?}: oversized emulated playback is refused"
+            );
+            let err = app.audio_error.as_deref().expect("refusal message");
+            assert!(
+                err.contains(&format!(
+                    "emulated 0x{:02X} preview failed:",
+                    spec.variant
+                )),
+                "{target:?}: error must identify the spec variant: {err}"
+            );
+            assert!(
+                err.contains(&format!("maximum is {}", spec.song_max)),
+                "{target:?}: error must carry the spec song_max: {err}"
+            );
+            assert!(
+                err.contains(&format!("limit ${:04X}", spec.song_limit)),
+                "{target:?}: error must carry the spec song_limit: {err}"
+            );
+            let shared = app.audio.as_ref().unwrap().lock().unwrap();
+            assert!(
+                shared.engine.is_none(),
+                "{target:?}: no measured fallback on refusal"
+            );
+            assert!(
+                shared.emulated.is_none(),
+                "{target:?}: no emulated buffer on refusal"
+            );
+        }
     }
 
     #[test]

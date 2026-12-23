@@ -5,8 +5,11 @@
 //! catalog spec (v03, v04, or fx06); its code is copied from
 //! `image[..spec.song_image_offset]` to `spec.image_base`, and the raw payload
 //! is placed at `image_base + song_image_offset` (up to `spec.song_limit`).
-//! [`Player::render_song`] takes the raw 0x06 container bytes from
-//! [`Song::v06_raw`] (populated by the importer for variant 0x06 only).
+//! [`Player::render_song`] takes raw payload bytes retained for the matching
+//! variant (currently [`Song::v06_raw`], populated by the importer for variant
+//! 0x06); [`Player::render_authored`] accepts any song whose
+//! `target.variant_id()` matches the spec's `variant`, serializing it in memory
+//! when no retained payload applies.
 //!
 //! The renderer is deliberately **offline and standalone**: it does not touch
 //! [`crate::engine`] playback, preview, or export paths, and every call boots a
@@ -46,6 +49,18 @@ use crate::fx;
 use crate::mc6809::{Cpu, BANK_READ_FAKE, BANK_WINDOW_LO, CC_F, CC_I};
 use crate::player_catalog::{Mc6809PlayerSpec, PLAYER_FX06, PLAYER_SPECS};
 use crate::song::{Song, Target};
+
+/// Find the catalog player spec whose manifest `variant` matches `variant`.
+///
+/// This is the single song-to-player mapping: callers derive it from
+/// [`PLAYER_SPECS`] instead of listing variants themselves, so adding a ready
+/// manifest makes that variant available without a caller change.
+pub fn spec_for_variant(variant: u8) -> Option<&'static Mc6809PlayerSpec> {
+    PLAYER_SPECS
+        .iter()
+        .copied()
+        .find(|spec| spec.variant == variant)
+}
 
 /// Where the fx06 player image's first code byte is loaded.
 ///
@@ -90,7 +105,7 @@ pub enum PlayerError {
     NotTh3,
     /// The payload is a TH3 variant other than the player's variant.
     UnsupportedVariant(u8),
-    /// `render_song` was called with a non-`Th3V06` target.
+    /// The song target does not match this catalog player's variant.
     UnsupportedTarget(Target),
     /// The song targets 0x06 but has no imported raw payload.
     MissingRawSong,
@@ -412,31 +427,39 @@ impl Player {
         Ok(held.into_iter().map(dac_to_sample).collect())
     }
 
-    /// Render a [`Song`] that carries an imported raw 0x06 payload.
+    /// Render a [`Song`] that carries an imported raw payload for this player.
     ///
-    /// Returns [`PlayerError::MissingRawSong`] when
-    /// [`Song::v06_raw`] is absent (hand-authored songs, other targets, or a
-    /// song reloaded from `.olt`, which does not persist the raw bytes).
+    /// Returns [`PlayerError::MissingRawSong`] when [`Song::v06_raw`] is absent
+    /// or does not carry this spec's variant (hand-authored songs, other
+    /// targets, or a song reloaded from `.olt`, which does not persist the raw
+    /// bytes).
     pub fn render_song(
         &self,
         song: &Song,
         out_rate: u32,
         frames: usize,
     ) -> Result<Vec<f32>, PlayerError> {
-        if song.target != Target::Th3V06 {
+        if song.target.variant_id() != self.spec.variant {
             return Err(PlayerError::UnsupportedTarget(song.target));
         }
-        let raw = song.v06_raw.as_deref().ok_or(PlayerError::MissingRawSong)?;
+        let raw = song
+            .v06_raw
+            .as_deref()
+            .filter(|raw| raw.get(3) == Some(&self.spec.variant))
+            .ok_or(PlayerError::MissingRawSong)?;
         self.render_raw(raw, out_rate, frames)
     }
 
-    /// Render an authored or imported 0x06 [`Song`] for `seconds` at `out_rate`.
+    /// Render an authored or imported [`Song`] for `seconds` at `out_rate`.
     ///
-    /// Imported songs use their retained [`Song::v06_raw`] bytes; authored
-    /// songs are serialized in memory with [`crate::th3_v06::serialize_v06`]
-    /// first. The player template code and the payload are spliced into one
-    /// image at [`Mc6809PlayerSpec::song_image_offset`], then the existing
-    /// capture/resample pipeline renders it.
+    /// The song target must match this spec's `variant` metadata
+    /// (`song.target.variant_id() == spec.variant`). Retained raw bytes are
+    /// used when they carry this player's variant (imported files); otherwise
+    /// the song is serialized in memory through the existing TH3 exporter or
+    /// the preview-only 0x06 serializer. The player template code and payload
+    /// are spliced into one image at [`Mc6809PlayerSpec::song_image_offset`],
+    /// then the shared capture/resample pipeline renders and validates it
+    /// against this spec's payload limit.
     ///
     /// The output length is `round(seconds * out_rate)` frames; zero seconds
     /// returns an empty buffer. Non-finite/negative durations and zero rates
@@ -447,7 +470,7 @@ impl Player {
         seconds: f64,
         out_rate: u32,
     ) -> Result<Vec<f32>, PlayerError> {
-        if song.target != Target::Th3V06 {
+        if song.target.variant_id() != self.spec.variant {
             return Err(PlayerError::UnsupportedTarget(song.target));
         }
         if out_rate == 0 {
@@ -466,11 +489,14 @@ impl Player {
         }
 
         let serialized;
-        let raw: &[u8] = match song.v06_raw.as_deref() {
+        let raw: &[u8] = match song
+            .v06_raw
+            .as_deref()
+            .filter(|raw| raw.get(3) == Some(&self.spec.variant))
+        {
             Some(raw) => raw,
             None => {
-                serialized = crate::th3_v06::serialize_v06(song)
-                    .map_err(PlayerError::Serialize)?;
+                serialized = serialize_song_payload(song)?;
                 &serialized
             }
         };
@@ -484,6 +510,27 @@ impl Player {
         image.extend_from_slice(raw);
         let player = Self::with_code(self.spec, &image)?;
         player.render_raw(raw, out_rate, frames)
+    }
+}
+
+/// Serialize an authored song with the existing in-memory paths.
+///
+/// The TH3 exporter handles the frozen variants; 0x06 is preview-only and uses
+/// [`crate::th3_v06::serialize_v06`]. Keeping the selection here lets the UI
+/// render every catalog spec uniformly.
+fn serialize_song_payload(song: &Song) -> Result<Vec<u8>, PlayerError> {
+    match crate::th3::export(song) {
+        Ok(raw) => Ok(raw),
+        Err(export_err) => match crate::th3_v06::serialize_v06(song) {
+            Ok(raw) => Ok(raw),
+            Err(v06_err) => {
+                if song.target == Target::Th3V06 {
+                    Err(PlayerError::Serialize(v06_err))
+                } else {
+                    Err(PlayerError::Serialize(export_err))
+                }
+            }
+        },
     }
 }
 

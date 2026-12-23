@@ -188,20 +188,27 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
     / DragValue has focus or a dialog is open (the file browser, the "save
     changes?" modal or the yes/no confirmation), so text and numeric entry and
     dialog keys keep working.
-  - **0x06 engine toggle:** the same compact transport row also shows
-    `0x06 engine: Measured / Emulated 6809`. Session/UI state only
-    (`engine_mode`, default **Measured**): never in `.olt`, never undoable, and
-    reset to Measured on New / Open / Import and when the target leaves 0x06.
-    The radio group is **target-gated to `Target::Th3V06`** — disabled (greyed)
-    on 0x03/0x04/0x05, and forcing Emulated on another target is ignored
-    (`effective_engine_mode` resolves to Measured). Changing the engine while
-    playing stops the transport exactly like a target switch, so the engines
-    are never swapped mid-stream; press **Play** again. Emulated mode
-    synchronously renders the real 6809 player for a bounded **10 s** at the
-    host rate into an in-memory buffer (imported 0x06 via
-    `Player::render_song`, authored via `Player::render_authored` which
-    serializes with `serialize_v06`) and feeds it to the same cpal callback as
-    the measured engine; no WAV cache is written to disk. The measured Engine
+  - **Catalog preview engine toggle:** the same compact transport row shows
+    `<variant> engine: Measured / Emulated 6809`, with the label derived from
+    the matching `PLAYER_SPECS` entry (`0x06 engine:` for 0x06 today). Session/UI
+    state only (`engine_mode`, default **Measured**): never in `.olt`, never
+    undoable, and reset to Measured on New / Open / Import and every target
+    change. The radio group is **catalog-gated**: it is enabled when the
+    generated player catalog has a spec whose `variant` matches the song
+    target's `variant_id()` (currently 0x03, 0x04 and 0x06), disabled (greyed)
+    when no spec matches (0x05), and forcing Emulated without a matching spec
+    is ignored (`effective_engine_mode` resolves to Measured). Adding a ready
+    player manifest therefore offers its variant without a UI change. Changing
+    the engine while playing stops the transport exactly like a target switch,
+    so the engines are never swapped mid-stream; press **Play** again. Emulated
+    mode synchronously renders the matched real 6809 player for a bounded
+    **10 s** at the host rate into an in-memory buffer via
+    `Player::render_authored` (retained raw bytes when they carry the spec's
+    variant, otherwise in-memory serialization: the TH3 exporter for the
+    frozen variants and `serialize_v06` for preview-only 0x06) and feeds it to
+    the same cpal callback as the measured engine; no WAV cache is written to
+    disk. Payload limits (`song_max`/`song_limit`) come from the selected spec
+    and oversized payloads are refused with that limit. The measured Engine
     stays the default preview path. The emulated buffer is a full mix and has
     no live row playhead in this milestone (the playhead atomic stays idle);
     per-channel mute remains the measured-engine mix switch. When the 10 s
@@ -569,9 +576,10 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
 - **0x06 preview:** authored `Th3V06` songs play with canonical 0x06 tables and
   synthesized records; an imported 0x06 `.bin` plays its file tables and
   samples verbatim. The default preview remains the measured `Engine`; the
-  transport bar's `0x06 engine` radio group optionally selects the real 6809
-  player (`EngineMode::Emulated`, see **Keyboard shortcuts → Transport**). That
-  path renders one bounded 10 s in-memory buffer at the host rate and plays it
+  transport bar's catalog engine radio group optionally selects the real 6809
+  player for a variant with a catalog spec (`EngineMode::Emulated`, see
+  **Keyboard shortcuts → Transport**). That path renders one bounded 10 s
+  in-memory buffer at the host rate and plays it
   through the shared mixer; it has no live row playhead and does not apply
   per-channel mute yet. Authored channel 2 supports both wavetable and PCM
   sample instruments: a sample instrument resolves through `Song::samples`
@@ -790,9 +798,9 @@ eframe; state + layout live in `app`, each panel/menu in `windows`:
   the compact **Enter plays:** radio group (`enter_play_mode`) that selects
   which play action the Enter shortcut runs (Play / Play here keep the order
   flow; Play order loops the shown order through `Engine::set_loop_order`),
-  and the 0x06-only **0x06 engine:** radio group (`engine_mode`: Measured
-  default / Emulated 6809) that is greyed on every other target and stops
-  playback when changed.
+  and the catalog-gated **`<variant> engine:`** radio group (`engine_mode`:
+  Measured default / Emulated 6809) that is greyed when no player spec matches
+  and stops playback when changed.
 - `windows/columns.rs` — the left column (Orders + draggable split + tabbed lists)
   and the right tabbed editor panel; holds the minimum-height constants and the
   row→pixel helpers (step 8g).

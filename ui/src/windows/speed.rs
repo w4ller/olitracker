@@ -163,11 +163,16 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
             );
 
         ui.separator();
-        let available = app.engine_mode_available();
-        ui.label("0x06 engine:").on_hover_text(
-            "Preview engine for Target::Th3V06 only. Measured is the fast default; \
-             Emulated runs the real 6809 player in memory (opt-in). Switching while \
-             playing stops the transport.",
+        let spec = app.emulated_player_spec();
+        let available = spec.is_some();
+        let label = match spec {
+            Some(spec) => format!("0x{:02X} engine:", spec.variant),
+            None => "emulated engine:".to_owned(),
+        };
+        ui.label(label).on_hover_text(
+            "Preview engine for the song variant when the player catalog has a spec for it. \
+             Measured is the fast default; Emulated runs the real 6809 player in memory \
+             (opt-in). Switching while playing stops the transport.",
         );
         let mut mode = app.engine_mode;
         ui.add_enabled_ui(available, |ui| {

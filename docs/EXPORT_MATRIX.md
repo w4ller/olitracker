@@ -50,13 +50,17 @@ branch `th3-06-fx`). Its layout is documented as *experimental* in
   enable an exporter; authored channel 2 supports wavetable and PCM sample
   instruments through the same canonical kit as the measured engine.
 - **Emulated preview:** `EngineMode::Emulated` is an opt-in, per-session
-  transport toggle for 0x06 only (default `Measured`; greyed out on other
-  targets; reset on New/Open/Import and when leaving 0x06; switching while
-  playing stops playback). It renders the real 6809 player in memory for a
-  bounded **10 s** buffer at host rate via `Player::render_authored` (authored,
-  through `serialize_v06`) or `render_song` (imported, through
-  `Song::v06_raw`), then feeds `AudioShared::emulated`; nothing is cached on
-  disk. The buffer is one-shot, has no live row playhead and is a full mix, so
+  transport toggle offered whenever `PLAYER_SPECS` has a spec whose `variant`
+  matches the song target (currently 0x03, 0x04 and 0x06; 0x05 has no player).
+  Default `Measured`; the radio is greyed when no spec matches; reset on
+  New/Open/Import and every target change; switching while playing stops
+  playback. It renders the matched real 6809 player in memory for a bounded
+  **10 s** buffer at host rate via `Player::render_authored` (retained raw bytes
+  when they match the spec's variant, otherwise the TH3 exporter for frozen
+  variants or `serialize_v06` for preview-only 0x06), then feeds
+  `AudioShared::emulated`; nothing is cached on disk. Payload limits come from
+  the selected spec and oversized payloads are refused with that spec's limit.
+  The buffer is one-shot, has no live row playhead and is a full mix, so
   per-channel mute remains measured-only; the measured `Engine` stays the
   default path.
 - **Player catalog:** `core::player_catalog::Mc6809PlayerSpec` / `PLAYER_FX06`
@@ -88,8 +92,8 @@ so nobody "extends" 0x03/0x04/0x05 for it.
 
 | Variant | Exporter (`core::th3`) | Playback (`core::engine`) | UI preview |
 |---------|------------------------|---------------------------|------------|
-| `0x03`  | implemented            | implemented               | yes (cpal) |
-| `0x04`  | implemented            | implemented               | yes (cpal) |
+| `0x03`  | implemented            | implemented               | yes (cpal; opt-in emulated 6809) |
+| `0x04`  | implemented            | implemented               | yes (cpal; opt-in emulated 6809) |
 | `0x05`  | implemented            | implemented               | yes (cpal) |
 | `0x06`  | refused (experimental) | preview-only (measured + opt-in emulated 6809) | yes (experimental; imported tables verbatim + authored canonical) |
 

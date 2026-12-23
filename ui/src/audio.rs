@@ -76,8 +76,8 @@ pub struct AudioShared {
     /// Song playback engine; `Some` while the transport is playing on the
     /// measured fast path (the default).
     pub engine: Option<Engine>,
-    /// Pre-rendered emulated 0x06 song source; `Some` only while playing with
-    /// the opt-in emulated engine. Never set together with `engine` in this
+    /// Pre-rendered emulated catalog-player song source; `Some` only while
+    /// playing with the opt-in emulated engine. Never set together with `engine` in this
     /// milestone.
     pub emulated: Option<EmulatedPlayback>,
     /// Keyboard-audition voices (fixed size, no allocation while rendering).
