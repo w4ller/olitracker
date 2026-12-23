@@ -1147,6 +1147,22 @@
       disk cache). Full UI 225 passed / 1 ignored; core `render_authored` 2
       tests; `fx06_golden` and markers unaffected; docs `DECISIONS.md` 21,
       `UI_SPEC.md`, memory bank.
+- [x] **0x06 payload ceiling raised to `$4F00` (`$3100..$7FFF`):** audit
+      confirmed `$6000..$7FFF` is banked-window page 0's lower half, below the
+      fixed page-6 fine-pitch table `$8000..$97FF`; the asm player saves and
+      restores the page-0 startup page after its per-tick page-6 switch.
+      `core/src/mc6809_player.rs` now derives `MAX_SONG_BYTES` from
+      `RAM_END = fx::FINE_BASE` (`$8000`) and its boot loader writes the
+      `$6000..$7FFF` tail through `BankedRam` page 0's physical backing store
+      (`Cpu::load` is flat RAM only). `player_catalog.rs` `song_max` is
+      `0x8000 - 0x3100`; serializer/player error text and docs (`TH3_FORMAT`,
+      `PLAYER_TIMING`, `DECISIONS` 21) pin `$3100..$7FFF`. Tests:
+      `player_catalog.rs` pins the ceiling derivation; `th3_v06_serialize.rs`
+      adds an exact-`$4F00` synthetic song whose only audible sample bytes lie
+      above `$5FFF` and asserts non-silent, identical `from_spec`/`from_image`
+      DAC captures; overflow error still clear. MAME 0.289 `pro128` verified
+      the same `$4F00` fixture (first non-zero playback write total cycle
+      584208 vs first playback write 408909).
 
 ## In progress
 - [ ] Docs commit recording the 0x06 renderer v1 landing (this one).

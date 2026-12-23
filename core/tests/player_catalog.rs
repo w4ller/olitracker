@@ -70,8 +70,10 @@ fn catalog_spec_constants_match_the_player_module_constants() {
     assert_eq!(spec.entry, IMAGE_BASE);
     assert_eq!(spec.song_image_offset, 0x1000);
     assert_eq!(spec.song_image_offset, SONG_IMAGE_OFFSET);
-    assert_eq!(spec.song_max, 0x2F00);
+    assert_eq!(spec.song_max, 0x4F00);
     assert_eq!(spec.song_max, MAX_SONG_BYTES);
+    assert_eq!(spec.song_max, 0x8000 - 0x3100);
+    assert_eq!(SONG_BASE as usize + spec.song_max, 0x8000);
     assert_eq!(
         spec.image_base as usize + spec.song_image_offset,
         SONG_BASE as usize

@@ -376,7 +376,16 @@ byte-identical.
     Engine remains the default fast path and still owns the live playhead and
     per-channel mute; the bounded emulated buffer has no live row playhead and
     is a full mix, so per-channel mute does not reach it in this milestone.
-    `th3::export(Th3V06)` remains refused.
+    `th3::export(Th3V06)` remains refused. The 0x06 payload ceiling is `$4F00`
+    (`$3100..$7FFF`, previously `$2F00`/`$3100..$5FFF`): the `$6000..$7FFF`
+    tail is the lower half of banked-window page 0, the startup page the asm
+    player saves and restores, and stops at `$8000`, where the fixed page-6
+    fine-pitch table (`$8000..$97FF`) begins. The Rust boot loader writes that
+    tail through page 0's physical backing store; a `$4F00` synthetic payload
+    whose only audible sample bytes lie above `$5FFF` reaches the DAC in both
+    `from_spec`/`from_image` captures and in MAME 0.289 `pro128` (first
+    non-zero playback write at total cycle 584208; first playback write
+    408909).
 
 ## fx06 MainLoop timing
 

@@ -349,7 +349,11 @@ Slides are **raw linear deltas on the 16-bit increment**, not semitone-quantized
 A `(0x00, 0x00)` pair is rewritten to `0x03` so the arpeggio stage never runs
 with a zero offset. Pitch is read from a 6144-byte fine-pitch table (32 steps
 per semitone) that the player builds at startup in the banked window at
-`$8000..$97FF`; it is **not** part of the file.
+`$8000..$97FF`; it is **not** part of the file. The serialized payload itself
+runs from `$3100` to `$7FFF` at most (`$4F00` bytes): the `$6000..$7FFF` tail
+lives in the lower half of banked-window page 0 (the startup page the player
+restores after every fine-table page-6 switch) and never overlaps the
+`$8000..$97FF` table.
 
 ### Timing
 
@@ -374,8 +378,9 @@ sample-count-dependent cost). It is not a calibration source.
   4096-byte code region `$2100..$30FF` (SHA-256
   `548d7c9ca4701e4f1d727421e2bd8fea8df6559cc0d914e8a481fc167d260999`), shared
   by both committed fixtures. Spec: entry/image base `$2100`, song image offset
-  `$1000` (payload at `$3100`), max payload `$2F00` (≈12 KiB), stack `$5FFF`,
-  DAC `$A7CD`.
+  `$1000` (payload at `$3100`), max payload `$4F00` (≈19.75 KiB, `$3100..$7FFF`,
+  with `$6000..$7FFF` in banked-window page 0 below the `$8000..$97FF`
+  fine-pitch table), stack `$5FFF`, DAC `$A7CD`.
 - **Boot convention:** boot runs the reset path only until the player's first
   `$A7CD` write (`oliv3_InitDAC` `$3F`), consumes that write, and timestamps
   playback from the next write at cycle 0.

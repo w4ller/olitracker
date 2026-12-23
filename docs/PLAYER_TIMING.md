@@ -583,7 +583,9 @@ is pinned separately by `fx06_duration.rs`.
   code region `$2100..$30FF` (SHA-256
   `548d7c9ca4701e4f1d727421e2bd8fea8df6559cc0d914e8a481fc167d260999`); spec
   constants are entry/image base `$2100`, song offset `$1000` (payload
-  `$3100`), max payload `$2F00` (≈12 KiB), stack `$5FFF`, DAC `$A7CD`.
+  `$3100`), max payload `$4F00` (≈19.75 KiB, `$3100..$7FFF`; the `$6000..$7FFF`
+  tail is banked-window page 0 below the `$8000..$97FF` fine-pitch table),
+  stack `$5FFF`, DAC `$A7CD`.
 - **Boot:** reset path only to the player's first `$A7CD` write
   (`oliv3_InitDAC` `$3F`), consumed as boot; playback timestamps start at cycle
   0 on the next write.

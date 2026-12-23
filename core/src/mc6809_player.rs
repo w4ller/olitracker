@@ -41,7 +41,7 @@ use std::fmt;
 
 use crate::engine::dac_to_sample;
 use crate::fx;
-use crate::mc6809::{Cpu, BANK_READ_FAKE, CC_F, CC_I};
+use crate::mc6809::{Cpu, BANK_READ_FAKE, BANK_WINDOW_LO, CC_F, CC_I};
 use crate::player_catalog::{Mc6809PlayerSpec, PLAYER_FX06};
 use crate::song::{Song, Target};
 
@@ -51,9 +51,14 @@ pub const IMAGE_BASE: u16 = 0x2100;
 pub const SONG_IMAGE_OFFSET: usize = 0x1000;
 /// Where the raw 0x06 song bytes are copied for playback.
 pub const SONG_BASE: u16 = 0x3100;
-/// First address past flat RAM used by the player (`$6000`).
-const RAM_END: u16 = 0x6000;
-/// Maximum raw 0x06 payload that fits between `$3100` and `$5FFF`.
+/// First byte of the fixed banked fine-pitch table (`FINE_BASE`, `$8000`).
+///
+/// The song payload runs contiguously from `$3100` to just below this table.
+/// `$6000..$7FFF` is the lower half of banked-window page 0 (the startup page
+/// the player restores after its per-tick fine-table page 6), so the payload
+/// tail and the `$8000..$97FF` table never overlap.
+const RAM_END: u16 = fx::FINE_BASE;
+/// Maximum raw 0x06 payload that fits between `$3100` and `$7FFF`.
 pub const MAX_SONG_BYTES: usize = (RAM_END - SONG_BASE) as usize;
 /// CPU clock: one 6809 cycle is one microsecond.
 pub const CPU_HZ: u64 = 1_000_000;
@@ -78,7 +83,7 @@ pub enum PlayerError {
     ImageTooShort { got: usize },
     /// A raw 0x06 payload is required but empty.
     SongEmpty,
-    /// The payload does not fit in `$3100..$5FFF`.
+    /// The payload does not fit in `$3100..$7FFF`.
     SongTooLarge { got: usize, max: usize },
     /// The payload does not start with the `TH3` signature.
     NotTh3,
@@ -114,7 +119,7 @@ impl fmt::Display for PlayerError {
             PlayerError::SongEmpty => write!(f, "0x06 song payload is empty"),
             PlayerError::SongTooLarge { got, max } => write!(
                 f,
-                "0x06 song payload is {got} bytes; maximum is {max} ($3100..$5FFF)"
+                "0x06 song payload is {got} bytes; maximum is {max} ($3100..$7FFF)"
             ),
             PlayerError::NotTh3 => write!(f, "song does not start with the TH3 signature"),
             PlayerError::UnsupportedVariant(v) => {
@@ -253,7 +258,7 @@ impl Player {
         cpu.enable_banked_ram(0, true, BANK_READ_FAKE);
         let song_base = self.spec.image_base + self.spec.song_image_offset as u16;
         cpu.load(self.spec.image_base, &self.code);
-        cpu.load(song_base, raw);
+        load_payload(&mut cpu, song_base, raw);
         cpu.pc = self.spec.entry;
         cpu.s = self.spec.stack_init;
         cpu.cc = CC_I | CC_F;
@@ -426,6 +431,31 @@ impl Player {
         image.extend_from_slice(raw);
         let player = Self::with_code(self.spec, &image)?;
         player.render_raw(raw, out_rate, frames)
+    }
+}
+
+/// Copy a song payload at `base`, routing its `$6000..$7FFF` tail through
+/// banked-window page 0's physical backing store.
+///
+/// [`Cpu::load`] writes flat RAM only; once banked RAM is enabled, reads in
+/// `$6000..$9FFF` resolve through [`crate::mc6809::BankedRam`], so payload
+/// bytes past `$5FFF` must land in page 0's second-half physical window.
+/// [`Player::boot`] pins the entry page to 0, which is the page the player
+/// saves at startup and restores after every fine-table page switch.
+fn load_payload(cpu: &mut Cpu, base: u16, raw: &[u8]) {
+    let flat_len = (BANK_WINDOW_LO.saturating_sub(base) as usize).min(raw.len());
+    cpu.load(base, &raw[..flat_len]);
+    let tail = &raw[flat_len..];
+    if tail.is_empty() {
+        return;
+    }
+    let start = base as usize + flat_len;
+    debug_assert!(start >= BANK_WINDOW_LO as usize);
+    debug_assert!(start + tail.len() <= RAM_END as usize);
+    let bank = cpu.bank.as_mut().expect("boot enables banked RAM");
+    for (i, &byte) in tail.iter().enumerate() {
+        let phys = bank.window_phys((start + i) as u16);
+        bank.pages[phys] = byte;
     }
 }
 

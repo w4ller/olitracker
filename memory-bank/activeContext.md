@@ -1347,14 +1347,25 @@ cross-validation (Decision 21); the golden-output snapshot test for the
   0x06 layout (15-byte header, tempo/order tables, pattern directory/data,
   wavetable blocks, 97-entry frequency table, PCM increments, 16×22 volume
   rows, contiguous byte-addressed sample directory/data). `SONG_MAX` is the
-  pinned player payload window `0x2F00` (`$3100..$5FFF`); overflow returns a
-  clear error instead of a truncated file.
+  pinned player payload window `0x4F00` (`$3100..$7FFF`, previously
+  `0x2F00`/`$3100..$5FFF`); `$6000..$7FFF` is banked-window page 0's lower half
+  below the fixed `$8000..$97FF` fine-pitch table. Overflow returns a clear
+  error instead of a truncated file.
 - Visibility-only refactor: `engine::authored_v06_bundle` is now `pub(crate)`
   so the serializer and `Engine::new` use one synthesis path. Engine playback
   behaviour, player spec, `V06Playback`, importer and fixtures are unchanged;
   `th3::export(Th3V06)` is still refused and the serializer writes nothing to
   disk.
-- Tests: `core/tests/th3_v06_serialize.rs` (4 tests) pin layout/section sums,
+- Payload ceiling raised to `$4F00` (`$3100..$7FFF`): `RAM_END = fx::FINE_BASE`
+  (`$8000`), `song_max = $8000 - $3100`, and the emulator loader routes the
+  `$6000..$7FFF` tail through banked-window page 0's physical backing store.
+  MAME 0.289 `pro128` verified with a ceiling-sized payload whose only audible
+  sample tail is above `$5FFF` (first non-zero playback write at total cycle
+  584208, first playback write 408909). Tests: `player_catalog.rs` pins
+  `$4F00`/`$3100 + $4F00 == $8000`; `th3_v06_serialize.rs` adds the exact
+  ceiling + non-silent `from_spec`/`from_image` DAC capture and keeps the
+  overflow error check (`$3100..$7FFF`).
+- Tests: `core/tests/th3_v06_serialize.rs` (5 tests) pin layout/section sums,
   directory offsets, canonical table/record parity, contiguous kit directory,
   both fixture classes (`0x0D` wavetable-only and `0xF0` mixed kit), re-import
   exact byte echo (`Song::v06_raw`/`th3_v06`), Engine preview equality and a

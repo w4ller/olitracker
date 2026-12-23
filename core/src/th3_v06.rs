@@ -14,7 +14,7 @@ use crate::fx::{FREQ_ENTRIES, VOLUME_ROW, WAVETABLE_MARKER};
 use crate::player_catalog::PLAYER_FX06;
 use crate::song::{quantize_wavetable, Song, Target, Th3V06Assets, WAVE_LEN};
 
-/// Maximum serialized payload accepted by the pinned 0x06 player (`$3100..$5FFF`).
+/// Maximum serialized payload accepted by the pinned 0x06 player (`$3100..$7FFF`).
 pub const SONG_MAX: usize = PLAYER_FX06.song_max;
 
 fn write16be(out: &mut Vec<u8>, v: u16) {
@@ -68,7 +68,7 @@ fn validate_record_references(
 /// channel-2 kit directory is byte-addressed and contiguous with no padding.
 ///
 /// Returns a clear error instead of a panic or a truncated file when the song
-/// overflows the player's payload window ([`SONG_MAX`], `$3100..$5FFF`) or when
+/// overflows the player's payload window ([`SONG_MAX`], `$3100..$7FFF`) or when
 /// a header/count/record reference cannot be represented in the format.
 pub fn serialize_v06(song: &Song) -> Result<Vec<u8>, String> {
     if song.target != Target::Th3V06 {
@@ -223,7 +223,7 @@ pub fn serialize_v06(song: &Song) -> Result<Vec<u8>, String> {
         + sample_data_len;
     if total > SONG_MAX {
         return Err(format!(
-            "serialized 0x06 song is {total} bytes; maximum is {SONG_MAX} (0x{SONG_MAX:04X}) for the 6809 player's $3100..$5FFF payload window"
+            "serialized 0x06 song is {total} bytes; maximum is {SONG_MAX} (0x{SONG_MAX:04X}) for the 6809 player's $3100..$7FFF payload window"
         ));
     }
 

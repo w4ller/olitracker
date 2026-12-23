@@ -39,7 +39,9 @@ pub const PLAYER_FX06: Mc6809PlayerSpec = Mc6809PlayerSpec {
     image_base: 0x2100,
     entry: 0x2100,
     song_image_offset: 0x1000,
-    song_max: 0x2F00,
+    // `$3100..$7FFF`: `$6000..$7FFF` is banked-window page 0's lower half and
+    // `$8000` starts the fixed fine-pitch table page.
+    song_max: 0x8000 - 0x3100,
     stack_init: 0x5FFF,
     dac_addr: 0xA7CD,
 };

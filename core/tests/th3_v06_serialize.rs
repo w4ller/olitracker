@@ -542,6 +542,119 @@ fn wavetable_only_break_and_mixed_tempo_songs_serialize_and_round_trip() {
     round_trip_song(&tempo_song);
 }
 
+/// Silent channel 0/1 + a channel-2 PCM sample (note 95) long enough to reach
+/// the banked window. Only the sample's `$6000..$7FFF` tail is audible in the
+/// test below, so a banked-window load that misses page 0 stays silent.
+fn banked_payload_song(sample_len: usize) -> Song {
+    let mut song = Song::new(Target::Th3V06);
+    song.bpm = 120;
+    song.pattern_length = 4;
+    song.wavetables = vec![flat_wave()];
+    song.patterns = vec![
+        vec![Pattern::new(4)],
+        vec![Pattern::new(4)],
+        vec![Pattern::new(4)],
+    ];
+    song.orders = vec![[0, 0, 0]];
+    // Wavetable channels hold the previous volume on an empty row; force both
+    // to volume row 0 (all-zero amplitude) so only channel 2 can reach the DAC.
+    for ch in 0..2 {
+        song.patterns[ch][0].rows[0].volume = Some(0);
+    }
+    song.samples = vec![Sample {
+        name: "banked".into(),
+        data: vec![0; sample_len],
+        source: None,
+        loop_start: None,
+    }];
+    song.instruments.push(Instrument {
+        name: "sample".into(),
+        source: InstrumentSource::Sample(0),
+        volume: 15,
+    });
+    let row = &mut song.patterns[2][0].rows[0];
+    row.note = Some(95);
+    row.instrument = Some(1);
+    row.volume = Some(15);
+    song
+}
+
+#[test]
+fn banked_window_payload_serializes_at_the_ceiling_and_reaches_the_dac() {
+    // Measure the fixed serialization overhead with a one-byte sample, then
+    // grow the sample to fill `$3100..$7FFF` exactly (`SONG_MAX == 0x4F00`).
+    let mut song = banked_payload_song(1);
+    let minimal = serialize_v06(&song).expect("minimal banked song serializes");
+    let overhead = minimal.len() - 1;
+    let sample_len = SONG_MAX - overhead;
+    assert!(sample_len <= u16::MAX as usize, "sample length fits the directory");
+    song.samples[0].data = vec![0; sample_len];
+
+    let zeros = serialize_v06(&song).expect("ceiling-sized song serializes");
+    assert_eq!(zeros.len(), SONG_MAX);
+    assert_eq!(zeros.len() - sample_len, overhead);
+
+    // Payload index 0x2F00 is CPU `$6000`, the first byte of banked-window
+    // page 0's lower half. Keep the sample silent below it and fill the tail
+    // so only a correctly banked load can produce a non-zero DAC write.
+    let boundary = 0x2F00usize
+        .checked_sub(overhead)
+        .expect("sample data starts below $6000");
+    assert!(boundary < sample_len);
+    song.samples[0].data[boundary..].fill(21);
+    let bin = serialize_v06(&song).expect("banked tail song serializes");
+    assert_eq!(bin.len(), SONG_MAX);
+    assert!(
+        bin[overhead..0x2F00].iter().all(|&b| b == 0),
+        "sample bytes below $6000 must stay silent"
+    );
+    assert!(
+        bin[0x2F00..].iter().all(|&b| b == 21),
+        "sample bytes in $6000..$7FFF must carry the audible tail"
+    );
+
+    let mut image = PLAYER_FX06.image[..PLAYER_FX06.song_image_offset].to_vec();
+    image.extend_from_slice(&bin);
+    let from_spec = Player::from_spec(&PLAYER_FX06).expect("load catalog player");
+    let from_image = Player::from_image(&image).expect("load template + payload image");
+    let spec_capture = from_spec
+        .capture(&bin, CAPTURE_CYCLES)
+        .expect("catalog capture");
+    let image_capture = from_image
+        .capture(&bin, CAPTURE_CYCLES)
+        .expect("image capture");
+    assert_eq!(
+        spec_capture.dac, image_capture.dac,
+        "from_spec and from_image must agree on the banked payload"
+    );
+
+    let first_audible = spec_capture
+        .dac
+        .iter()
+        .position(|w| w.value != 0)
+        .expect("the banked-window sample tail must reach the DAC");
+    assert!(first_audible > 0);
+    assert!(
+        spec_capture.dac[..first_audible]
+            .iter()
+            .all(|w| w.value == 0),
+        "the silent sample prefix must not produce DAC output"
+    );
+    assert!(
+        spec_capture.dac[first_audible].cycle > 100_000,
+        "audible output must wait for the sample position to cross $6000"
+    );
+    let audible = spec_capture
+        .dac
+        .iter()
+        .filter(|w| w.value != 0)
+        .count();
+    assert!(
+        audible >= 100,
+        "the banked tail must play for a sustained run (got {audible} writes)"
+    );
+}
+
 #[test]
 fn serializer_rejects_payload_over_the_player_window_with_clear_error() {
     let mut song = authored_song();
@@ -564,8 +677,12 @@ fn serializer_rejects_payload_over_the_player_window_with_clear_error() {
     let err =
         serialize_v06(&song).expect_err("overflow must be an error, not a truncated file");
     assert!(
-        err.contains("0x2F00") || err.contains(&SONG_MAX.to_string()),
+        err.contains(&format!("0x{SONG_MAX:04X}")) || err.contains(&SONG_MAX.to_string()),
         "size error must name the payload limit: {err}"
+    );
+    assert!(
+        err.contains("$3100..$7FFF"),
+        "size error must name the relocated payload window: {err}"
     );
     assert!(
         err.to_ascii_lowercase().contains("maximum")
