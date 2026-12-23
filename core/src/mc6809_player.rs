@@ -1,21 +1,23 @@
-//! Standalone offline renderer for TH3 0x06 songs.
+//! Standalone offline renderer for the pinned TH3 6809 players.
 //!
-//! [`Player`] runs the real 6809 0x06 player binary (`main_pcm_loop_fx06.asm`
-//! assembled without an embedded song) on the std-only [`crate::mc6809`] core.
+//! [`Player`] runs a real 6809 player binary from [`crate::player_catalog`] on
+//! the std-only [`crate::mc6809`] core. [`Player::from_spec`] selects any
+//! catalog spec (v03, v04, or fx06); its code is copied from
+//! `image[..spec.song_image_offset]` to `spec.image_base`, and the raw payload
+//! is placed at `image_base + song_image_offset` (up to `spec.song_limit`).
 //! [`Player::render_song`] takes the raw 0x06 container bytes from
-//! [`Song::v06_raw`] (populated by the importer for variant 0x06 only). The
-//! player code is copied from the first 4096 bytes of the supplied image
-//! (`$2100..$30FF`); the song bytes are placed at `$3100`.
+//! [`Song::v06_raw`] (populated by the importer for variant 0x06 only).
 //!
 //! The renderer is deliberately **offline and standalone**: it does not touch
 //! [`crate::engine`] playback, preview, or export paths, and every call boots a
 //! fresh CPU from the player's documented reset entry, so output is
-//! deterministic. Boot runs the reset path only until the player's first
-//! `$A7CD` write (the `oliv3_InitDAC` `$3F` initialisation); no PC breakpoint or
-//! state poke is used. Cycle timestamps in [`DacWrite`] are relative to the
-//! first playback `$A7CD` write after that boot write (which is cycle `0`), so
-//! boot time cannot shift them. [`Player::render_raw`] resamples the captured
-//! writes onto the requested host rate with [`crate::engine::dac_to_sample`].
+//! deterministic. Boot runs the reset path only until the player's first write
+//! to `spec.dac_addr` (the `oliv3_InitDAC` `$3F` initialisation); no PC
+//! breakpoint or state poke is used. Cycle timestamps in [`DacWrite`] are
+//! relative to the first playback DAC write after that boot write (which is
+//! cycle `0`), so boot time cannot shift them. [`Player::render_raw`] resamples
+//! the captured writes onto the requested host rate with
+//! [`crate::engine::dac_to_sample`].
 //!
 //! The captured values are the real player's output and therefore authoritative:
 //! where they disagree with [`crate::engine`] (currently a constant `+11` on the
@@ -42,52 +44,51 @@ use std::fmt;
 use crate::engine::dac_to_sample;
 use crate::fx;
 use crate::mc6809::{Cpu, BANK_READ_FAKE, BANK_WINDOW_LO, CC_F, CC_I};
-use crate::player_catalog::{Mc6809PlayerSpec, PLAYER_FX06};
+use crate::player_catalog::{Mc6809PlayerSpec, PLAYER_FX06, PLAYER_SPECS};
 use crate::song::{Song, Target};
 
-/// Where the player image's first code byte is loaded.
-pub const IMAGE_BASE: u16 = 0x2100;
-/// Offset of the embedded/song payload in the real player image (`$3100 - $2100`).
-pub const SONG_IMAGE_OFFSET: usize = 0x1000;
-/// Where the raw 0x06 song bytes are copied for playback.
-pub const SONG_BASE: u16 = 0x3100;
-/// First byte of the fixed banked fine-pitch table (`FINE_BASE`, `$8000`).
+/// Where the fx06 player image's first code byte is loaded.
 ///
-/// The song payload runs contiguously from `$3100` to just below this table.
-/// `$6000..$7FFF` is the lower half of banked-window page 0 (the startup page
-/// the player restores after its per-tick fine-table page 6), so the payload
-/// tail and the `$8000..$97FF` table never overlap.
-const RAM_END: u16 = fx::FINE_BASE;
-/// Maximum raw 0x06 payload that fits between `$3100` and `$7FFF`.
-pub const MAX_SONG_BYTES: usize = (RAM_END - SONG_BASE) as usize;
+/// Kept as a compatibility alias for the fx06 catalog spec; new code should
+/// read [`Mc6809PlayerSpec::image_base`].
+pub const IMAGE_BASE: u16 = PLAYER_FX06.image_base;
+/// Offset of the embedded/song payload in the fx06 player image.
+///
+/// Kept as a compatibility alias; new code should read
+/// [`Mc6809PlayerSpec::song_image_offset`].
+pub const SONG_IMAGE_OFFSET: usize = PLAYER_FX06.song_image_offset;
+/// Where the raw fx06 song bytes are copied for playback.
+///
+/// Kept as a compatibility alias; new code should derive
+/// `spec.image_base + spec.song_image_offset as u16`.
+pub const SONG_BASE: u16 = IMAGE_BASE + SONG_IMAGE_OFFSET as u16;
+/// Maximum raw fx06 payload that fits between `$3100` and `$7FFF`.
+///
+/// Kept as a compatibility alias; new code should read
+/// [`Mc6809PlayerSpec::song_max`].
+pub const MAX_SONG_BYTES: usize = PLAYER_FX06.song_max;
 /// CPU clock: one 6809 cycle is one microsecond.
 pub const CPU_HZ: u64 = 1_000_000;
-/// Player code length (`$2100..$30FF`).
-const CODE_BYTES: usize = SONG_IMAGE_OFFSET;
-/// Banked-RAM page where `BuildFineTable` writes `$8000..$97FF`.
+/// Banked-RAM page where the fx06 `BuildFineTable` writes `$8000..$97FF`.
+///
+/// Kept as a compatibility alias; new code should read the player-specific
+/// `PLAYER_*_FINE_TABLE_PAGE` catalog constant.
 pub const FINE_PAGE: u8 = 6;
 /// Fine table bytes: 96 notes * 32 steps * 2 bytes.
 pub const FINE_TABLE_BYTES: usize = fx::FINE_ENTRIES * 2;
-/// Boot limit for the documented reset path to perform its first `$A7CD`
-/// write (`oliv3_InitDAC` in `main_pcm_loop_fx06.asm`).
-const BOOT_CYCLE_LIMIT: u64 = 2_000_000;
-/// Limit to see the first playback DAC write after the `InitDAC` boot write.
-/// The setup between them (`BuildFineTable`, first `NextRow`, ...) takes
-/// roughly 185k cycles on the committed 0x06 player image.
-const FIRST_WRITE_CYCLE_LIMIT: u64 = 1_000_000;
 
 /// Why the standalone player refused to render or failed during emulation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlayerError {
-    /// The player image is shorter than the 4096-byte code region.
+    /// The player image is shorter than the player's code region.
     ImageTooShort { got: usize },
-    /// A raw 0x06 payload is required but empty.
+    /// A raw payload is required but empty.
     SongEmpty,
-    /// The payload does not fit in `$3100..$7FFF`.
+    /// The payload does not fit in the player's payload window.
     SongTooLarge { got: usize, max: usize },
     /// The payload does not start with the `TH3` signature.
     NotTh3,
-    /// The payload is a TH3 variant other than `0x06`.
+    /// The payload is a TH3 variant other than the player's variant.
     UnsupportedVariant(u8),
     /// `render_song` was called with a non-`Th3V06` target.
     UnsupportedTarget(Target),
@@ -99,9 +100,9 @@ pub enum PlayerError {
     InvalidSampleRate(u32),
     /// Render duration must be finite, non-negative and fit in memory.
     InvalidDuration,
-    /// The reset path never performed its first `$A7CD` write.
+    /// The reset path never performed its first write to the DAC port.
     BootTimeout { cycles: u64 },
-    /// The player never wrote `$A7CD` after its reset-path boot write.
+    /// The player never wrote its DAC port after the reset-path boot write.
     FirstWriteTimeout { cycles: u64 },
     /// The 6809 core trapped.
     Trap { pc: u16, message: String },
@@ -114,26 +115,36 @@ impl fmt::Display for PlayerError {
         match self {
             PlayerError::ImageTooShort { got } => write!(
                 f,
-                "player image is {got} bytes; need at least {CODE_BYTES} bytes of 0x06 player code"
+                "player image is {got} bytes; shorter than the player code region"
             ),
-            PlayerError::SongEmpty => write!(f, "0x06 song payload is empty"),
-            PlayerError::SongTooLarge { got, max } => write!(
-                f,
-                "0x06 song payload is {got} bytes; maximum is {max} ($3100..$7FFF)"
-            ),
+            PlayerError::SongEmpty => write!(f, "song payload is empty"),
+            PlayerError::SongTooLarge { got, max } => {
+                if let Some(spec) = PLAYER_SPECS.iter().copied().find(|s| s.song_max == *max) {
+                    let base = spec.image_base + spec.song_image_offset as u16;
+                    let end = spec.song_limit - 1;
+                    let limit = spec.song_limit;
+                    write!(
+                        f,
+                        "TH3 0x{:02X} song payload is {got} bytes; maximum is {max} (${base:04X}..${end:04X}, limit ${limit:04X})",
+                        spec.variant
+                    )
+                } else {
+                    write!(f, "song payload is {got} bytes; maximum is {max} bytes")
+                }
+            }
             PlayerError::NotTh3 => write!(f, "song does not start with the TH3 signature"),
             PlayerError::UnsupportedVariant(v) => {
-                write!(f, "TH3 variant 0x{v:02X} is not 0x06")
+                write!(f, "TH3 variant 0x{v:02X} does not match this player")
             }
             PlayerError::UnsupportedTarget(t) => {
-                write!(f, "song target is {t:?}, not Th3V06")
+                write!(f, "song target is {t:?}, not supported by this player")
             }
             PlayerError::MissingRawSong => write!(
                 f,
-                "song has no raw 0x06 payload (import the 0x06 .bin in memory first)"
+                "song has no retained raw payload (import the player's .bin in memory first)"
             ),
             PlayerError::Serialize(message) => {
-                write!(f, "cannot serialize authored 0x06 song: {message}")
+                write!(f, "cannot serialize authored song: {message}")
             }
             PlayerError::InvalidSampleRate(rate) => {
                 write!(f, "sample rate must be non-zero (got {rate})")
@@ -143,11 +154,11 @@ impl fmt::Display for PlayerError {
             }
             PlayerError::BootTimeout { cycles } => write!(
                 f,
-                "6809 player's reset path did not write $A7CD within {cycles} cycles"
+                "6809 player's reset path did not write its DAC port within {cycles} cycles"
             ),
             PlayerError::FirstWriteTimeout { cycles } => write!(
                 f,
-                "6809 player did not write $A7CD within {cycles} cycles after its boot write"
+                "6809 player did not write its DAC port within {cycles} cycles after its boot write"
             ),
             PlayerError::Trap { pc, message } => {
                 write!(f, "6809 trap at ${pc:04X}: {message}")
@@ -159,7 +170,7 @@ impl fmt::Display for PlayerError {
 
 impl std::error::Error for PlayerError {}
 
-/// One captured `$A7CD` write.
+/// One captured write to the player's DAC data port (`spec.dac_addr`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DacWrite {
     /// CPU cycles relative to the first playback DAC write (after boot).
@@ -177,6 +188,10 @@ pub struct Capture {
     pub cpu: Cpu,
     /// Playback DAC writes, timestamped relative to the first one.
     pub dac: Vec<DacWrite>,
+    /// CPU cycles spent in the reset/boot path up to the consumed boot write.
+    pub boot_cycles: u64,
+    /// CPU cycles from the end of boot to the first playback DAC write.
+    pub first_write_cycles: u64,
     /// CPU cycles executed from the first playback DAC write to the end.
     pub cycles: u64,
     /// 6809 instructions executed by the capture loop after boot.
@@ -187,13 +202,15 @@ impl fmt::Debug for Capture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Capture")
             .field("dac", &self.dac)
+            .field("boot_cycles", &self.boot_cycles)
+            .field("first_write_cycles", &self.first_write_cycles)
             .field("cycles", &self.cycles)
             .field("steps", &self.steps)
             .finish_non_exhaustive()
     }
 }
 
-/// A 6809 0x06 player binary, ready to boot for offline rendering.
+/// A pinned 6809 player binary, ready to boot for offline rendering.
 #[derive(Clone, Debug)]
 pub struct Player {
     spec: &'static Mc6809PlayerSpec,
@@ -209,21 +226,37 @@ impl Player {
         Self::with_code(spec, spec.image)
     }
 
-    /// Extract the 4096-byte player code from an arbitrary image.
+    /// Extract a player code template from an arbitrary image.
     ///
-    /// The image may be a full fixture with a song embedded at `$3100` or just
-    /// the raw 4096-byte code region; anything after the code is ignored.
-    /// Kept for tests and the offline `render_6809` example, which accepts a
-    /// caller-supplied image; catalog-driven code should use
-    /// [`Player::from_spec`].
+    /// The image is matched against the code templates of [`PLAYER_SPECS`] so
+    /// v03/v04/fx06 fixtures keep their own payload ceiling and variant checks.
+    /// Unrecognised images fall back to the fx06 spec for backwards
+    /// compatibility. Anything after the spec's code region is ignored.
     pub fn from_image(image: &[u8]) -> Result<Self, PlayerError> {
-        Self::with_code(&PLAYER_FX06, image)
+        let spec = PLAYER_SPECS
+            .iter()
+            .copied()
+            .find(|spec| {
+                image.len() >= spec.song_image_offset
+                    && image[..spec.song_image_offset]
+                        == spec.image[..spec.song_image_offset]
+            })
+            .unwrap_or(&PLAYER_FX06);
+        Self::with_code(spec, image)
     }
 
-    fn with_code(
+    /// Extract a player code template from an image using an explicit spec.
+    ///
+    /// This is the unambiguous form of [`Player::from_image`] for arbitrary
+    /// code images that are not byte-identical to a catalog template.
+    pub fn from_image_with_spec(
         spec: &'static Mc6809PlayerSpec,
         image: &[u8],
     ) -> Result<Self, PlayerError> {
+        Self::with_code(spec, image)
+    }
+
+    fn with_code(spec: &'static Mc6809PlayerSpec, image: &[u8]) -> Result<Self, PlayerError> {
         if image.len() < spec.song_image_offset {
             return Err(PlayerError::ImageTooShort { got: image.len() });
         }
@@ -233,40 +266,57 @@ impl Player {
         })
     }
 
-    /// Validate raw 0x06 song bytes: non-empty, in range, `TH3`, variant `0x06`.
+    /// Validate raw 0x06 song bytes against the fx06 catalog spec.
+    ///
+    /// Kept as the fx06 compatibility helper; catalog-driven callers validate
+    /// automatically against the selected spec in [`Player::capture`] and
+    /// [`Player::render_raw`].
     pub fn validate_song(raw: &[u8]) -> Result<(), PlayerError> {
-        validate_song_bytes(raw, MAX_SONG_BYTES, PLAYER_FX06.variant)
+        validate_song_bytes(raw, &PLAYER_FX06)
     }
 
     fn validate_song_for(&self, raw: &[u8]) -> Result<(), PlayerError> {
-        validate_song_bytes(raw, self.spec.song_max, self.spec.variant)
+        validate_song_bytes(raw, self.spec)
     }
 
     /// Boot a fresh CPU and run the documented reset path until its first
-    /// `$A7CD` write.
+    /// write to `spec.dac_addr`.
     ///
-    /// The 0x06 player's reset routine `oliv3_InitDAC` performs exactly one
-    /// DAC write (`$3F`) before parsing the song and building its tables. That
+    /// Each player's reset routine `oliv3_InitDAC` performs exactly one DAC
+    /// write (`$3F`) before parsing the song and building its tables. That
     /// write is consumed as part of boot; [`Player::capture`] starts after it,
-    /// so the next `$A7CD` write is row 0. This uses only the player's natural
+    /// so the next DAC write is row 0. This uses only the player's natural
     /// reset flow (no PC/symbol breakpoint and no state poke).
     fn boot(&self, raw: &[u8]) -> Result<Cpu, PlayerError> {
         let mut cpu = Cpu::new();
-        // Cold-boot hardware state: page 0 mapped in the $6000-$9FFF window and
-        // the $A7E7 write gate open. The player's BankSetup reads the live page
-        // and restores it; no player variable is pre-seeded.
-        cpu.enable_banked_ram(0, true, BANK_READ_FAKE);
+        let banked = self.spec.banking_mode == "banked";
+        if banked {
+            // Cold-boot hardware state: page 0 mapped in the $6000-$9FFF window
+            // and the $A7E7 write gate open. The player's BankSetup reads the
+            // live page and restores it; no player variable is pre-seeded.
+            cpu.enable_banked_ram(0, true, BANK_READ_FAKE);
+        }
         let song_base = self.spec.image_base + self.spec.song_image_offset as u16;
+        debug_assert_eq!(
+            song_base as usize + self.spec.song_max,
+            self.spec.song_limit as usize
+        );
         cpu.load(self.spec.image_base, &self.code);
-        load_payload(&mut cpu, song_base, raw);
+        load_payload(
+            &mut cpu,
+            song_base,
+            raw,
+            self.spec.song_limit,
+            banked,
+        );
         cpu.pc = self.spec.entry;
         cpu.s = self.spec.stack_init;
         cpu.cc = CC_I | CC_F;
         let boot_start = cpu.cycles;
         loop {
-            if cpu.cycles.saturating_sub(boot_start) > BOOT_CYCLE_LIMIT {
+            if cpu.cycles.saturating_sub(boot_start) > self.spec.boot_cycle_limit {
                 return Err(PlayerError::BootTimeout {
-                    cycles: BOOT_CYCLE_LIMIT,
+                    cycles: self.spec.boot_cycle_limit,
                 });
             }
             let pc = cpu.pc;
@@ -285,7 +335,7 @@ impl Player {
     /// Boot consumes the reset path up to and including `oliv3_InitDAC`'s `$3F`
     /// write; that write is ignored. The returned [`Capture::dac`] starts at
     /// cycle `0` (the first playback write, row 0) and contains every later
-    /// `$A7CD` write up to roughly `cycles` later.
+    /// write to `spec.dac_addr` up to roughly `cycles` later.
     pub fn capture(&self, raw: &[u8], cycles: u64) -> Result<Capture, PlayerError> {
         self.validate_song_for(raw)?;
         let mut cpu = self.boot(raw)?;
@@ -299,9 +349,10 @@ impl Player {
                 if cpu.cycles >= origin.saturating_add(cycles) {
                     break;
                 }
-            } else if cpu.cycles.saturating_sub(start_cycles) > FIRST_WRITE_CYCLE_LIMIT {
+            } else if cpu.cycles.saturating_sub(start_cycles) > self.spec.first_write_cycle_limit
+            {
                 return Err(PlayerError::FirstWriteTimeout {
-                    cycles: FIRST_WRITE_CYCLE_LIMIT,
+                    cycles: self.spec.first_write_cycle_limit,
                 });
             }
 
@@ -326,6 +377,8 @@ impl Player {
 
         let origin = origin.ok_or(PlayerError::NoDacWrites)?;
         Ok(Capture {
+            boot_cycles: start_cycles,
+            first_write_cycles: origin.saturating_sub(start_cycles),
             cycles: cpu.cycles.saturating_sub(origin),
             steps,
             cpu,
@@ -333,7 +386,7 @@ impl Player {
         })
     }
 
-    /// Render raw 0x06 bytes to `frames` mono samples at `out_rate`.
+    /// Render raw payload bytes to `frames` mono samples at `out_rate`.
     ///
     /// Each output frame time is `floor(frame * 1_000_000 / out_rate)` CPU
     /// cycles after the first captured write; the most recent DAC write is
@@ -434,15 +487,22 @@ impl Player {
     }
 }
 
-/// Copy a song payload at `base`, routing its `$6000..$7FFF` tail through
-/// banked-window page 0's physical backing store.
+/// Copy a song payload at `base`.
 ///
-/// [`Cpu::load`] writes flat RAM only; once banked RAM is enabled, reads in
-/// `$6000..$9FFF` resolve through [`crate::mc6809::BankedRam`], so payload
-/// bytes past `$5FFF` must land in page 0's second-half physical window.
-/// [`Player::boot`] pins the entry page to 0, which is the page the player
-/// saves at startup and restores after every fine-table page switch.
-fn load_payload(cpu: &mut Cpu, base: u16, raw: &[u8]) {
+/// Unbanked players address flat RAM directly. For banked players,
+/// [`Cpu::load`] writes flat RAM only while reads in `$6000..$9FFF` resolve
+/// through [`crate::mc6809::BankedRam`], so bytes past `$5FFF` must land in
+/// page 0's physical window (`$6000..$7FFF` is the second half, `$8000..$9FFF`
+/// the first half). [`Player::boot`] pins the entry page to 0. `limit` is the
+/// spec's exclusive payload ceiling and may be `$A000`, placing the last byte
+/// at `$9FFF`.
+fn load_payload(cpu: &mut Cpu, base: u16, raw: &[u8], limit: u16, banked: bool) {
+    let end = base as usize + raw.len();
+    debug_assert!(end <= limit as usize);
+    if !banked {
+        cpu.load(base, raw);
+        return;
+    }
     let flat_len = (BANK_WINDOW_LO.saturating_sub(base) as usize).min(raw.len());
     cpu.load(base, &raw[..flat_len]);
     let tail = &raw[flat_len..];
@@ -451,7 +511,7 @@ fn load_payload(cpu: &mut Cpu, base: u16, raw: &[u8]) {
     }
     let start = base as usize + flat_len;
     debug_assert!(start >= BANK_WINDOW_LO as usize);
-    debug_assert!(start + tail.len() <= RAM_END as usize);
+    debug_assert!(limit as usize <= crate::mc6809::BANK_WINDOW_HI as usize + 1);
     let bank = cpu.bank.as_mut().expect("boot enables banked RAM");
     for (i, &byte) in tail.iter().enumerate() {
         let phys = bank.window_phys((start + i) as u16);
@@ -459,20 +519,20 @@ fn load_payload(cpu: &mut Cpu, base: u16, raw: &[u8]) {
     }
 }
 
-fn validate_song_bytes(raw: &[u8], max: usize, variant: u8) -> Result<(), PlayerError> {
+fn validate_song_bytes(raw: &[u8], spec: &Mc6809PlayerSpec) -> Result<(), PlayerError> {
     if raw.is_empty() {
         return Err(PlayerError::SongEmpty);
     }
-    if raw.len() > max {
+    if raw.len() > spec.song_max {
         return Err(PlayerError::SongTooLarge {
             got: raw.len(),
-            max,
+            max: spec.song_max,
         });
     }
     if raw.len() < 4 || &raw[..3] != b"TH3" {
         return Err(PlayerError::NotTh3);
     }
-    if raw[3] != variant {
+    if raw[3] != spec.variant {
         return Err(PlayerError::UnsupportedVariant(raw[3]));
     }
     Ok(())

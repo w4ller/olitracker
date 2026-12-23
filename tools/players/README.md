@@ -66,9 +66,10 @@ page-0/video-mirror assumptions belong in `notes`.
    python3 tools/gen_player_catalog.py
    ```
 
-   It rewrites `core/src/player_catalog.rs`. Existing
-   `Mc6809PlayerSpec` fields stay unchanged; manifest-only metadata is emitted
-   as `PLAYER_<NAME>_*` constants.
+   It rewrites `core/src/player_catalog.rs`. Existing `Mc6809PlayerSpec`
+   fields and values stay stable (the address/guard fields come straight from
+   the manifest); manifest-only metadata is emitted as `PLAYER_<NAME>_*`
+   constants.
 
 4. **Run the checks.**
 

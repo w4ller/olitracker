@@ -41,14 +41,22 @@ pub struct Mc6809PlayerSpec {
     pub image_base: u16,
     /// CPU reset entry point.
     pub entry: u16,
-    /// File offset of the song payload in `image` (`$3100 - $2100`).
+    /// File offset of the song payload in `image` (`song_base - image_base`).
     pub song_image_offset: usize,
     /// Maximum raw song bytes that fit in player RAM.
     pub song_max: usize,
+    /// Exclusive address immediately after the payload window.
+    pub song_limit: u16,
     /// Initial stack pointer before reset.
     pub stack_init: u16,
     /// DAC data port the player writes.
     pub dac_addr: u16,
+    /// Cycle budget for the reset path to reach the boot DAC write.
+    pub boot_cycle_limit: u64,
+    /// Cycle budget to see the first playback DAC write after boot.
+    pub first_write_cycle_limit: u64,
+    /// Player memory mode: `"banked"` (windowed `$6000..=$9FFF`) or `"unbanked"`.
+    pub banking_mode: &'static str,
 }
 '''
 
@@ -504,8 +512,13 @@ def render_player(player):
     lines += [
         "    song_max: 0x%04X - 0x%04X,"
         % (player["song_limit"], player["song_base"]),
+        "    song_limit: 0x%04X," % player["song_limit"],
         "    stack_init: 0x%04X," % player["stack_init"],
         "    dac_addr: 0x%04X," % player["dac_addr"],
+        "    boot_cycle_limit: %s," % rust_num(player["boot_cycle_limit"]),
+        "    first_write_cycle_limit: %s,"
+        % rust_num(player["first_write_cycle_limit"]),
+        "    banking_mode: %s," % rust_str(player["banking_mode"]),
         "};",
         "",
         "/// Full pinned image SHA-256 (the manifest's `image.sha256`).",
@@ -655,6 +668,15 @@ def generate(players):
     ]
     for player in players:
         parts.append(render_player(player).lstrip("\n"))
+    specs = "\n".join(
+        "    &%s," % const_prefix(player["name"]) for player in players
+    )
+    parts.append(
+        "/// All ready player specs in ascending variant order.\n"
+        "pub const PLAYER_SPECS: &[&Mc6809PlayerSpec] = &[\n"
+        + specs
+        + "\n];"
+    )
     return "\n\n".join(parts) + "\n"
 
 

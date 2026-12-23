@@ -21,14 +21,22 @@ pub struct Mc6809PlayerSpec {
     pub image_base: u16,
     /// CPU reset entry point.
     pub entry: u16,
-    /// File offset of the song payload in `image` (`$3100 - $2100`).
+    /// File offset of the song payload in `image` (`song_base - image_base`).
     pub song_image_offset: usize,
     /// Maximum raw song bytes that fit in player RAM.
     pub song_max: usize,
+    /// Exclusive address immediately after the payload window.
+    pub song_limit: u16,
     /// Initial stack pointer before reset.
     pub stack_init: u16,
     /// DAC data port the player writes.
     pub dac_addr: u16,
+    /// Cycle budget for the reset path to reach the boot DAC write.
+    pub boot_cycle_limit: u64,
+    /// Cycle budget to see the first playback DAC write after boot.
+    pub first_write_cycle_limit: u64,
+    /// Player memory mode: `"banked"` (windowed `$6000..=$9FFF`) or `"unbanked"`.
+    pub banking_mode: &'static str,
 }
 
 /// Provenance metadata for one pinned player blob.
@@ -61,8 +69,12 @@ pub const PLAYER_V03: Mc6809PlayerSpec = Mc6809PlayerSpec {
     entry: 0x3000,
     song_image_offset: 0x3000,
     song_max: 0xA000 - 0x6000,
+    song_limit: 0xA000,
     stack_init: 0x20B3,
     dac_addr: 0xA7CD,
+    boot_cycle_limit: 2_000_000,
+    first_write_cycle_limit: 1_000_000,
+    banking_mode: "unbanked",
 };
 
 /// Full pinned image SHA-256 (the manifest's `image.sha256`).
@@ -146,8 +158,12 @@ pub const PLAYER_V04: Mc6809PlayerSpec = Mc6809PlayerSpec {
     entry: 0x2100,
     song_image_offset: 0x1000,
     song_max: 0xA000 - 0x3100,
+    song_limit: 0xA000,
     stack_init: 0x20B3,
     dac_addr: 0xA7CD,
+    boot_cycle_limit: 2_000_000,
+    first_write_cycle_limit: 1_000_000,
+    banking_mode: "unbanked",
 };
 
 /// Full pinned image SHA-256 (the manifest's `image.sha256`).
@@ -234,8 +250,12 @@ pub const PLAYER_FX06: Mc6809PlayerSpec = Mc6809PlayerSpec {
     // `$3100..$7FFF`: `$6000..$7FFF` is banked-window page 0's lower half and
     // `$8000` starts the fixed fine-pitch table page.
     song_max: 0x8000 - 0x3100,
+    song_limit: 0x8000,
     stack_init: 0x5FFF,
     dac_addr: 0xA7CD,
+    boot_cycle_limit: 2_000_000,
+    first_write_cycle_limit: 1_000_000,
+    banking_mode: "banked",
 };
 
 /// Full pinned image SHA-256 (the manifest's `image.sha256`).
@@ -322,4 +342,11 @@ pub const PLAYER_FX06_BANKING_NOTES: &[&str] = &[
     "$8000 starts the fixed page-6 fine-pitch table ($8000..$97FF), so the contiguous song payload stops at $7FFF.",
     "The Rust boot loader pins page 0, enables the $A7E7 write gate, and writes the $6000..$7FFF payload tail through page 0's physical backing store.",
     "The 0x06 player saves the live page and restores it after building the fine table; no player variable is pre-seeded.",
+];
+
+/// All ready player specs in ascending variant order.
+pub const PLAYER_SPECS: &[&Mc6809PlayerSpec] = &[
+    &PLAYER_V03,
+    &PLAYER_V04,
+    &PLAYER_FX06,
 ];
