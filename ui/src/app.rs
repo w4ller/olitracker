@@ -12,6 +12,7 @@
 //! pattern-length control now resizes patterns for real via
 //! [`olitracker_core::song::Song::set_pattern_length`].
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -459,6 +460,34 @@ pub struct Selection {
 }
 
 
+/// Editable export filename plus whether the user has overridden the derived
+/// default. UI state only: never stored in `.olt`, never undoable.
+#[derive(Clone, Debug, Default)]
+pub struct ExportFilenameState {
+    /// Current text shown in the export popup's filename field.
+    pub text: String,
+    /// True once the user has typed in the field manually; subsequent engine
+    /// changes leave the filename alone.
+    pub edited: bool,
+}
+
+impl ExportFilenameState {
+    /// Refresh the filename from `default` unless the user edited it; returns
+    /// the text to show in the field.
+    pub fn sync(&mut self, default: &str) -> String {
+        if !self.edited || self.text.trim().is_empty() {
+            self.text = default.to_owned();
+        }
+        self.text.clone()
+    }
+
+    /// Record a manual edit; engine changes preserve this name.
+    pub fn edit(&mut self, text: String) {
+        self.text = text;
+        self.edited = true;
+    }
+}
+
 /// Which window areas are visible (step 8g: the left column bundles Orders and the
 /// tabbed lists, the right column the tabbed editors, the pattern stays central).
 /// The View menu toggles them and "Reset layout" turns them all back on.
@@ -699,6 +728,13 @@ pub struct OliTrackerApp {
     pub browser_dirs: BrowserDirs,
     /// Folder chosen for exported `.bin` files; `None` writes next to the project.
     pub export_dir: Option<PathBuf>,
+    /// Export popup per-variant selected catalog engine name (`PLAYER_SPECS.name`).
+    /// UI state only: never saved in `.olt`, never undoable. 0x05 has no spec and
+    /// keeps its pre-catalog flow untouched.
+    pub export_engines: BTreeMap<u8, &'static str>,
+    /// Export popup per-variant editable filename state, keyed by variant id.
+    /// UI state only: never saved in `.olt`, never undoable.
+    pub export_filenames: BTreeMap<u8, ExportFilenameState>,
     /// Open confirmation dialog, if any (destructive delete / effect shrink).
     pub confirm: Option<ConfirmDialog>,
     /// Report of the last File → Import .bin…, shown in its own window until
@@ -864,6 +900,8 @@ impl Default for OliTrackerApp {
             browser: None,
             browser_dirs: BrowserDirs::default(),
             export_dir: None,
+            export_engines: BTreeMap::new(),
+            export_filenames: BTreeMap::new(),
             confirm: None,
             import_report: None,
             status: None,
@@ -1131,16 +1169,106 @@ impl OliTrackerApp {
         (dir, stem)
     }
 
-    /// Full path for exporting `target` (e.g. `<stem>_v03.bin`).
-    pub fn export_path(&self, target: Target) -> PathBuf {
-        let (dir, stem) = self.export_dir_and_stem();
-        dir.join(format!("{stem}_v{:02x}.bin", target.variant_id()))
+    /// Catalog player specs that execute `target`'s variant, in catalog order.
+    ///
+    /// The popup builds its engine select from this list; an empty list (0x05)
+    /// means there is no engine to offer and the old flow is kept.
+    pub fn export_player_specs(&self, target: Target) -> Vec<&'static Mc6809PlayerSpec> {
+        crate::windows::export_popup::matching_player_specs(target.variant_id())
     }
 
-    /// Export `target`'s TH3 bytes to `<project>_vXX.bin` next to the project,
-    /// atomically (the same writer Save uses). Uses the popup's tempo mode and a
-    /// clone of the song, so it never edits the project or committed `.bin`s.
-    /// Returns the number of bytes written.
+    /// Selected catalog engine for `target`.
+    ///
+    /// A catalog with exactly one matching spec preselects it. With several
+    /// specs the user must pick one; with none (0x05) this is `None`.
+    pub fn export_player_spec(&self, target: Target) -> Option<&'static Mc6809PlayerSpec> {
+        let specs = self.export_player_specs(target);
+        if let Some(name) = self.export_engines.get(&target.variant_id()) {
+            if let Some(spec) = specs.iter().copied().find(|spec| spec.name == *name) {
+                return Some(spec);
+            }
+        }
+        if specs.len() == 1 {
+            Some(specs[0])
+        } else {
+            None
+        }
+    }
+
+    /// Choose a catalog engine for `target`'s export row.
+    ///
+    /// Recomputes the filename default unless the user edited the name manually.
+    /// Unknown or wrong-variant names are ignored.
+    pub fn set_export_engine(&mut self, target: Target, name: &'static str) {
+        if !self
+            .export_player_specs(target)
+            .iter()
+            .any(|spec| spec.name == name)
+        {
+            return;
+        }
+        self.export_engines.insert(target.variant_id(), name);
+        self.sync_export_filename(target);
+    }
+
+    /// Default export filename for `target`: `<stem>_vXX_<engine>.bin` when a
+    /// catalog engine is selected, else the old `<stem>_vXX.bin` (0x05).
+    pub fn default_export_filename(&self, target: Target) -> String {
+        let (_, stem) = self.export_dir_and_stem();
+        match self.export_player_spec(target) {
+            Some(spec) => format!("{stem}_v{:02x}_{}.bin", target.variant_id(), spec.name),
+            None => format!("{stem}_v{:02x}.bin", target.variant_id()),
+        }
+    }
+
+    /// Refresh the row's filename from its default unless the user edited it;
+    /// returns the text to put in the field.
+    pub fn sync_export_filename(&mut self, target: Target) -> String {
+        let default = self.default_export_filename(target);
+        if self.export_player_spec(target).is_none() {
+            return default;
+        }
+        let state = self
+            .export_filenames
+            .entry(target.variant_id())
+            .or_default();
+        state.sync(&default)
+    }
+
+    /// Record a manual filename edit for `target`; engine changes preserve it.
+    pub fn edit_export_filename(&mut self, target: Target, filename: String) {
+        self.export_filenames
+            .entry(target.variant_id())
+            .or_default()
+            .edit(filename);
+    }
+
+    /// Filename the export writes for `target`.
+    ///
+    /// Catalog-engine rows use the editable field (falling back to the derived
+    /// default before the popup initializes it). 0x05 keeps `<stem>_v05.bin`.
+    pub fn export_filename(&self, target: Target) -> String {
+        if self.export_player_spec(target).is_some() {
+            if let Some(state) = self.export_filenames.get(&target.variant_id()) {
+                if !state.text.trim().is_empty() {
+                    return state.text.clone();
+                }
+            }
+        }
+        self.default_export_filename(target)
+    }
+
+    /// Full path for exporting `target` (e.g. `<stem>_v03_v03.bin`; 0x05 keeps
+    /// `<stem>_v05.bin`).
+    pub fn export_path(&self, target: Target) -> PathBuf {
+        let (dir, _) = self.export_dir_and_stem();
+        dir.join(self.export_filename(target))
+    }
+
+    /// Export `target`'s TH3 bytes to the chosen/default filename next to the
+    /// project, atomically (the same writer Save uses). Uses the popup's tempo
+    /// mode and a clone of the song, so it never edits the project or committed
+    /// `.bin`s. Returns the number of bytes written.
     pub fn export_target_to_file(&mut self, target: Target) -> Result<usize, String> {
         let mut song = self.song.clone();
         song.target = target;
@@ -4792,7 +4920,8 @@ mod tests {
         let target_before = app.song.target;
 
         let len = app.export_target_to_file(Target::Th3V03).unwrap();
-        let bin_path = dir.join(format!("{stem}_v03.bin"));
+        let bin_path = dir.join(format!("{stem}_v03_v03.bin"));
+        assert_eq!(app.export_path(Target::Th3V03), bin_path);
         let bytes = std::fs::read(&bin_path).unwrap();
         assert_eq!(bytes.len(), len);
 
@@ -5917,8 +6046,13 @@ mod tests {
         app.path = Some(PathBuf::from("/home/me/songs/song.olt"));
         assert_eq!(
             app.export_path(Target::Th3V03),
-            PathBuf::from("/home/me/songs/song_v03.bin"),
-            "by default exports land next to the project"
+            PathBuf::from("/home/me/songs/song_v03_v03.bin"),
+            "catalog exports default to song + variant + engine next to the project"
+        );
+        assert_eq!(
+            app.export_path(Target::Th3V05),
+            PathBuf::from("/home/me/songs/song_v05.bin"),
+            "0x05 has no catalog engine and keeps its old filename"
         );
 
         app.apply_browser_choice(FileKind::Bin, crate::fs_browse::Mode::Folder, &dir)
@@ -5926,8 +6060,13 @@ mod tests {
         assert_eq!(app.export_dir.as_deref(), Some(dir.as_path()));
         assert_eq!(
             app.export_path(Target::Th3V03),
-            dir.join("song_v03.bin"),
+            dir.join("song_v03_v03.bin"),
             "only the directory changes, the file name is unchanged"
+        );
+        assert_eq!(
+            app.export_path(Target::Th3V05),
+            dir.join("song_v05.bin"),
+            "0x05 filename is unchanged"
         );
         assert!(app.status.as_deref().unwrap().contains("Export folder"));
 
@@ -6532,12 +6671,23 @@ mod tests {
                 probe.emulated_player_spec().expect("catalog spec")
             };
             let song = oversized_song_for(target);
-            let exported = th3::export(&song).expect("oversize fixture exports");
+            let payload_len =
+                th3::export_payload_len(&song).expect("oversize fixture measures");
             assert!(
-                exported.len() > spec.song_max,
+                payload_len > spec.song_max,
                 "{target:?}: fixture payload {} must exceed spec max {}",
-                exported.len(),
+                payload_len,
                 spec.song_max
+            );
+            let export_err = th3::export(&song)
+                .expect_err("the serializer must refuse the oversized payload");
+            assert!(
+                export_err.contains(&format!("maximum is {}", spec.song_max)),
+                "{target:?}: serializer error must carry the spec song_max: {export_err}"
+            );
+            assert!(
+                export_err.contains(&format!("0x{:04X}", spec.song_max)),
+                "{target:?}: serializer error must carry the spec hex limit: {export_err}"
             );
 
             let mut app = blank();
@@ -6577,6 +6727,36 @@ mod tests {
                 shared.emulated.is_none(),
                 "{target:?}: no emulated buffer on refusal"
             );
+        }
+    }
+
+    #[test]
+    fn oversized_export_writes_nothing_and_reports_the_variant_limit() {
+        for (target, tag) in [(Target::Th3V03, "v03"), (Target::Th3V04, "v04")] {
+            let spec = spec_for_variant(target.variant_id()).expect("catalog spec");
+            let dir = temp_dir(&format!("oversize_export_{tag}"));
+            let mut app = blank();
+            app.song = oversized_song_for(target);
+            app.path = Some(dir.join("demo.olt"));
+            let path = app.export_path(target);
+
+            let err = app
+                .export_target_to_file(target)
+                .expect_err("oversized export must be refused");
+            assert!(
+                err.contains(&format!("TH3 0x{:02X} song payload", spec.variant)),
+                "{target:?}: error must identify the variant: {err}"
+            );
+            assert!(
+                err.contains(&format!("maximum is {}", spec.song_max)),
+                "{target:?}: error must report the variant's limit: {err}"
+            );
+            assert!(
+                !path.exists(),
+                "{target:?}: a refused export must not create {}",
+                path.display()
+            );
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 

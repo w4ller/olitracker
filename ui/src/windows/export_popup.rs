@@ -1,13 +1,22 @@
 //! TH3 export popup (UI_SPEC "Export popup", decision 12). One row per TH3 target
 //! with a tempo-mode selector, a summary of used wavetable/sample instruments, the
-//! exported size and the exporter's advisory [`ExportReport`] warnings. Exporting
-//! writes `\<project\>_vXX.bin` next to the project with the same atomic writer Save
-//! uses; it works on a clone of the song, so it never edits the project or the
-//! committed demo `.bin` files.
+//! exported size and the exporter's advisory [`ExportReport`] warnings.
+//!
+//! Rows for variants present in the player catalog (currently 0x03/0x04) get a
+//! catalog-driven engine select, an editable output filename, a live capacity
+//! indicator (`payload / song_max`) and a hard export gate that greys the button
+//! out with the engine's limit next to it. 0x05 has no catalog spec and keeps the
+//! pre-catalog flow (`<stem>_v05.bin`, no engine select) untouched.
+//!
+//! Exporting writes the selected/default filename next to the project with the
+//! same atomic writer Save uses; it works on a clone of the song, so it never
+//! edits the project or the committed demo `.bin` files. The serializer enforces
+//! the same catalog `song_max` ceilings, so the popup gate is not the only guard.
 
 use std::collections::BTreeSet;
 
 use eframe::egui;
+use olitracker_core::player_catalog::{Mc6809PlayerSpec, PLAYER_SPECS};
 use olitracker_core::song::{
     sample_size_warning, InstrumentSource, Song, Target, TempoMode, MAX_SAMPLE_LEN,
 };
@@ -65,9 +74,12 @@ pub fn show(app: &mut OliTrackerApp, ctx: &egui::Context) {
                 }
             });
             ui.label(
-                egui::RichText::new(format!("writes {stem}_vXX.bin in {}", dir.display()))
-                    .small()
-                    .weak(),
+                egui::RichText::new(format!(
+                    "default: {stem}_vXX_<engine>.bin (0x05 keeps {stem}_v05.bin) in {}",
+                    dir.display()
+                ))
+                .small()
+                .weak(),
             );
             ui.separator();
 
@@ -88,8 +100,66 @@ pub fn show(app: &mut OliTrackerApp, ctx: &egui::Context) {
     app.windows.export_popup = open;
 }
 
-/// One export row: size, warnings and an Export button for `target`.
+/// Catalog player specs that execute `variant`, in catalog order.
+///
+/// This is the single source for the popup's engine select: 0x03/0x04 currently
+/// return one spec each, 0x05 returns none (no select), and any future ready
+/// manifest appears here automatically.
+pub(crate) fn matching_player_specs(variant: u8) -> Vec<&'static Mc6809PlayerSpec> {
+    PLAYER_SPECS
+        .iter()
+        .copied()
+        .filter(|spec| spec.variant == variant)
+        .collect()
+}
+
+/// Capacity line: payload bytes, engine limit, percent used and bytes free.
+pub(crate) fn capacity_text(payload: usize, limit: usize) -> String {
+    if limit == 0 {
+        return format!("{payload} / 0 bytes, 0% used · 0 bytes free");
+    }
+    let percent = if payload > limit {
+        // Oversize always reports >100%, even one byte past the ceiling.
+        (payload as f64 * 100.0 / limit as f64).ceil() as usize
+    } else {
+        (payload as f64 * 100.0 / limit as f64).round() as usize
+    };
+    let free = limit.saturating_sub(payload);
+    format!("{payload} / {limit} bytes, {percent}% used · {free} bytes free")
+}
+
+/// Warning palette for the capacity line: red at oversize, yellow above 90%.
+pub(crate) fn capacity_color(payload: usize, limit: usize) -> Option<egui::Color32> {
+    if limit == 0 {
+        return None;
+    }
+    if payload > limit {
+        Some(egui::Color32::RED)
+    } else if payload.saturating_mul(10) > limit.saturating_mul(9) {
+        Some(egui::Color32::YELLOW)
+    } else {
+        None
+    }
+}
+
+/// Reason the hard export gate blocks `payload`, or `None` when it fits.
+pub(crate) fn export_block_reason(payload: usize, limit: usize) -> Option<String> {
+    (payload > limit).then(|| format!("payload exceeds this engine's 0x{limit:04X}-byte limit"))
+}
+
+/// One export row: catalog controls when a spec exists, else the untouched
+/// pre-catalog flow.
 fn target_row(app: &mut OliTrackerApp, ui: &mut egui::Ui, target: Target) {
+    if app.export_player_specs(target).is_empty() {
+        legacy_row(app, ui, target);
+    } else {
+        catalog_row(app, ui, target);
+    }
+}
+
+/// The original row for a target without a catalog spec (0x05): exported size,
+/// warnings and an Export button, `<stem>_v05.bin`.
+fn legacy_row(app: &mut OliTrackerApp, ui: &mut egui::Ui, target: Target) {
     let mut song = app.song.clone();
     song.target = target;
     song.tempo_mode = app.export_tempo_mode;
@@ -113,6 +183,146 @@ fn target_row(app: &mut OliTrackerApp, ui: &mut egui::Ui, target: Target) {
             }
         }
         if ui.button(format!("Export {}", target.name())).clicked() {
+            if let Err(e) = app.export_target_to_file(target) {
+                app.status = Some(format!("Export failed: {e}"));
+            }
+        }
+    });
+    ui.label(
+        egui::RichText::new(format!("  -> {}", path.display()))
+            .small()
+            .weak(),
+    );
+    if let Ok((_, report)) = &result {
+        if report.ignored_extra_columns > 0 || report.ignored_unsupported > 0 {
+            ui.label(
+                egui::RichText::new(format!(
+                    "  ignored: {} extra-column, {} unsupported effect(s)",
+                    report.ignored_extra_columns, report.ignored_unsupported
+                ))
+                .small()
+                .weak(),
+            );
+        }
+    }
+    // Oversized samples: the exporter truncates them, so warn here as well as in
+    // the sample and instrument editors.
+    for (index, len) in oversized_used_samples(app, target) {
+        ui.colored_label(
+            egui::Color32::YELLOW,
+            format!(
+                "  warning: sample {index:02X} is {len} B, over the {} B player limit (truncated)",
+                MAX_SAMPLE_LEN
+            ),
+        );
+    }
+}
+
+/// One catalog-backed row: engine select, editable filename, capacity indicator
+/// and the hard export gate. Everything below the select is recomputed from the
+/// selected engine's `song_max` each frame, so changing the engine updates the
+/// limit, capacity readout and enabled/disabled state live.
+fn catalog_row(app: &mut OliTrackerApp, ui: &mut egui::Ui, target: Target) {
+    let specs = app.export_player_specs(target);
+    let mut selected = app.export_player_spec(target);
+
+    ui.horizontal(|ui| {
+        ui.monospace(format!("0x{:02X}", target.variant_id()));
+        ui.label("engine:");
+        let selected_text = selected.map(|spec| spec.name).unwrap_or("select engine");
+        let mut chosen: Option<&'static Mc6809PlayerSpec> = None;
+        egui::ComboBox::from_id_source(("export_engine", target.variant_id()))
+            .selected_text(selected_text)
+            .show_ui(ui, |ui| {
+                for spec in &specs {
+                    let is_selected = selected.is_some_and(|current| current.name == spec.name);
+                    if ui
+                        .selectable_label(
+                            is_selected,
+                            format!("{} ({} B max)", spec.name, spec.song_max),
+                        )
+                        .clicked()
+                    {
+                        chosen = Some(*spec);
+                    }
+                }
+            });
+        if let Some(spec) = chosen {
+            app.set_export_engine(target, spec.name);
+            selected = Some(spec);
+        }
+    });
+
+    let mut filename = app.sync_export_filename(target);
+    ui.horizontal(|ui| {
+        ui.label("file name:");
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut filename)
+                .desired_width(320.0)
+                .hint_text("output .bin filename"),
+        );
+        if response.changed() {
+            app.edit_export_filename(target, filename.clone());
+        }
+    });
+    let path = app.export_path(target);
+
+    let mut song = app.song.clone();
+    song.target = target;
+    song.tempo_mode = app.export_tempo_mode;
+    let result = th3::export_with_report(&song);
+    let payload_len = match &result {
+        Ok((bin, _)) => Some(bin.len()),
+        Err(_) => th3::export_payload_len(&song).ok(),
+    };
+
+    let gate = match selected {
+        Some(spec) => payload_len.and_then(|len| export_block_reason(len, spec.song_max)),
+        None if !specs.is_empty() => Some("select an engine".to_owned()),
+        None => None,
+    };
+
+    if let (Some(spec), Some(len)) = (selected, payload_len) {
+        let text = capacity_text(len, spec.song_max);
+        match capacity_color(len, spec.song_max) {
+            Some(color) => {
+                ui.colored_label(color, text);
+            }
+            None => {
+                ui.label(text);
+            }
+        }
+    }
+
+    match &result {
+        Ok((bin, report)) => {
+            ui.horizontal(|ui| {
+                ui.label(format!("{} B", bin.len()));
+                let warn = report.ignored_extra_columns + report.ignored_unsupported;
+                if warn > 0 {
+                    ui.colored_label(egui::Color32::YELLOW, format!("{warn} warning(s)"));
+                } else {
+                    ui.weak("ok");
+                }
+            });
+        }
+        Err(e) if gate.is_none() => {
+            ui.colored_label(egui::Color32::RED, e);
+        }
+        Err(_) => {}
+    }
+
+    ui.horizontal(|ui| {
+        let clicked = ui
+            .add_enabled(
+                gate.is_none(),
+                egui::Button::new(format!("Export {}", target.name())),
+            )
+            .clicked();
+        if let Some(reason) = &gate {
+            ui.colored_label(egui::Color32::RED, reason);
+        }
+        if clicked {
             if let Err(e) = app.export_target_to_file(target) {
                 app.status = Some(format!("Export failed: {e}"));
             }
@@ -212,4 +422,162 @@ fn used_source_counts(song: &Song) -> (usize, usize) {
         }
     }
     (wt, sm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::ExportFilenameState;
+    use std::path::PathBuf;
+
+    fn blank() -> OliTrackerApp {
+        let mut app = OliTrackerApp::default();
+        app.song = Song::new(Target::Th3V03);
+        app.song.name = "demo".into();
+        app.path = Some(PathBuf::from("/songs/demo.olt"));
+        app
+    }
+
+    #[test]
+    fn engine_select_populates_from_catalog_and_skips_0x05() {
+        let expected = [(Target::Th3V03, "v03"), (Target::Th3V04, "v04")];
+        for (target, name) in expected {
+            let specs = matching_player_specs(target.variant_id());
+            assert_eq!(specs.len(), 1, "{target:?}: one ready engine");
+            assert_eq!(specs[0].name, name);
+        }
+        assert!(
+            matching_player_specs(Target::Th3V05.variant_id()).is_empty(),
+            "0x05 has no catalog spec, so no select is offered"
+        );
+        assert_eq!(
+            matching_player_specs(Target::Th3V06.variant_id())
+                .iter()
+                .map(|spec| spec.name)
+                .collect::<Vec<_>>(),
+            vec!["fx06"],
+            "future ready manifests are listed by the same catalog query"
+        );
+
+        let app = blank();
+        assert_eq!(
+            app.export_player_spec(Target::Th3V03).map(|spec| spec.name),
+            Some("v03"),
+            "a single matching spec is preselected"
+        );
+        assert_eq!(
+            app.export_player_spec(Target::Th3V04).map(|spec| spec.name),
+            Some("v04")
+        );
+        assert!(
+            app.export_player_spec(Target::Th3V05).is_none(),
+            "0x05 keeps its no-engine flow"
+        );
+    }
+
+    #[test]
+    fn capacity_indicator_reports_used_percent_free_bytes_and_warning_palette() {
+        assert_eq!(
+            capacity_text(4260, 16384),
+            "4260 / 16384 bytes, 26% used · 12124 bytes free"
+        );
+        assert_eq!(capacity_color(4260, 16384), None);
+
+        let almost_full = 16384 * 9 / 10 + 1;
+        assert_eq!(capacity_color(almost_full, 16384), Some(egui::Color32::YELLOW));
+        assert_eq!(
+            capacity_color(16384, 16384),
+            Some(egui::Color32::YELLOW),
+            "100% used is still in the >90% warning band, not oversize"
+        );
+        assert_eq!(capacity_color(16385, 16384), Some(egui::Color32::RED));
+        assert_eq!(
+            capacity_text(16385, 16384),
+            "16385 / 16384 bytes, 101% used · 0 bytes free"
+        );
+    }
+
+    #[test]
+    fn export_gate_greys_out_oversize_and_recomputes_live_with_the_engine_limit() {
+        let payload = 0x4E20; // 20 000 B: fits v04 (0x6F00), exceeds v03 (0x4000)
+        let v03 = matching_player_specs(Target::Th3V03.variant_id())[0];
+        let v04 = matching_player_specs(Target::Th3V04.variant_id())[0];
+
+        assert_eq!(
+            export_block_reason(payload, v03.song_max).as_deref(),
+            Some("payload exceeds this engine's 0x4000-byte limit")
+        );
+        assert_eq!(
+            export_block_reason(payload, v04.song_max),
+            None,
+            "switching to the larger engine limit re-enables the button live"
+        );
+        assert_eq!(capacity_color(payload, v03.song_max), Some(egui::Color32::RED));
+        assert_eq!(capacity_color(payload, v04.song_max), None);
+        assert_eq!(
+            export_block_reason(v03.song_max, v03.song_max),
+            None,
+            "exactly song_max bytes is allowed"
+        );
+        assert!(
+            export_block_reason(v03.song_max + 1, v03.song_max).is_some(),
+            "one byte over song_max disables the Export button"
+        );
+    }
+
+    #[test]
+    fn filename_follows_engine_default_until_user_edits_it() {
+        let mut app = blank();
+        assert_eq!(app.default_export_filename(Target::Th3V03), "demo_v03_v03.bin");
+        assert_eq!(app.default_export_filename(Target::Th3V04), "demo_v04_v04.bin");
+        assert_eq!(
+            app.default_export_filename(Target::Th3V05),
+            "demo_v05.bin",
+            "0x05 keeps the pre-catalog default"
+        );
+        assert_eq!(
+            app.export_path(Target::Th3V03),
+            PathBuf::from("/songs/demo_v03_v03.bin")
+        );
+        assert_eq!(
+            app.export_path(Target::Th3V05),
+            PathBuf::from("/songs/demo_v05.bin")
+        );
+
+        let mut state = ExportFilenameState::default();
+        assert_eq!(state.sync("demo_v03_v03.bin"), "demo_v03_v03.bin");
+        assert_eq!(
+            state.sync("demo_v03_future_engine.bin"),
+            "demo_v03_future_engine.bin",
+            "an unedited filename follows a changed engine default"
+        );
+        state.edit("my_tune.bin".into());
+        assert_eq!(
+            state.sync("demo_v03_v03.bin"),
+            "my_tune.bin",
+            "a manually edited filename is preserved across engine changes"
+        );
+
+        app.sync_export_filename(Target::Th3V03);
+        app.edit_export_filename(Target::Th3V03, "my_tune.bin".into());
+        assert_eq!(
+            app.export_path(Target::Th3V03),
+            PathBuf::from("/songs/my_tune.bin")
+        );
+    }
+
+    #[test]
+    fn export_popup_renders_headlessly_with_catalog_and_legacy_rows() {
+        let mut app = blank();
+        app.windows.export_popup = true;
+        let ctx = egui::Context::default();
+        let output = ctx.run(Default::default(), |ctx| show(&mut app, ctx));
+        assert!(
+            !output.shapes.is_empty(),
+            "the popup must render all three target rows"
+        );
+        assert_eq!(app.export_filename(Target::Th3V03), "demo_v03_v03.bin");
+        assert_eq!(app.export_filename(Target::Th3V04), "demo_v04_v04.bin");
+        assert_eq!(app.export_filename(Target::Th3V05), "demo_v05.bin");
+    }
 }

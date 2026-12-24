@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 
 use crate::engine::Timing;
 use crate::freq;
+use crate::mc6809_player::spec_for_variant;
 use crate::song::{
     quantize_wavetable, resolved_sample_data, Song, Target, EFFECT_BREAK, EFFECT_BPM,
     MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_MAX,
@@ -45,6 +46,46 @@ fn export_bytes(song: &Song) -> Result<Vec<u8>, String> {
             "Th3V06 has no exporter (import/preview only); exporting it is refused".into(),
         ),
     }
+}
+
+/// Measure the serialized payload size for `song` without applying the catalog
+/// player's payload-window gate.
+///
+/// The export popup's capacity indicator needs the oversized byte count so it can
+/// show how far past the selected engine's `song_max` a song is. Actual exports
+/// go through [`export`] / [`export_with_report`] (and
+/// [`crate::th3_v06::serialize_v06`] for 0x06), which enforce the catalog limit;
+/// this helper never returns bytes and cannot be used as an export path.
+pub fn export_payload_len(song: &Song) -> Result<usize, String> {
+    match song.target {
+        Target::Th3V03 => serialize_v03(song).map(|bin| bin.len()),
+        Target::Th3V04 => serialize_v04(song).map(|bin| bin.len()),
+        Target::Th3V05 => export_v05(song).map(|bin| bin.len()),
+        Target::Th3V06 => crate::th3_v06::serialize_v06(song).map(|bin| bin.len()),
+    }
+}
+
+/// Reject a serialized payload that exceeds its catalog player's `song_max`.
+///
+/// 0x05 has no catalog spec (and keeps its pre-catalog behaviour), so it is not
+/// gated here. The message mirrors `PlayerError::SongTooLarge` and reports the
+/// variant's own limit and payload window.
+fn enforce_payload_window(target: Target, got: usize) -> Result<(), String> {
+    let Some(spec) = spec_for_variant(target.variant_id()) else {
+        return Ok(());
+    };
+    if got > spec.song_max {
+        let base = spec.image_base + spec.song_image_offset as u16;
+        let end = spec.song_limit - 1;
+        let limit = spec.song_limit;
+        return Err(format!(
+            "TH3 0x{:02X} song payload is {got} bytes; maximum is {} (0x{:04X}) (${base:04X}..${end:04X}, limit ${limit:04X})",
+            target.variant_id(),
+            spec.song_max,
+            spec.song_max
+        ));
+    }
+    Ok(())
 }
 
 /// A non-fatal summary of what [`export_with_report`] dropped. Purely advisory (a
@@ -455,8 +496,8 @@ where
     }
 }
 
-/// Variant 0x03 exporter (14-byte header). See docs/TH3_FORMAT.md.
-pub fn export_v03(song: &Song) -> Result<Vec<u8>, String> {
+/// Serialize variant 0x03 without enforcing the catalog payload ceiling.
+fn serialize_v03(song: &Song) -> Result<Vec<u8>, String> {
     if song.target != Target::Th3V03 {
         return Err("song target is not Th3V03".into());
     }
@@ -536,6 +577,14 @@ pub fn export_v03(song: &Song) -> Result<Vec<u8>, String> {
         out.extend_from_slice(&VOLUME_TABLE[(v as usize).min(15)]);
     }
 
+    Ok(out)
+}
+
+/// Variant 0x03 exporter (14-byte header). See docs/TH3_FORMAT.md.
+/// Refuses payloads larger than the catalog player's `song_max`.
+pub fn export_v03(song: &Song) -> Result<Vec<u8>, String> {
+    let out = serialize_v03(song)?;
+    enforce_payload_window(song.target, out.len())?;
     Ok(out)
 }
 
@@ -722,8 +771,8 @@ fn encode_pattern_v04(
 }
 
 
-/// Variant 0x04 exporter (15-byte header). See docs/TH3_FORMAT.md.
-pub fn export_v04(song: &Song) -> Result<Vec<u8>, String> {
+/// Serialize variant 0x04 without enforcing the catalog payload ceiling.
+fn serialize_v04(song: &Song) -> Result<Vec<u8>, String> {
     if song.target != Target::Th3V04 {
         return Err("song target is not Th3V04".into());
     }
@@ -836,6 +885,14 @@ pub fn export_v04(song: &Song) -> Result<Vec<u8>, String> {
     }
     out.extend_from_slice(&sample_data);
 
+    Ok(out)
+}
+
+/// Variant 0x04 exporter (15-byte header). See docs/TH3_FORMAT.md.
+/// Refuses payloads larger than the catalog player's `song_max`.
+pub fn export_v04(song: &Song) -> Result<Vec<u8>, String> {
+    let out = serialize_v04(song)?;
+    enforce_payload_window(song.target, out.len())?;
     Ok(out)
 }
 

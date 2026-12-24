@@ -1445,3 +1445,26 @@ audit.
   olitracker `30cef21`): `test_v06_synth.bin` is registered with
   `player none`, the manifest has five entries and `songs_conformance` is 3/3
   green.
+
+## Catalog-driven export limits + popup (done)
+
+- Serializer gates: `core::th3::export_v03`/`export_v04` (and thus
+  `export`/`export_with_report`) refuse payloads over `spec_for_variant(..).song_max`
+  (`0x4000` v03, `0x6F00` v04) with a `SongTooLarge`-style message naming the
+  variant, decimal+hex limit and `$base..$end`, `limit $A000` window. fx06's
+  `th3_v06::SONG_MAX = PLAYER_FX06.song_max` now derives its error window from
+  the spec too. `th3::export_payload_len` is a bytes-free measurement helper for
+  the UI capacity indicator. 0x05 has no spec and stays unlimited/named as before.
+- Popup: catalog-backed rows add engine select (matching `PLAYER_SPECS`,
+  preselected when single; 0x05 has none/legacy flow), editable filename default
+  `<stem>_vXX_<engine>.bin` (engine changes only update an unedited field),
+  live `payload / song_max` capacity text (`N / max bytes, P% used · F bytes
+  free`; yellow >90%, red oversize) and a hard Export gate
+  (`payload exceeds this engine's 0x....-byte limit`, greyed button; 0x05 row
+  untouched). UI state only, never `.olt`/undo.
+- Tests: `core/tests/export_limits.rs` (3; v03/v04 direct+dispatch limits,
+  fx06 spec alias, 0x05 unlimited), popup unit tests (catalog select population,
+  capacity format/palette, live gate by changing spec limit, filename tracking,
+  headless render), app oversize export no-write. Gates green: workspace cargo
+  (234 UI + core suites), `gen_player_catalog.py --check`, root 2
+  `tests/run_tests.py`; docs `UI_SPEC.md`, `EXPORT_MATRIX.md`, `DECISIONS.md` 12/26.

@@ -169,7 +169,17 @@ byte-identical.
 ## Export popup
 
 12. **One row per format** (TH3 `.bin` per target), options (tempo mode), a
-    summary of used wavetables/samples, size, and warnings.
+    summary of used wavetables/samples, size, and warnings. Catalog-backed rows
+    (variants with a ready `PLAYER_SPECS` entry) add a catalog-driven engine
+    select (only matching specs; a single spec is preselected), an editable
+    output filename defaulting to `<song>_v<variant>_<engine>.bin` (engine
+    changes update only an unedited default), a live
+    `payload / song_max` capacity indicator (yellow >90%, red at oversize), and
+    a hard Export gate that disables the button with
+    `payload exceeds this engine's 0x....-byte limit` next to it. 0x05 has no
+    catalog spec, shows no engine select and keeps its pre-catalog flow
+    (`<stem>_v05.bin`). The serializer enforces the same catalog `song_max`, so
+    the popup gate is not the only guard (decision 26).
 
 ## Editing and windowing
 
@@ -511,3 +521,18 @@ byte-identical.
     fails in that test with the first differing event index; do not retune the
     golden without a new MAME run. Full tables are in `docs/PLAYER_TIMING.md`
     §11 ("Offline renderer v03/v04 MAME cross-validation").
+
+## Catalog-driven export payload limits
+
+26. **Export payload ceilings are the catalog spec's `song_max`, enforced in the
+    serializer.** `th3::export_v03` / `export_v04` (and therefore
+    `th3::export` / `export_with_report`) refuse a serialized payload larger
+    than `spec_for_variant(variant).song_max`: `0x4000` (16384 B) for v03,
+    `0x6F00` (28416 B) for v04, and `0x4F00` (20224 B) for fx06 via
+    `th3_v06::SONG_MAX = PLAYER_FX06.song_max` and the derived `$3100..$7FFF`
+    window. Errors keep the `PlayerError::SongTooLarge` shape and name the
+    variant's own decimal/hex limit and payload window. `th3::export_payload_len`
+    is a measurement-only helper used by the export popup to show oversize
+    capacity; it never returns bytes or replaces the gate. 0x05 has no catalog
+    spec and keeps its previous unlimited/naming behavior everywhere. No
+    serializer bytes or export formats change.

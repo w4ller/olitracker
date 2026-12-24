@@ -1224,6 +1224,21 @@
       hard-codes the fx06 `RAM_END`/banked loader, so generic v03/v04 offline
       rendering remains a follow-up.
 
+- [x] Catalog-driven export limits + popup (close export loop):
+      `th3::export_v03`/`export_v04` enforce the catalog spec's `song_max`
+      (`0x4000` v03 / `0x6F00` v04; fx06 `SONG_MAX = PLAYER_FX06.song_max` with
+      spec-derived window) and return a `SongTooLarge`-style error naming the
+      variant limit/window; `th3::export_payload_len` measures oversize payloads
+      for UI only. Export popup's catalog rows gained a `PLAYER_SPECS` engine
+      select (preselected when one; none/legacy flow for 0x05), editable
+      `<stem>_vXX_<engine>.bin` filename (engine updates only unedited defaults),
+      live capacity indicator (yellow >90%, red oversize), and a hard export
+      gate (`payload exceeds this engine's 0x....-byte limit`, greyed button).
+      No serializer bytes/format change; 0x05 unchanged. Tests: core
+      `export_limits.rs` (3), popup unit tests (5), app oversize export no-write;
+      workspace cargo, catalog `--check`, root 2 `run_tests.py` green. Docs:
+      `DECISIONS.md` 12/26, `UI_SPEC.md` Export popup, `EXPORT_MATRIX.md`.
+
 ## In progress
 - [ ] Emulated 0x03/0x04 rollout (Decision 21): Phase A audit, then fixture
       pinning and UI/cross-validation wiring.

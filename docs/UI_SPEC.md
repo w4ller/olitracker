@@ -606,9 +606,28 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   exporting never edits the project); a summary of used wavetable/sample
   instruments; a **folder** row (`Change…` opens the internal file browser in
   folder mode, `reset` returns to the project folder — UI state only, never in the
-  `.olt`); and an **Export** button per row that writes `<project>_vXX.bin` in that
+  `.olt`); and an **Export** button per row that writes its filename in that
   folder with the **same atomic writer as Save**. The committed demo `.bin` files
   are never touched.
+- **Catalog-backed rows (0x03/0x04 and any future ready manifest):**
+  - **Engine select:** lists `PLAYER_SPECS` whose `variant` matches the row
+    target, populated from the generated catalog; a single spec is preselected.
+    0x05 has no spec, so its row shows no engine select and keeps the original
+    flow (`<stem>_v05.bin`).
+  - **Filename:** editable, defaulting to `<song>_v<variant>_<engine>.bin`
+    (`<stem>_v03_v03.bin` today; 0x05 keeps `<stem>_v05.bin`). Changing the
+    engine updates the default only while the user has not edited the field
+    manually.
+  - **Capacity indicator:** live payload bytes vs the selected engine's catalog
+    `song_max`, e.g. `4260 / 16384 bytes, 26% used · 12124 bytes free`; yellow
+    above 90% and red at oversize. It is shown before the user confirms export.
+  - **Hard gate:** the Export button is disabled (greyed) when the payload
+    exceeds the selected engine's `song_max`, with the short reason next to it
+    (`payload exceeds this engine's 0x4000-byte limit`). Changing the engine
+    recomputes the limit, indicator and enabled/disabled state live.
+  - **Last-line enforcement:** the serializer applies the same catalog
+    `song_max` (`0x4000` v03, `0x6F00` v04, `0x4F00` fx06); the popup gate is
+    not the only guard. 0x05 keeps its pre-catalog serializer behavior.
 - **Not copied from Furnace:** the multi-format/streaming export queue — this is
   a single TH3 export per target with a plain summary.
 

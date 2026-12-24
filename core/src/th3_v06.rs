@@ -15,6 +15,9 @@ use crate::player_catalog::PLAYER_FX06;
 use crate::song::{quantize_wavetable, Song, Target, Th3V06Assets, WAVE_LEN};
 
 /// Maximum serialized payload accepted by the pinned 0x06 player (`$3100..$7FFF`).
+///
+/// Derived from the generated catalog spec (`PLAYER_FX06.song_max`) rather than
+/// a numeric constant, so a manifest change moves this limit automatically.
 pub const SONG_MAX: usize = PLAYER_FX06.song_max;
 
 fn write16be(out: &mut Vec<u8>, v: u16) {
@@ -222,8 +225,11 @@ pub fn serialize_v06(song: &Song) -> Result<Vec<u8>, String> {
         + kit.directory.len() * 6
         + sample_data_len;
     if total > SONG_MAX {
+        let base = PLAYER_FX06.image_base + PLAYER_FX06.song_image_offset as u16;
+        let end = PLAYER_FX06.song_limit - 1;
+        let limit = PLAYER_FX06.song_limit;
         return Err(format!(
-            "serialized 0x06 song is {total} bytes; maximum is {SONG_MAX} (0x{SONG_MAX:04X}) for the 6809 player's $3100..$7FFF payload window"
+            "serialized 0x06 song is {total} bytes; maximum is {SONG_MAX} (0x{SONG_MAX:04X}) for the 6809 player's ${base:04X}..${end:04X} payload window (limit ${limit:04X})"
         ));
     }
 

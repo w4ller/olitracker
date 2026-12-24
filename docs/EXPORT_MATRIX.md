@@ -99,7 +99,11 @@ so nobody "extends" 0x03/0x04/0x05 for it.
 
 All three exporters are implemented and byte-level tested (structure size,
 committed-file snapshots, Legacy/Exact tempo-table-only diff) in
-`core/tests/export_variants.rs`. 0x04 and 0x05 still need a real-hardware /
+`core/tests/export_variants.rs`. Export payload ceilings are catalog-driven:
+the serializer refuses v03 above `0x4000`, v04 above `0x6F00` and fx06 above
+`0x4F00` (`th3_v06::SONG_MAX = PLAYER_FX06.song_max`), matching the export
+popup's live capacity indicator and hard gate. 0x05 has no catalog spec and
+keeps its pre-catalog behavior. 0x04 and 0x05 still need a real-hardware /
 DCmoto playback check (see `memory-bank/progress.md`); the DAC engine already
 synthesises all three targets, so UI preview works for any selected target.
 0x06 remains preview-only — in-memory serializer plus the opt-in emulated 6809
