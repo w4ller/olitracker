@@ -31,24 +31,30 @@ inspector already depend on that pairing. Therefore:
 - Raising/lowering the numbers in [TH3_FORMAT.md](TH3_FORMAT.md) is never
   allowed as a "cleanup".
 
-## Variant 0x06 (experimental; preview only)
+## Variant 0x06 (experimental; authored export target)
 
 `0x06` is **already claimed** by the experimental Thomson fx player
 `main_pcm_loop_fx06.asm` (exporter counterpart `thomsonBin2ch1pcmFx.cpp`, asm
 branch `th3-06-fx`). Its layout is documented as *experimental* in
-[TH3_FORMAT.md](TH3_FORMAT.md). It is neither frozen nor an export target, and
-`th3::export(Th3V06)` stays refused unchanged. The next free ID is therefore
-`0x07`.
+[TH3_FORMAT.md](TH3_FORMAT.md). It is **not frozen**. Since Decision 27 it is
+also an **experimental export target for authored songs**: `th3::export(Th3V06)`
+runs the serializer below behind the catalog payload window (`0x4F00`). Imported
+0x06 songs keep their tables verbatim and are never re-exported. The next free ID
+is therefore `0x07`.
 
 - **Raw imported bytes:** `Song::v06_raw: Option<Arc<[u8]>>` retains the exact
   imported 0x06 container bytes (set by `import_th3` for variant 0x06 only). It
   is in-memory only and is never written to `.olt`: the `[th3_v06]` tables
   round-trip, but raw bytes are available again only by re-importing the `.bin`.
-- **In-memory serializer (Decision 21):** `core::th3_v06::serialize_v06(song)`
-  packs the canonical authored assets/kit plus quantized wavetables into the
-  exact 0x06 container layout in memory. It performs no disk I/O and does not
-  enable an exporter; authored channel 2 supports wavetable and PCM sample
-  instruments through the same canonical kit as the measured engine.
+- **Serializer (Decision 21; export path since Decision 27):**
+  `core::th3_v06::serialize_v06(song)` packs the canonical authored assets/kit
+  plus quantized wavetables into the exact 0x06 container layout in memory. It
+  performs no disk I/O; the public helper wraps the unchecked core in the
+  catalog payload gate (`th3::enforce_payload_window`), and `th3::export` /
+  `th3::export_with_report` dispatch `Target::Th3V06` to it. Imported 0x06 songs
+  are refused by the serializer (their tables stay verbatim). Authored channel 2
+  supports wavetable and PCM sample instruments through the same canonical kit
+  as the measured engine.
 - **Emulated preview:** `EngineMode::Emulated` is an opt-in, per-session
   transport toggle offered whenever `PLAYER_SPECS` has a spec whose `variant`
   matches the song target (currently 0x03, 0x04 and 0x06; 0x05 has no player).
@@ -56,8 +62,8 @@ branch `th3-06-fx`). Its layout is documented as *experimental* in
   New/Open/Import and every target change; switching while playing stops
   playback. It renders the matched real 6809 player in memory for a bounded
   **10 s** buffer at host rate via `Player::render_authored` (retained raw bytes
-  when they match the spec's variant, otherwise the TH3 exporter for frozen
-  variants or `serialize_v06` for preview-only 0x06), then feeds
+  when they match the spec's variant, otherwise `th3::export` — the frozen
+  exporters for 0x03/0x04, the serializer for authored 0x06), then feeds
   `AudioShared::emulated`; nothing is cached on disk. Payload limits come from
   the selected spec and oversized payloads are refused with that spec's limit.
   The buffer is one-shot, has no live row playhead and is a full mix, so
@@ -95,16 +101,18 @@ so nobody "extends" 0x03/0x04/0x05 for it.
 | `0x03`  | implemented            | implemented               | yes (cpal; opt-in emulated 6809) |
 | `0x04`  | implemented            | implemented               | yes (cpal; opt-in emulated 6809) |
 | `0x05`  | implemented            | implemented               | yes (cpal) |
-| `0x06`  | refused (experimental) | preview-only (measured + opt-in emulated 6809) | yes (experimental; imported tables verbatim + authored canonical) |
+| `0x06`  | implemented (experimental; authored songs only) | implemented (experimental; measured + opt-in emulated 6809) | yes (experimental; imported tables verbatim + authored canonical) |
 
-All three exporters are implemented and byte-level tested (structure size,
+All four exporters are implemented and byte-level tested (structure size,
 committed-file snapshots, Legacy/Exact tempo-table-only diff) in
-`core/tests/export_variants.rs`. Export payload ceilings are catalog-driven:
+`core/tests/export_variants.rs` (0x06 additionally in
+`core/tests/th3_v06_serialize.rs`). Export payload ceilings are catalog-driven:
 the serializer refuses v03 above `0x4000`, v04 above `0x6F00` and fx06 above
 `0x4F00` (`th3_v06::SONG_MAX = PLAYER_FX06.song_max`), matching the export
 popup's live capacity indicator and hard gate. 0x05 has no catalog spec and
 keeps its pre-catalog behavior. 0x04 and 0x05 still need a real-hardware /
 DCmoto playback check (see `memory-bank/progress.md`); the DAC engine already
-synthesises all three targets, so UI preview works for any selected target.
-0x06 remains preview-only — in-memory serializer plus the opt-in emulated 6809
-player — and `th3::export(Th3V06)` stays refused.
+synthesises all four targets, so UI preview works for any selected target.
+0x06 is an **experimental** export target (Decision 27): authored songs export
+through `th3_v06::serialize_v06`, while imported 0x06 songs keep their tables
+verbatim and are never re-exported.

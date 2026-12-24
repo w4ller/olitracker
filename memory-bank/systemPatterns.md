@@ -29,8 +29,8 @@
 | `mc6809_player` | Runs a pinned 0x06 player image in `mc6809`: boots the payload, captures DAC writes with cycle timestamps, resamples to host rate (`render_song` / `render_authored`). |
 | `player_catalog` | Manifest-driven compile-time catalog of pinned player blobs (`tools/players/*.json` -> `tools/gen_player_catalog.py --check` in CI). `Mc6809PlayerSpec`/`PLAYER_FX06` embed the fx06 fixture (`$2100` code, `$3100..$7FFF` payload, `SONG_MAX = 0x4F00`); generated `PLAYER_FX06_*` consts carry SHA/provenance/boot-stop/channel/effect/PCM/banking metadata. |
 | `metronome` | Ideal row clock on the 1 MHz CPU-cycle timebase (fractional accumulator, host-rate independent). Musical clock, decoupled from the frozen `samples_per_row`. |
-| `th3`    | TH3 exporter. 0x03 implemented (scan -> tempo table -> patterns+RLE -> header/sections). 0x04/0x05 TODO. |
-| `th3_v06` | In-memory TH3 0x06 serializer (`serialize_v06`) for authored songs (Decision 21); no disk I/O, no exporter. |
+| `th3`    | TH3 exporter for authored songs: frozen 0x03 / 0x04 / 0x05 exporters plus the `Target::Th3V06` dispatch (Decision 27); every catalog variant is gated by `enforce_payload_window` (`spec_for_variant(..).song_max`), 0x05 stays unlimited; imported 0x06 is refused (`Song::th3_v06` verbatim). |
+| `th3_v06` | TH3 0x06 serializer for authored songs (Decisions 21 / 27); no disk I/O; `serialize_v06` = unchecked core + catalog payload gate, `SONG_MAX = PLAYER_FX06.song_max = 0x4F00`; refuses imported (verbatim) 0x06 tables. |
 | `wav`    | Minimal 16-bit mono WAV writer for headless tests. |
 
 ## Encoding patterns worth knowing

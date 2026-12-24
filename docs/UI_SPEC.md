@@ -204,8 +204,8 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
     mode synchronously renders the matched real 6809 player for a bounded
     **10 s** at the host rate into an in-memory buffer via
     `Player::render_authored` (retained raw bytes when they carry the spec's
-    variant, otherwise in-memory serialization: the TH3 exporter for the
-    frozen variants and `serialize_v06` for preview-only 0x06) and feeds it to
+    variant, otherwise `th3::export`: the frozen exporters for 0x03/0x04 and
+    the 0x06 serializer for authored 0x06) and feeds it to
     the same cpal callback as the measured engine; no WAV cache is written to
     disk. Payload limits (`song_max`/`song_limit`) come from the selected spec
     and oversized payloads are refused with that limit. The measured Engine
@@ -589,7 +589,11 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   missing keep the clamped wavetable fallback. `loop_start` is carried in the
   kit directory, but PCM loop playback remains unimplemented (one-shot like
   imported kits); kit editing is a future milestone, out of scope here.
-  Exporting 0x06 remains refused (preview-only).
+  Authored 0x06 songs are an **experimental export target** (Decision 27): the
+  export popup's 0x06 row runs `serialize_v06` behind the catalog payload
+  window (`0x4F00`). Imported 0x06 tables stay verbatim and are never
+  re-exported; the row shows that serializer error like any other exporter
+  error.
 
 ## Export popup
 
@@ -601,23 +605,24 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   advisory counts, never errors; samples whose resolved length exceeds
   `MAX_SAMPLE_LEN` get one warning line per target row (same message as the
   sample and instrument editors).
-- **Actions:** one row per TH3 target (0x03/0x04/0x05) showing exported size and
-  the warnings; a tempo-mode selector (Legacy/Exact, applied to a **clone** so
-  exporting never edits the project); a summary of used wavetable/sample
-  instruments; a **folder** row (`Change…` opens the internal file browser in
-  folder mode, `reset` returns to the project folder — UI state only, never in the
-  `.olt`); and an **Export** button per row that writes its filename in that
-  folder with the **same atomic writer as Save**. The committed demo `.bin` files
-  are never touched.
-- **Catalog-backed rows (0x03/0x04 and any future ready manifest):**
+- **Actions:** one row per TH3 target (0x03/0x04/0x05/0x06; the 0x06 row is
+  headed `0x06 (experimental)`) showing exported size and the warnings; a
+  tempo-mode selector (Legacy/Exact, applied to a **clone** so exporting never
+  edits the project); a summary of used wavetable/sample instruments; a
+  **folder** row (`Change…` opens the internal file browser in folder mode,
+  `reset` returns to the project folder — UI state only, never in the `.olt`);
+  and an **Export** button per row that writes its filename in that folder with
+  the **same atomic writer as Save**. The committed demo `.bin` files are never
+  touched.
+- **Catalog-backed rows (0x03/0x04/0x06 and any future ready manifest):**
   - **Engine select:** lists `PLAYER_SPECS` whose `variant` matches the row
-    target, populated from the generated catalog; a single spec is preselected.
-    0x05 has no spec, so its row shows no engine select and keeps the original
-    flow (`<stem>_v05.bin`).
+    target, populated from the generated catalog; a single spec is preselected
+    (`v03`, `v04`, `fx06`). 0x05 has no spec, so its row shows no engine select
+    and keeps the original flow (`<stem>_v05.bin`).
   - **Filename:** editable, defaulting to `<song>_v<variant>_<engine>.bin`
-    (`<stem>_v03_v03.bin` today; 0x05 keeps `<stem>_v05.bin`). Changing the
-    engine updates the default only while the user has not edited the field
-    manually.
+    (`<stem>_v03_v03.bin` today, `<stem>_v06_fx06.bin` for 0x06; 0x05 keeps
+    `<stem>_v05.bin`). Changing the engine updates the default only while the
+    user has not edited the field manually.
   - **Capacity indicator:** live payload bytes vs the selected engine's catalog
     `song_max`, e.g. `4260 / 16384 bytes, 26% used · 12124 bytes free`; yellow
     above 90% and red at oversize. It is shown before the user confirms export.
@@ -633,9 +638,9 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
 
 ## TH3 `.bin` import
 
-- **Purpose:** read a released TH3 binary (0x03/0x04/0x05) back into a project —
-  the inverse of the export popup, for inspecting, patching or re-mixing a tune
-  that only exists as `.bin`.
+- **Purpose:** read a released TH3 binary (0x03/0x04/0x05/0x06) back into a
+  project — the inverse of the export popup, for inspecting, patching or
+  re-mixing a tune that only exists as `.bin`.
 - **Where:** File → **Import `.bin`…** opens the internal file browser filtered to
   `.bin`, then a **report window** (below).
 - **Data read/written:** the bytes are decoded by the std-only, **read-only**
@@ -683,7 +688,12 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   to the canonical rows (info)…" (blue, `RoundTrip::Normalized`), or names the
   first differing offset *outside* the volume table, the section it belongs to
   and both values (amber, `RoundTrip::Diff`). For a file the exporter itself
-  produced, only an `Exact`-mode tempo table is allowed to differ.
+  produced, only an `Exact`-mode tempo table is allowed to differ. A 0x06 file
+  keeps its tables verbatim and is never re-exported, so its verdict is
+  `RoundTrip::Unreproducible` ("re-export not verified: imported 0x06 tables
+  are kept verbatim and cannot be re-exported"), shown in the report window as
+  "Not re-exported: imported 0x06 tables are kept verbatim, so there is no
+  re-export check." (blue, like the info line).
 - **Report window:** a monospace block with the counts read from the header
   (`import_th3::ImportReport::text`), the `info(s)` lines for what the file itself
   cannot be more specific about (above), plus one line per lossy mapping: a frequency

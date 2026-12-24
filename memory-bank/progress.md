@@ -1118,6 +1118,81 @@
     `TH3_FORMAT.md` 0x06 note, `UI_SPEC.md` audition-vs-play note,
     `EXPORT_MATRIX.md`, `PLAYER_TIMING.md`, `activeContext.md`.
 
+- [x] **Authored 0x06 export target (Decision 27)** — `th3::export(Th3V06)` no
+      longer refuses: authored 0x06 songs are an **experimental export target**
+      behind the catalog payload window; imported 0x06 tables stay verbatim and
+      are never re-exported.
+  - **Dispatch:** `th3::export` / `export_with_report` route `Target::Th3V06`
+    to `th3_v06::serialize_v06_unchecked` + the shared
+    `enforce_payload_window` (`PLAYER_FX06.song_max = 0x4F00`, `$3100..$7FFF`,
+    `limit $8000`), so the error keeps the catalog shape
+    (`TH3 0x06 song payload is N bytes; maximum is 20224 (0x4F00)
+    ($3100..$7FFF, limit $8000)`) instead of the old bespoke text.
+    `enforce_payload_window` is `pub(crate)`; public `serialize_v06` wraps the
+    unchecked core in the same gate so direct and dispatched calls return the
+    identical error; `export_payload_len` stays ungated (measurement only).
+  - **Imported 0x06:** `Song::th3_v06` / `v06_raw` untouched; the serializer
+    refuses them and `RoundTrip::Unreproducible` / the UI report label were
+    reworded ("imported 0x06 tables are kept verbatim and cannot be
+    re-exported" / "Not re-exported: imported 0x06 tables are kept verbatim, so
+    there is no re-export check."). Emulated preview unchanged (goes through
+    `th3::export`); `mc6809_player::serialize_song_payload` doc updated.
+  - **UI:** export popup `TARGETS` = 0x03/0x04/0x05/**0x06**, new
+    `target_heading` renders `0x06 (experimental)` (same wording as the
+    transport picker), 0x06 is a catalog row (engine `fx06`, default
+    `<stem>_v06_fx06.bin`, live capacity indicator, hard gate at `0x4F00`);
+    0x05 keeps its legacy row. New app test
+    `export_writes_authored_v06_fx06_bin_without_touching_project`.
+  - **No drift:** 0x06 layout still experimental/not frozen; 0x03/0x04/0x05
+    bytes, committed `.bin` fixtures and `.olt` untouched; `gen_v06_fixture.rs`
+    stays independent of the serializer; `tools/players/fx06.json` already
+    described the `0x4F00` window (no catalog change,
+    `gen_player_catalog.py --check` OK).
+  - **Tests:** `core/tests/export_limits.rs` loops over v03/v04/**v06**
+    (dispatch, `export_payload_len`, direct `serialize_v06` error equality);
+    `fx06_engine::imported_v06_tables_are_not_reexported` replaces
+    `export_refuses_v06`; `import_th3`, `th3_v06_serialize` and
+    `songs_conformance` keep pinning "imported tables never re-export". Core
+    272 passed / 0 failed / 1 ignored (`songs_conformance` now 3/3); UI 236
+    passed / 0 failed / 1 ignored; build --all-targets warning-free;
+    `git diff --check` clean.
+  - **Docs:** `DECISIONS.md` 27 (+ errata on 18 and 21), `EXPORT_MATRIX.md`,
+    `TH3_FORMAT.md` 0x06 status block, `UI_SPEC.md` (preview, export popup,
+    import report), `PLAYER_TIMING.md`, `activeContext.md`,
+    `systemPatterns.md`.
+
+- [x] **Authored 0x06 effect memory (supersedes decision 23's "fx dies on the
+      next empty row")** — authored path only; imported `Song::th3_v06` bytes
+      stay verbatim (and, since Decision 27, are never re-exported).
+  - **Rule (Furnace `thomsonBin2ch1pcmFx.cpp`, "Effect memory (Furnace-compatible
+    'continued slides/arps')"):** per-pattern `(fxType, fxParam)` memory; an
+    explicit effect cell overwrites it (all-zero arp `0000` clears it), `0x0D`
+    leaves it untouched, an empty effect cell keeps it and the remembered pair is
+    written into every record / re-applied by `repeat` hold runs. While the
+    channel has no real note (before the first note or after a pause) the memory
+    stays pending and the emitted pair is `(0, 0)`. Memory is per pattern
+    (patterns are shared by orders; the player decodes statelessly) and ch2
+    wavetable records use the same rule (this player applies fx on ch2 wavetable
+    records) although Furnace leaves ch2 per-row.
+  - **Core (`core/src/engine.rs::synthesize_v06_patterns`):** new `fx_mem`
+    per pattern, `row_active` gate (`Some(n) => n < NOTE_PAUSE`,
+    `None => note_active`), `EFFECT_BREAK` excluded from the overwrite; the old
+    `prev_has_fx` fold guard is gone — empty rows fold into `repeat`
+    unconditionally since the held record already carries the running pair.
+    `FX_NONE` import dropped. The 6809 player keeps no memory
+    (`oliv3_NextRow` overwrites `oliv3_fxType0/1/2w` and rewrites `(0,0)` to
+    `FX_NONE`; `main_pcm_loop_fx06.asm` L107-110, L445-446, L1549-1558,
+    L1657-1664, L1738-1749), so persistence has to be in the bytes.
+  - **Tests:** `core/tests/fx06_authored.rs` grew to 16: carried arp/slide across
+    rows + retrigger, clear/break/pending rules, ch2 wavetable persistence,
+    audible slide persistence in preview (row-edge counts drop by >20% over 4
+    rows, flat control holds). `fx06_engine` (imported assets), `fx06_duration`,
+    `fx06_ticks`, `fx06_row_timing`, `fx06_golden`, `th3_v06_serialize`
+    unchanged and green (`test_v06_synth.bin` is built from assets directly and
+    is unaffected).
+  - **Docs:** `DECISIONS.md` 23 rewritten, `TH3_FORMAT.md` RLE + "Record
+    effects" authored-memory note, `activeContext.md`.
+
 - [x] **0x06 offline renderer v1** — closed in four commits (`5d8a730`,
       `ee53915`, `f8afd22`, `42a4222`); rendering is 100x-class (offline). At
       v1 there was no interleaved emulation or real-time preview; the opt-in

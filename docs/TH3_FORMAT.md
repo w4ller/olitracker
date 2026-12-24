@@ -39,6 +39,9 @@ and are checked by both `tests/run_tests.py` and `core/tests/volume_only.rs`.
   not logical rows.
 - Before compression, each pattern is truncated to the max `playLength`
   required by the orders that reference it (see "Pattern break").
+- Empty rows fold into the previous record's `repeat` (the held record already
+  carries the running note/instrument/volume **and effect pair**, see "Record
+  effects" below).
 
 ## Order table
 
@@ -210,10 +213,10 @@ channel. No volume table (the player has no volume handling).
 
 ## Variant 0x06 — 2 wavetable channels + 1 PCM/wavetable channel, per-channel FX (*experimental*)
 
-> **Status: experimental, preview-only (no exporter).** Player:
-> `main_pcm_loop_fx06.asm` (asm branch `th3-06-fx`); exporter counterpart
-> `thomsonBin2ch1pcmFx.cpp` on the same branch. olitracker implements a
-> **read-only importer and preview**: `Target::Th3V06`, a `VariantProfile` in
+> **Status: experimental (authored 0x06 is an export target since Decision 27).**
+> Player: `main_pcm_loop_fx06.asm` (asm branch `th3-06-fx`); exporter
+> counterpart `thomsonBin2ch1pcmFx.cpp` on the same branch. olitracker implements
+> a **read-only importer and preview**: `Target::Th3V06`, a `VariantProfile` in
 > `core::variant`, the tick simulator in `core::fx`, and the file's raw tables
 > in `Song::th3_v06` (frequency table, PCM increments, volume rows, 6-byte RLE
 > records, play lengths and tempo events, all preserved verbatim). A
@@ -225,13 +228,14 @@ channel. No volume table (the player has no volume handling).
 > synthesized at `Engine::new` using the same resolved bytes/5000 Hz rate as the
 > 0x04 exporter, with a byte-addressed contiguous `(offset, length, loopStart)`
 > directory (no alignment padding; `loopStart` carried, playback currently
-> one-shot like imported kits). An **in-memory serializer** for authored songs
+> one-shot like imported kits). A **serializer** for authored songs
 > (`core::th3_v06::serialize_v06`, Decision 21) packs the same canonical
-> assets/kit into the exact layout below as the preview/serialization path; it
-> writes nothing to disk and does not enable `th3::export(Th3V06)`, which stays
-> deliberately refused, so 0x03/0x04/0x05 remain the only export targets. The
-> layout below is the ground truth for the importer, serializer and preview
-> engine.
+> assets/kit into the exact layout below; since Decision 27 it is the path behind
+> `th3::export(Th3V06)`, gated by the catalog payload window (`$3100..$7FFF`,
+> `0x4F00` bytes), so authored 0x06 songs are an **experimental export target**.
+> Imported 0x06 songs keep their tables verbatim and the serializer refuses them
+> (never re-exported). The layout below is the ground truth for the importer,
+> serializer and preview engine.
 >
 > Everything below is transcribed from the player's own decode code. Where the
 > player only *reads* a table the format does not constrain (frequency values,
@@ -354,6 +358,25 @@ runs from `$3100` to `$7FFF` at most (`$4F00` bytes): the `$6000..$7FFF` tail
 lives in the lower half of banked-window page 0 (the startup page the player
 restores after every fine-table page-6 switch) and never overlaps the
 `$8000..$97FF` table.
+
+**Authored effect memory (serpentine `fxType`/`fxParam`, olitracker only):**
+the player keeps no effect memory of its own — `oliv3_NextRow` loads each
+record's pair into `oliv3_fxType0/1/2w` and rewrites `(0x00, 0x00)` to
+`FX_NONE` (`0x03`) — so a repeated effect must be written into every record.
+Authored 0x06 synthesis (`engine::synthesize_v06_patterns`) mirrors the Furnace
+exporter's "Effect memory (Furnace-compatible 'continued slides/arps')"
+(`thomsonBin2ch1pcmFx.cpp`): per pattern, an explicit effect cell overwrites a
+remembered `(fxType, fxParam)` (an all-zero arpeggio `0000` clears it), the
+`0x0D` break leaves it untouched, an empty effect cell keeps it, and the
+remembered pair is emitted on every record and re-applied by `repeat` hold runs.
+While the channel has no real note (before the pattern's first note or after a
+pause note) the memory stays pending and the emitted pair is `(0x00, 0x00)`.
+The memory is per pattern (patterns are shared by orders, the player decodes
+statelessly) and channel 2 wavetable records follow the same rule even though
+Furnace leaves ch2 per-row, because this player applies the fx bytes on those
+records. Empty rows fold into the previous record's `repeat` unconditionally
+(that record already carries the running pair). Imported files are not affected:
+their raw records are replayed verbatim. See `docs/DECISIONS.md` 23.
 
 ### Timing
 

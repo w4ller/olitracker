@@ -51,6 +51,10 @@ Deviations from the original brief, for the record:
   up**. Nothing about 0x06 is frozen; it has no importer, exporter or
   `VariantProfile` in this crate (`variant::for_variant(0x06)` is `None`, and
   `core/tests/variant_profile.rs` asserts that).
+- *Update (kept for history):* 0x06 has since gained an importer, a
+  `VariantProfile`, the serializer and — since Decision 27 — an **experimental
+  authored export target**. The ID allocation (0x06 = Thomson fx, CoCo = 0x07+)
+  and "not frozen" still hold.
 
 ## Current state
 
@@ -1273,14 +1277,34 @@ byte for byte; `git am` also works once the user's work-in-progress is committed
   still copy their own raw `Th3V06Assets` verbatim into `Song::th3_v06` and play
   from them; a hand-authored 0x06 song (`th3_v06 = None`) synthesizes canonical
   assets instead. `Engine::new` prefers `song.th3_v06` whenever present.
+  *Superseded for export by Decision 27:* authored 0x06 now exports through the
+  serializer behind the catalog payload window; imported tables stay verbatim
+  and are never re-exported.
 - **Canonical authored assets (`engine::authored_v06_assets`):** freq
   `generate_freq_table(REF_NOTE=36, REF_V04=0x06BD)` (note 96 = 0); PCM
   increments `freq::pcm_increment` for 0..=95 and 0 at 96; `VOLUME_TABLE` as
   16x22 volume rows; raw records from each pattern's running note/ins/vol/fx
   state (channel 2: sample instrument -> kit index with bit 7 clear, wavetable
   -> `WAVETABLE_MARKER | index`; note sentinels `0xFE`/`0x60`/`0xFF`; empty
-  rows fold into the previous record's `repeat` when no per-tick FX is active);
+  rows fold into the previous record's `repeat` unconditionally — the held
+  record already carries the running note/ins/vol **and effect pair**);
   play lengths via `effective_order_length`; tempo via `build_tempo_events`.
+- **Authored effect memory (supersedes the "fx dies on the next empty row"
+  reading of decision 23):** `synthesize_v06_patterns` keeps a per-pattern
+  `(fxType, fxParam)` memory following the Furnace exporter's "Effect memory
+  (Furnace-compatible 'continued slides/arps')"
+  (`thomsonBin2ch1pcmFx.cpp`): an explicit effect cell overwrites it (all-zero
+  arp `0000` clears it), `0x0D` leaves it untouched, an empty effect cell keeps
+  it, and the pair is emitted on every record / re-applied by `repeat` hold runs.
+  While the channel has no real note (before the first note, or after a pause)
+  the memory is pending and the emitted pair is `(0,0)`. The memory is per
+  pattern (patterns are shared by orders; the player decodes statelessly) and
+  ch2 wavetable records use the same rule (the player applies fx on ch2
+  wavetable records) although Furnace leaves ch2 per-row. The 6809 player has no
+  memory: `oliv3_NextRow` overwrites `oliv3_fxType0/1/2w` per record and rewrites
+  `(0,0)` to `FX_NONE` (`main_pcm_loop_fx06.asm` L107-110, L445-446, L1549-1558,
+  L1657-1664, L1738-1749). Imported 0x06 stays byte-verbatim. Docs:
+  `DECISIONS.md` 23, `TH3_FORMAT.md` "Record effects".
 - **Timing:** `Timing::for_target/try_for_target(Th3V06)` now exist and mirror
   0x04 (`c_loop=200`, `overhead=427`, `tempo_comp=1`, floor, tick 200,
   row_overhead 390.5 / worst 653). Reason: matches the canonical nominal value
@@ -1307,17 +1331,21 @@ byte for byte; `git am` also works once the user's work-in-progress is committed
   fallback; target label "TH3 0x06 (experimental fx)" + boundary hover;
   playback refusal removed; `Engine::unavailable()` kept as transitional
   compatibility shim returning `None` (remove when frozen import tests reopen).
-- **Tests:** `core/tests/fx06_authored.rs` (12: includes kit quantization /
+- **Tests:** `core/tests/fx06_authored.rs` (16: includes kit quantization /
   directory, record ins bytes, authored-vs-imported sample render equality,
   old wavetable-marker difference, mixed sample+wavetable, missing-sample
-  fallback, `.olt` sample round-trip), updated `core/tests/fx06_engine.rs`; UI
+  fallback, `.olt` sample round-trip, and the four effect-memory tests: carried
+  arp/slide across rows + retrigger, clear/break/pending rules, ch2 wavetable
+  persistence, audible slide persistence in preview), updated
+  `core/tests/fx06_engine.rs`; UI
   precedence test. Gates:
   core green except the two pre-existing external `songs_conformance` failures;
   UI 221/1 ignored; build --all-targets warning-free; gen_profiles --check OK
   (comment-only measured.rs); calibrate exit 0; git diff --check clean.
 - **Docs:** `DECISIONS.md` 18 (Rider A rationale + kit synthesis superseding
   Rider B), `TH3_FORMAT.md`, `PLAYER_TIMING.md`, `EXPORT_MATRIX.md`,
-  `UI_SPEC.md`. Export refusal (`th3.rs:45`) left in place and reworded.
+  `UI_SPEC.md`. Export refusal (`th3.rs:45`) left in place and reworded — that
+  refusal is now the imported-tables guard (Decision 27).
 
 ## Offline 0x06 renderer v1 (done)
 
@@ -1361,7 +1389,9 @@ audit.
   so the serializer and `Engine::new` use one synthesis path. Engine playback
   behaviour, player spec, `V06Playback`, importer and fixtures are unchanged;
   `th3::export(Th3V06)` is still refused and the serializer writes nothing to
-  disk.
+  disk. *Superseded by Decision 27:* `th3::export(Th3V06)` now dispatches to
+  `serialize_v06` behind the catalog payload gate (writes still nothing to
+  disk); imported 0x06 tables stay refused.
 - Payload ceiling raised to `$4F00` (`$3100..$7FFF`): `RAM_END = fx::FINE_BASE`
   (`$8000`), `song_max = $8000 - $3100`, and the emulator loader routes the
   `$6000..$7FFF` tail through banked-window page 0's physical backing store.
@@ -1468,3 +1498,40 @@ audit.
   headless render), app oversize export no-write. Gates green: workspace cargo
   (234 UI + core suites), `gen_player_catalog.py --check`, root 2
   `tests/run_tests.py`; docs `UI_SPEC.md`, `EXPORT_MATRIX.md`, `DECISIONS.md` 12/26.
+
+## Authored 0x06 export target + export popup row (done)
+
+- **Dispatch (Decision 27):** `th3::export` / `export_with_report` dispatch
+  `Target::Th3V06` to `th3_v06::serialize_v06_unchecked` plus the shared
+  `enforce_payload_window` (`PLAYER_FX06.song_max = 0x4F00`, `$3100..$7FFF`,
+  `limit $8000`), so the oversize error has the same catalog shape as v03/v04
+  (`TH3 0x06 song payload is N bytes; maximum is 20224 (0x4F00) ($3100..$7FFF,
+  limit $8000)`). `enforce_payload_window` is `pub(crate)`; `serialize_v06`
+  (public) wraps the unchecked core in that gate so direct and dispatched calls
+  return the identical error; `export_payload_len` stays ungated (measurement
+  only).
+- **Imported 0x06 untouched:** `Song::th3_v06` / `v06_raw` stay verbatim and
+  the serializer refuses them; the `RoundTrip::Unreproducible` reason and the
+  UI report label were reworded ("imported 0x06 tables are kept verbatim and
+  cannot be re-exported" / "Not re-exported: imported 0x06 tables are kept
+  verbatim, so there is no re-export check."). The emulated preview path is
+  unchanged (it goes through `th3::export`; `mc6809_player::
+  serialize_song_payload` doc updated).
+- **UI export popup:** `TARGETS` = 0x03, 0x04, 0x05, **0x06**; new
+  `target_heading` renders `0x06 (experimental)`; 0x06 is a catalog row
+  (engine `fx06`, default `<stem>_v06_fx06.bin`, live capacity, hard gate at
+  `0x4F00`); 0x05 keeps its legacy row. New app test
+  `export_writes_authored_v06_fx06_bin_without_touching_project`.
+- **No format/fixture drift:** the 0x06 layout stays experimental (not frozen);
+  0x03/0x04/0x05 bytes, committed `.bin` fixtures and `.olt` are untouched;
+  `gen_v06_fixture.rs` stays independent of the serializer;
+  `tools/players/fx06.json` already described the `0x4F00` window.
+- **Gates:** `cargo test -p olitracker-core --locked` 272 passed / 0 failed /
+  1 ignored (`songs_conformance` 3/3 — the external cleanup landed); UI 236
+  passed / 0 failed / 1 ignored; `cargo build --workspace --all-targets
+  --locked` warning-free; `gen_player_catalog.py --check` OK;
+  `git diff --check` clean.
+- **Docs:** `DECISIONS.md` 27 (+ errata on 18 and 21), `EXPORT_MATRIX.md`,
+  `TH3_FORMAT.md` 0x06 status block, `UI_SPEC.md` (preview, export popup,
+  import report), `PLAYER_TIMING.md`, `memory-bank/systemPatterns.md`,
+  `progress.md`.

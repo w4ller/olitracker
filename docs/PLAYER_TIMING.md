@@ -282,8 +282,9 @@ walks all **216** paths:
 So under the datasheet timing table the residual spread is **311..314** (<=3
 cycles), not the `min = max = 311` the padding was tuned for: the hand padding
 priced a few prefixed/indexed forms slightly cheaper. This is informational -
-fx06 has no exporter (0x04 exports use `main_pcm_loop.lst`); it is a
-preview-only target - and it also serves as the walker's regression fixture
+fx06 has no shipped cycle listing of its own (0x04 exports use
+`main_pcm_loop.lst`; authored 0x06 exports go through the Rust serializer,
+Decision 27) - and it also serves as the walker's regression fixture
 (cf. the asm checkout's own `tools/check_cycles_fx06.js`).
 
 For the Rust preview the two loops measure **200 cycles** each
@@ -334,11 +335,12 @@ from the listing has a residual per path. This is exactly where the exporter and
 the preview currently disagree, which is why the row clock must be *measured* on
 the real player rather than added up.
 
-### What the 0x06 exporter assumes today
+### What the Furnace 0x06 exporter assumes today
 
-`thomson/thomsonBin2ch1pcmFx.cpp` in the Furnace tree (read-only here; olitracker
-itself has no 0x06 exporter - `Target::Th3V06` is preview-only) uses a
-**two-point measured** model, not the analytic sum:
+`thomson/thomsonBin2ch1pcmFx.cpp` in the Furnace tree (read-only here;
+olitracker's authored 0x06 export uses its own Rust serializer
+`th3_v06::serialize_v06`, not this C++ model) uses a **two-point measured**
+model, not the analytic sum:
 
 ```
 rowCycles = F_MEAS + C_SAMP_MEAS * n     F_MEAS = 2487.3, C_SAMP_MEAS = 207.30

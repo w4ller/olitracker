@@ -66,10 +66,11 @@ VARIANTS = [
          pcm="oliv3_MainLoop", wave="oliv3_MainLoopWave"),
     dict(vid="0x05", target="Th3V05", lst="main_simple.lst",
          pcm="oliv3_MainLoop", wave="oliv3_MainLoop"),
-    # 0x06 has no exporter (preview-only). Its two MainLoops measure 200 cycles,
-    # but oliv3_NextRow has too many paths for cycle6809.py's step budget; the
-    # measured NextRow fields here stay at 0.0 (the 0x06 row model lives in
-    # engine.rs). The exporter-facing Timing mirrors 0x04 for authored songs.
+    # 0x06 exports only through the Rust serializer (Decision 27; experimental).
+    # Its two MainLoops measure 200 cycles, but oliv3_NextRow has too many paths
+    # for cycle6809.py's step budget; the measured NextRow fields here stay at
+    # 0.0 (the 0x06 row model lives in engine.rs). The serializer-facing Timing
+    # mirrors 0x04 for authored songs.
     dict(vid="0x06", target="Th3V06", lst="main_pcm_loop_fx06.lst",
          pcm="oliv3_MainLoop", wave="oliv3_MainLoopWave", nextrow=False),
 ]

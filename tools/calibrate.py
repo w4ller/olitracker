@@ -50,13 +50,14 @@ VARIANTS = {
 # Expected Legacy (frozen) samples_per_row at 120 BPM (from engine.rs tests).
 ANCHORS_120 = {0x03: 775, 0x04: 622, 0x05: 938}
 
-# 0x06 is deliberately absent from VARIANTS/ANCHORS_120: it has no exporter and
-# an imported file carries its own row length in the tempo table. Authored 0x06
-# mirrors the 0x04 Legacy formula in engine.rs, but there is no exported bin to
-# calibrate against. Report it as such.
+# 0x06 is deliberately absent from VARIANTS/ANCHORS_120: it has no external
+# reference export to calibrate against (authored 0x06 exports through the Rust
+# serializer, Decision 27) and an imported file carries its own row length in
+# the tempo table. Authored 0x06 mirrors the 0x04 Legacy formula in engine.rs,
+# but there is no exported bin to calibrate against. Report it as such.
 UNCALIBRATED = {
     0x06: "0x06  main_pcm_loop_fx06.asm 2ch+PCM/wavetable, 6 ticks/row "
-          "(preview-only; imported tempo table, authored mirrors 0x04)",
+          "(experimental export; imported tempo table, authored mirrors 0x04)",
 }
 
 DEFAULT_BPMS = [60, 90, 100, 120, 140, 150, 180, 240]
