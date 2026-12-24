@@ -949,8 +949,8 @@ impl Default for OliTrackerApp {
     }
 }
 
-/// Measured DAC tick clock of a song's target. 0x06 has no exporter, but its
-/// two loops still measure 200 cycles (used by the authored 0x06 preview).
+/// Measured DAC tick clock of a song's target. 0x06's two loops still measure
+/// 200 cycles (used by the authored 0x06 preview and its experimental export).
 pub fn measured_tick_cycles(song: &Song, wave: bool) -> f64 {
     let c = olitracker_core::variant::VariantCycles::for_target(song.target);
     if wave {
@@ -1331,9 +1331,9 @@ impl OliTrackerApp {
                 n => format!("volume table normalized, {n} warning(s) (see the report)"),
             }
         } else if matches!(round_trip, import_th3::RoundTrip::Unreproducible(_)) {
-            // 0x06 has no exporter: an imported file's tables are kept verbatim
-            // (an authored song synthesizes canonical assets), and the report
-            // says exactly that.
+            // Imported 0x06 tables are kept verbatim and are never re-exported
+            // (only authored 0x06 songs export; Decision 27). The report says
+            // exactly that.
             round_trip.describe()
         } else {
             "re-export differs (see the report)".to_owned()
@@ -4936,6 +4936,34 @@ mod tests {
     }
 
     #[test]
+    fn export_writes_authored_v06_fx06_bin_without_touching_project() {
+        let mut app = blank();
+        let dir = std::env::temp_dir();
+        let stem = format!("olitracker_export_v06_test_{}", std::process::id());
+        let proj = dir.join(format!("{stem}.olt"));
+        app.path = Some(proj);
+        let target_before = app.song.target;
+
+        let len = app
+            .export_target_to_file(Target::Th3V06)
+            .expect("authored 0x06 songs export through the popup path");
+        let bin_path = dir.join(format!("{stem}_v06_fx06.bin"));
+        assert_eq!(app.export_path(Target::Th3V06), bin_path);
+        let bytes = std::fs::read(&bin_path).expect("read the exported 0x06 bin");
+        assert_eq!(bytes.len(), len);
+        assert_eq!(bytes[3], 0x06, "the header variant byte is 0x06");
+
+        // Bytes equal the exporter run on a v06 clone; the project is untouched.
+        let mut clone = app.song.clone();
+        clone.target = Target::Th3V06;
+        clone.tempo_mode = app.export_tempo_mode;
+        assert_eq!(bytes, th3::export(&clone).unwrap());
+        assert_eq!(app.song.target, target_before);
+
+        let _ = std::fs::remove_file(&bin_path);
+    }
+
+    #[test]
     fn request_effect_columns_confirms_only_when_data_would_be_lost() {
         use olitracker_core::song::Effect;
         let mut app = blank();
@@ -6050,6 +6078,11 @@ mod tests {
             "catalog exports default to song + variant + engine next to the project"
         );
         assert_eq!(
+            app.export_path(Target::Th3V06),
+            PathBuf::from("/home/me/songs/song_v06_fx06.bin"),
+            "0x06 is a catalog row (experimental) with the fx06 engine name"
+        );
+        assert_eq!(
             app.export_path(Target::Th3V05),
             PathBuf::from("/home/me/songs/song_v05.bin"),
             "0x05 has no catalog engine and keeps its old filename"
@@ -6062,6 +6095,11 @@ mod tests {
             app.export_path(Target::Th3V03),
             dir.join("song_v03_v03.bin"),
             "only the directory changes, the file name is unchanged"
+        );
+        assert_eq!(
+            app.export_path(Target::Th3V06),
+            dir.join("song_v06_fx06.bin"),
+            "0x06 filename is unchanged"
         );
         assert_eq!(
             app.export_path(Target::Th3V05),
@@ -6663,8 +6701,8 @@ mod tests {
     }
 
     #[test]
-    fn oversized_v03_v04_payload_is_refused_with_catalog_spec_limit() {
-        for target in [Target::Th3V03, Target::Th3V04] {
+    fn oversized_v03_v04_v06_payload_is_refused_with_catalog_spec_limit() {
+        for target in [Target::Th3V03, Target::Th3V04, Target::Th3V06] {
             let spec = {
                 let mut probe = blank();
                 probe.song.target = target;
@@ -6732,7 +6770,11 @@ mod tests {
 
     #[test]
     fn oversized_export_writes_nothing_and_reports_the_variant_limit() {
-        for (target, tag) in [(Target::Th3V03, "v03"), (Target::Th3V04, "v04")] {
+        for (target, tag) in [
+            (Target::Th3V03, "v03"),
+            (Target::Th3V04, "v04"),
+            (Target::Th3V06, "v06"),
+        ] {
             let spec = spec_for_variant(target.variant_id()).expect("catalog spec");
             let dir = temp_dir(&format!("oversize_export_{tag}"));
             let mut app = blank();

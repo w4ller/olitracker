@@ -1866,8 +1866,9 @@ fn check_references(raw: &Raw, dec: &Decode, warnings: &mut Vec<String>) {
 /// Import a TH3 0x06 file. The file's frequency table, PCM increments, volume
 /// rows, raw pattern records and tempo events are preserved verbatim in
 /// [`Song::th3_v06`]; the editor-facing [`Song`] is a best-effort expansion of
-/// the same data. There is no exporter, so the round-trip verdict is
-/// [`RoundTrip::Unreproducible`].
+/// the same data. Imported 0x06 songs are never re-exported (their tables are
+/// kept verbatim and only authored songs go through the serializer), so the
+/// round-trip verdict is [`RoundTrip::Unreproducible`].
 fn import_v06(
     bin: &[u8],
     name: Option<&str>,
@@ -2219,7 +2220,7 @@ fn import_v06(
             warnings,
             infos: Vec::new(),
             round_trip: RoundTrip::Unreproducible(
-                "Th3V06 has no exporter; it is import/preview only".into(),
+                "imported 0x06 tables are kept verbatim and cannot be re-exported".into(),
             ),
         },
     })

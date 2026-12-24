@@ -34,7 +34,9 @@ pub fn transport(app: &mut OliTrackerApp, ui: &mut egui::Ui) {
                 .on_hover_text(
                     "Authored 0x06 previews with canonical tables and a synthesized channel-2 \
                      PCM kit from the song's samples (wavetable instruments still work); \
-                     imported 0x06 files keep their own tables and samples. Exporting 0x06 is refused.",
+                     imported 0x06 files keep their own tables and samples. 0x06 is an \
+                     experimental export target (catalog engine fx06); imported 0x06 files are \
+                     never re-exported.",
                 );
             });
         if target != app.song.target {

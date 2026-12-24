@@ -7,7 +7,7 @@
 use olitracker_core::song::Target;
 use olitracker_core::variant::{for_variant, VARIANTS_PROFILE};
 
-/// All TH3 variants the crate can represent (0x06 is preview-only, no exporter).
+/// All TH3 variants the crate can represent (0x06 is the experimental target).
 const ALL_TARGETS: [Target; 4] = [
     Target::Th3V03,
     Target::Th3V04,
@@ -37,7 +37,7 @@ fn every_target_resolves_to_matching_profile() {
 #[test]
 fn unknown_variant_id_returns_none() {
     // No registry entry for ids that are not real TH3 variants. 0x06 is
-    // registered now (preview-only); 0x07 is the next free ID.
+    // registered now (experimental target); 0x07 is the next free ID.
     for id in [0x00u8, 0x01, 0x02, 0x07, 0x7F, 0xFF] {
         assert!(
             for_variant(id).is_none(),

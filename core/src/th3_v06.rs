@@ -1,13 +1,14 @@
-//! In-memory TH3 0x06 serializer for authored songs (Decision 21).
+//! TH3 0x06 serializer for authored songs (Decisions 21 and 27).
 //!
 //! Packs the canonical [`Th3V06Assets`] and channel-2 [`crate::engine::V06Kit`]
 //! built by the same `engine::authored_v06_bundle` the preview engine uses into
 //! the exact 0x06 byte layout documented in `docs/TH3_FORMAT.md`. The wavetable
 //! blocks mirror `Song::wavetables` 1:1 because authored records index raw
-//! wavetable indices. This is the preview/serialization path: it does **not**
-//! enable `th3::export(Th3V06)`, which stays refused, and it performs no disk
-//! I/O. Imported 0x06 songs already carry their raw bytes in `Song::v06_raw`
-//! and are rejected here.
+//! wavetable indices. It performs no disk I/O; `th3::export(Target::Th3V06)`
+//! dispatches here behind the catalog payload-window gate, so authored 0x06
+//! songs are an **experimental** export target (Decision 27). Imported 0x06
+//! songs already carry their raw bytes in `Song::v06_raw` (and their verbatim
+//! tables in `Song::th3_v06`) and are rejected here: they are never re-exported.
 
 use crate::engine::authored_v06_bundle;
 use crate::fx::{FREQ_ENTRIES, VOLUME_ROW, WAVETABLE_MARKER};
@@ -62,18 +63,26 @@ fn validate_record_references(
 }
 
 /// Serialize an authored [`Target::Th3V06`] song to exact TH3 0x06 container
-/// bytes in memory.
-///
-/// The bytes are derived exclusively from the canonical authored bundle
-/// (`authored_v06_bundle`) plus the quantized `Song::wavetables` blocks the
-/// engine caches, so record/table synthesis has a single source of truth. The
-/// order/pattern directory uses the canonical asset vectors directly; the
-/// channel-2 kit directory is byte-addressed and contiguous with no padding.
+/// bytes in memory, enforcing the catalog player's payload window ([`SONG_MAX`],
+/// `$3100..$7FFF`).
 ///
 /// Returns a clear error instead of a panic or a truncated file when the song
-/// overflows the player's payload window ([`SONG_MAX`], `$3100..$7FFF`) or when
-/// a header/count/record reference cannot be represented in the format.
+/// overflows the player's payload window or when a header/count/record reference
+/// cannot be represented in the format. The oversized-payload error is the same
+/// catalog-shaped message `th3::export` produces for every variant.
 pub fn serialize_v06(song: &Song) -> Result<Vec<u8>, String> {
+    let bin = serialize_v06_unchecked(song)?;
+    crate::th3::enforce_payload_window(Target::Th3V06, bin.len())?;
+    Ok(bin)
+}
+
+/// [`serialize_v06`] without the payload-window gate.
+///
+/// Callers must apply the catalog limit themselves: `th3::export` and
+/// `th3::export_payload_len` are the only intended users (`export` enforces
+/// [`crate::th3::enforce_payload_window`], the measurement helper deliberately
+/// reports the oversize byte count to the export popup).
+pub(crate) fn serialize_v06_unchecked(song: &Song) -> Result<Vec<u8>, String> {
     if song.target != Target::Th3V06 {
         return Err(format!("song target is {:?}, not Th3V06", song.target));
     }
@@ -224,14 +233,6 @@ pub fn serialize_v06(song: &Song) -> Result<Vec<u8>, String> {
         + assets.volume_rows.len() * VOLUME_ROW
         + kit.directory.len() * 6
         + sample_data_len;
-    if total > SONG_MAX {
-        let base = PLAYER_FX06.image_base + PLAYER_FX06.song_image_offset as u16;
-        let end = PLAYER_FX06.song_limit - 1;
-        let limit = PLAYER_FX06.song_limit;
-        return Err(format!(
-            "serialized 0x06 song is {total} bytes; maximum is {SONG_MAX} (0x{SONG_MAX:04X}) for the 6809 player's ${base:04X}..${end:04X} payload window (limit ${limit:04X})"
-        ));
-    }
 
     let pattern_data_start = 15 + assets.tempo.len() * 4 + song.orders.len() * 4 + dir_bytes;
     let mut entries: Vec<(usize, usize)> = Vec::with_capacity(pat_counts.iter().sum());

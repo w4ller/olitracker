@@ -17,10 +17,12 @@
 //! SHA-256 is deliberately **not** checked here: `core` has no hashing
 //! dependency, and the asm repository's `tests/run_tests.py` checks it with
 //! `hashlib`. Variant `0x06` has a read-only importer and a registry profile
-//! but no exporter, so its block says `round_trip unchecked`; the test asserts
-//! that `th3::export` refuses the imported song (a `RoundTrip::Unreproducible`
-//! verdict) and does not enforce the warning allow-list there, because the
-//! manifest predates the importer and is deliberately left unchanged.
+//! but keeps imported tables verbatim and never re-exports them (only authored
+//! songs use the experimental target), so its block says
+//! `round_trip unchecked`; the test asserts that `th3::export` refuses the
+//! imported song (a `RoundTrip::Unreproducible` verdict) and does not enforce
+//! the warning allow-list there, because the manifest predates the importer and
+//! is deliberately left unchanged.
 //!
 //! Manifest-only fixtures exist for the Rust renderer test bench and have no
 //! hardware player embedding; `player none` marks them, just as `source none`
@@ -203,9 +205,10 @@ fn every_committed_song_round_trips() {
         match field(song, "round_trip") {
             "identical" => {}
             "unchecked" => {
-                // No exporter for this variant. If the crate can at least
-                // import it, prove the self-check reports that instead of
-                // pretending the file is reproducible.
+                // Imported tables for this variant are verbatim, so they
+                // cannot be re-exported. If the crate can at least import it,
+                // prove the self-check reports that instead of pretending the
+                // file is reproducible.
                 if olitracker_core::variant::for_variant(variant).is_none() {
                     continue;
                 }
@@ -219,7 +222,7 @@ fn every_committed_song_round_trips() {
                 );
                 assert!(
                     th3::export(&imported.song).is_err(),
-                    "{}: an `unchecked` variant must have no exporter",
+                    "{}: imported tables of an `unchecked` variant must not re-export",
                     song.name
                 );
                 continue;

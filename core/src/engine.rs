@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::freq;
 use crate::fx::{
-    CH2_NOTE_OFF, FX_NONE, LEGACY_KEEP, NOTE_KEEP, VOLUME_ONLY_FLAG, WAVETABLE_MARKER,
+    CH2_NOTE_OFF, LEGACY_KEEP, NOTE_KEEP, VOLUME_ONLY_FLAG, WAVETABLE_MARKER,
 };
 use crate::song::{
     quantize_wavetable, resolved_sample_data, Song, Target, TempoMode, Th3V06Assets, EFFECT_BPM,
@@ -84,8 +84,8 @@ impl Timing {
 
         // FROZEN exporter inputs, hand-written on purpose so the TH3 export
         // bytes stay identical. Never derive these from the measured values.
-        // 0x06 has no exporter; its authored tempo uses the 0x04 formula so an
-        // authored song and an imported .bin at the same BPM sound identical.
+        // 0x06's authored tempo uses the 0x04 formula so an authored song and an
+        // imported .bin at the same BPM sound identical.
         let (c_loop, overhead, tempo_comp, use_floor) = match target {
             Target::Th3V03 => (127.0, 382.0, 0.79, false),
             Target::Th3V04 => (200.0, 427.0, 1.0, true),
@@ -956,10 +956,30 @@ fn authored_v06_ch2_ins(song: &Song, kit: &V06Kit, ins: u8) -> u8 {
 ///
 /// Every row carries the running note/instrument/volume state; channel 2 uses
 /// a PCM kit index (bit 7 clear) for sample instruments, the wavetable marker
-/// (`0x80`) for wavetables and the `0x60`/`0xFF` note sentinels. Empty rows are
-/// folded into the preceding record's `repeat` when the preceding record has
-/// no active per-tick FX (holding an effect would change its duration).
-/// Explicit notes are never folded, so retriggers still trigger.
+/// (`0x80`) for wavetables and the `0x60`/`0xFF` note sentinels.
+///
+/// Effect memory follows the Furnace 0x06 exporter
+/// (`thomsonBin2ch1pcmFx.cpp`, "Effect memory (Furnace-compatible 'continued
+/// slides/arps')", decision 23): an explicit effect cell overwrites the
+/// per-channel memory (an all-zero arpeggio clears it; the `0x0D` break is not
+/// a pitch effect and leaves it untouched), and an empty effect cell keeps the
+/// remembered pair, so an authored arpeggio or slide runs until it is cleared
+/// or replaced. The remembered pair is written into every record and a held run
+/// (`repeat`) re-applies the same pair on every held row, so a row with no
+/// effect cell keeps playing it. While the channel has no real note (before the
+/// first note of the pattern, or after a pause note) the memory stays pending
+/// but the emitted pair is `(0, 0)`: an arpeggio on a paused channel would
+/// rebuild a pitch from the stale frequency. Like note/ins/vol, the memory is
+/// private to one pattern: patterns are shared by orders and the player decodes
+/// records statelessly, so the bytes cannot depend on the preceding pattern.
+/// Channel 2 uses the same rule although Furnace's exporter leaves ch2 per-row
+/// ("this exporter has NOT been brought up to date"): the player applies fx
+/// bytes on ch2 wavetable records, so authored ch2 arps/slides persist too.
+///
+/// Empty rows are folded into the preceding record's `repeat`: the held record
+/// already carries the running fx pair, so folding cannot change its duration.
+/// Explicit notes and break rows always open a new record, so retriggers still
+/// trigger and the break row carries the running pair like any other row.
 fn synthesize_v06_patterns(song: &Song, ch: usize, kit: &V06Kit) -> Vec<Vec<crate::fx::Record>> {
     let is_ch2 = ch == 2;
     let len = song.pattern_length.max(1);
@@ -972,6 +992,8 @@ fn synthesize_v06_patterns(song: &Song, ch: usize, kit: &V06Kit) -> Vec<Vec<crat
         let mut cur_ins = if is_ch2 { WAVETABLE_MARKER } else { 0u8 };
         let mut cur_vol = 15u8;
         let mut note_active = false;
+        // Running `(fxType, fxParam)`; `(0x00, 0x00)` means no effect.
+        let mut fx_mem = (0x00u8, 0x00u8);
         for row in 0..len {
             let cell = pat
                 .and_then(|p| p.rows.get(row))
@@ -1004,10 +1026,27 @@ fn synthesize_v06_patterns(song: &Song, ch: usize, kit: &V06Kit) -> Vec<Vec<crat
                 }
             };
             let ins_byte = cur_ins;
-            let (fx_type, fx_param) = match effect {
-                Some(e) if e.kind <= 0x02 => (e.kind, e.param),
-                _ => (0x00, 0x00),
+            // Effect memory (see the doc comment): an explicit cell overwrites
+            // the memory unless it is the 0x0D break, which leaves the running
+            // pair in place; an all-zero arpeggio clears it.
+            if let Some(e) = effect {
+                if e.kind != EFFECT_BREAK {
+                    fx_mem = match e.kind {
+                        0x00 if e.param != 0 => (0x00, e.param),
+                        0x01 => (0x01, e.param),
+                        0x02 => (0x02, e.param),
+                        _ => (0x00, 0x00),
+                    };
+                }
+            }
+            // A real note is active on this row when the cell plays one or the
+            // row still holds the last explicit note; a pause note or a
+            // still-silent channel suppresses the emitted pair (memory pending).
+            let row_active = match cell.note {
+                Some(n) => n < NOTE_PAUSE,
+                None => note_active,
             };
+            let (fx_type, fx_param) = if row_active { fx_mem } else { (0x00, 0x00) };
             let volume_byte = if is_ch2 {
                 cur_vol
             } else {
@@ -1023,14 +1062,7 @@ fn synthesize_v06_patterns(song: &Song, ch: usize, kit: &V06Kit) -> Vec<Vec<crat
                 && cell.instrument.is_none()
                 && cell.volume.is_none()
                 && effect.is_none();
-            let prev_has_fx = records
-                .last()
-                .map(|r| {
-                    let (t, p) = r.normalized_fx();
-                    !(t == FX_NONE && p == 0)
-                })
-                .unwrap_or(false);
-            if holdable && !prev_has_fx {
+            if holdable {
                 if let Some(last) = records.last_mut() {
                     if last.repeat < u8::MAX {
                         last.repeat += 1;

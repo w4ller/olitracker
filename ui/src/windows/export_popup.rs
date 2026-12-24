@@ -2,11 +2,18 @@
 //! with a tempo-mode selector, a summary of used wavetable/sample instruments, the
 //! exported size and the exporter's advisory [`ExportReport`] warnings.
 //!
-//! Rows for variants present in the player catalog (currently 0x03/0x04) get a
-//! catalog-driven engine select, an editable output filename, a live capacity
-//! indicator (`payload / song_max`) and a hard export gate that greys the button
-//! out with the engine's limit next to it. 0x05 has no catalog spec and keeps the
-//! pre-catalog flow (`<stem>_v05.bin`, no engine select) untouched.
+//! Rows for variants present in the player catalog (0x03, 0x04 and the
+//! experimental 0x06) get a catalog-driven engine select, an editable output
+//! filename, a live capacity indicator (`payload / song_max`) and a hard export
+//! gate that greys the button out with the engine's limit next to it. 0x05 has no
+//! catalog spec and keeps the pre-catalog flow (`<stem>_v05.bin`, no engine
+//! select) untouched.
+//!
+//! 0x06 is marked "(experimental)" in its row heading: it is a normal catalog row
+//! (`fx06`, `song_max` 0x4F00), so the gate and the capacity readout apply to it
+//! unchanged (Decision 27). Only *authored* 0x06 songs export; an imported 0x06
+//! song keeps its verbatim tables and is refused by the serializer, which the
+//! row reports like any other exporter error.
 //!
 //! Exporting writes the selected/default filename next to the project with the
 //! same atomic writer Save uses; it works on a clone of the song, so it never
@@ -24,8 +31,22 @@ use olitracker_core::th3;
 
 use crate::app::OliTrackerApp;
 
-/// The three TH3 targets shown, one row each.
-const TARGETS: [Target; 3] = [Target::Th3V03, Target::Th3V04, Target::Th3V05];
+/// The four TH3 targets shown, one row each (0x06 is marked experimental).
+const TARGETS: [Target; 4] = [
+    Target::Th3V03,
+    Target::Th3V04,
+    Target::Th3V05,
+    Target::Th3V06,
+];
+
+/// Row heading: the variant id, with the experimental tag on 0x06 (the same
+/// wording the transport target picker uses, `speed.rs`).
+fn target_heading(target: Target) -> String {
+    match target {
+        Target::Th3V06 => "0x06 (experimental)".to_owned(),
+        other => format!("0x{:02X}", other.variant_id()),
+    }
+}
 
 /// Render the export popup if it is open (an overlay window, not a panel).
 pub fn show(app: &mut OliTrackerApp, ctx: &egui::Context) {
@@ -102,9 +123,9 @@ pub fn show(app: &mut OliTrackerApp, ctx: &egui::Context) {
 
 /// Catalog player specs that execute `variant`, in catalog order.
 ///
-/// This is the single source for the popup's engine select: 0x03/0x04 currently
-/// return one spec each, 0x05 returns none (no select), and any future ready
-/// manifest appears here automatically.
+/// This is the single source for the popup's engine select: 0x03/0x04/0x06
+/// currently return one spec each, 0x05 returns none (no select), and any future
+/// ready manifest appears here automatically.
 pub(crate) fn matching_player_specs(variant: u8) -> Vec<&'static Mc6809PlayerSpec> {
     PLAYER_SPECS
         .iter()
@@ -167,7 +188,7 @@ fn legacy_row(app: &mut OliTrackerApp, ui: &mut egui::Ui, target: Target) {
     let path = app.export_path(target);
 
     ui.horizontal(|ui| {
-        ui.monospace(format!("0x{:02X}", target.variant_id()));
+        ui.monospace(target_heading(target));
         match &result {
             Ok((bin, report)) => {
                 ui.label(format!("{} B", bin.len()));
@@ -227,7 +248,7 @@ fn catalog_row(app: &mut OliTrackerApp, ui: &mut egui::Ui, target: Target) {
     let mut selected = app.export_player_spec(target);
 
     ui.horizontal(|ui| {
-        ui.monospace(format!("0x{:02X}", target.variant_id()));
+        ui.monospace(target_heading(target));
         ui.label("engine:");
         let selected_text = selected.map(|spec| spec.name).unwrap_or("select engine");
         let mut chosen: Option<&'static Mc6809PlayerSpec> = None;
@@ -440,7 +461,11 @@ mod tests {
 
     #[test]
     fn engine_select_populates_from_catalog_and_skips_0x05() {
-        let expected = [(Target::Th3V03, "v03"), (Target::Th3V04, "v04")];
+        let expected = [
+            (Target::Th3V03, "v03"),
+            (Target::Th3V04, "v04"),
+            (Target::Th3V06, "fx06"),
+        ];
         for (target, name) in expected {
             let specs = matching_player_specs(target.variant_id());
             assert_eq!(specs.len(), 1, "{target:?}: one ready engine");
@@ -449,14 +474,6 @@ mod tests {
         assert!(
             matching_player_specs(Target::Th3V05.variant_id()).is_empty(),
             "0x05 has no catalog spec, so no select is offered"
-        );
-        assert_eq!(
-            matching_player_specs(Target::Th3V06.variant_id())
-                .iter()
-                .map(|spec| spec.name)
-                .collect::<Vec<_>>(),
-            vec!["fx06"],
-            "future ready manifests are listed by the same catalog query"
         );
 
         let app = blank();
@@ -469,10 +486,32 @@ mod tests {
             app.export_player_spec(Target::Th3V04).map(|spec| spec.name),
             Some("v04")
         );
+        assert_eq!(
+            app.export_player_spec(Target::Th3V06).map(|spec| spec.name),
+            Some("fx06"),
+            "0x06 lists fx06 like any catalog row"
+        );
         assert!(
             app.export_player_spec(Target::Th3V05).is_none(),
             "0x05 keeps its no-engine flow"
         );
+    }
+
+    #[test]
+    fn target_rows_cover_all_four_variants_and_tag_0x06_experimental() {
+        assert_eq!(
+            TARGETS,
+            [
+                Target::Th3V03,
+                Target::Th3V04,
+                Target::Th3V05,
+                Target::Th3V06
+            ]
+        );
+        assert_eq!(target_heading(Target::Th3V03), "0x03");
+        assert_eq!(target_heading(Target::Th3V04), "0x04");
+        assert_eq!(target_heading(Target::Th3V05), "0x05");
+        assert_eq!(target_heading(Target::Th3V06), "0x06 (experimental)");
     }
 
     #[test]
@@ -499,9 +538,10 @@ mod tests {
 
     #[test]
     fn export_gate_greys_out_oversize_and_recomputes_live_with_the_engine_limit() {
-        let payload = 0x4E20; // 20 000 B: fits v04 (0x6F00), exceeds v03 (0x4000)
+        let payload = 0x5000; // 20 480 B: fits v04 (0x6F00), exceeds v03 (0x4000) and fx06 (0x4F00)
         let v03 = matching_player_specs(Target::Th3V03.variant_id())[0];
         let v04 = matching_player_specs(Target::Th3V04.variant_id())[0];
+        let fx06 = matching_player_specs(Target::Th3V06.variant_id())[0];
 
         assert_eq!(
             export_block_reason(payload, v03.song_max).as_deref(),
@@ -512,8 +552,14 @@ mod tests {
             None,
             "switching to the larger engine limit re-enables the button live"
         );
+        assert_eq!(
+            export_block_reason(payload, fx06.song_max).as_deref(),
+            Some("payload exceeds this engine's 0x4F00-byte limit"),
+            "0x06 is gated by the same catalog song_max"
+        );
         assert_eq!(capacity_color(payload, v03.song_max), Some(egui::Color32::RED));
         assert_eq!(capacity_color(payload, v04.song_max), None);
+        assert_eq!(capacity_color(payload, fx06.song_max), Some(egui::Color32::RED));
         assert_eq!(
             export_block_reason(v03.song_max, v03.song_max),
             None,
@@ -531,6 +577,11 @@ mod tests {
         assert_eq!(app.default_export_filename(Target::Th3V03), "demo_v03_v03.bin");
         assert_eq!(app.default_export_filename(Target::Th3V04), "demo_v04_v04.bin");
         assert_eq!(
+            app.default_export_filename(Target::Th3V06),
+            "demo_v06_fx06.bin",
+            "0x06 uses the catalog engine default like any catalog row"
+        );
+        assert_eq!(
             app.default_export_filename(Target::Th3V05),
             "demo_v05.bin",
             "0x05 keeps the pre-catalog default"
@@ -538,6 +589,10 @@ mod tests {
         assert_eq!(
             app.export_path(Target::Th3V03),
             PathBuf::from("/songs/demo_v03_v03.bin")
+        );
+        assert_eq!(
+            app.export_path(Target::Th3V06),
+            PathBuf::from("/songs/demo_v06_fx06.bin")
         );
         assert_eq!(
             app.export_path(Target::Th3V05),
@@ -574,10 +629,11 @@ mod tests {
         let output = ctx.run(Default::default(), |ctx| show(&mut app, ctx));
         assert!(
             !output.shapes.is_empty(),
-            "the popup must render all three target rows"
+            "the popup must render all four target rows"
         );
         assert_eq!(app.export_filename(Target::Th3V03), "demo_v03_v03.bin");
         assert_eq!(app.export_filename(Target::Th3V04), "demo_v04_v04.bin");
         assert_eq!(app.export_filename(Target::Th3V05), "demo_v05.bin");
+        assert_eq!(app.export_filename(Target::Th3V06), "demo_v06_fx06.bin");
     }
 }

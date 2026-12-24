@@ -1059,10 +1059,13 @@ fn v06_imports_tables_verbatim_and_refuses_export() {
     assert_eq!(song.target, Target::Th3V06);
     assert!(
         matches!(imported.report.round_trip, RoundTrip::Unreproducible(_)),
-        "there is no 0x06 exporter: {}",
+        "imported 0x06 tables are verbatim: {}",
         imported.report.round_trip.describe()
     );
-    assert!(th3::export(song).is_err(), "0x06 must never export");
+    assert!(
+        th3::export(song).is_err(),
+        "imported 0x06 tables are kept verbatim and must not be re-exported"
+    );
 
     assert_eq!(
         song.v06_raw.as_deref(),
@@ -1078,7 +1081,7 @@ fn v06_imports_tables_verbatim_and_refuses_export() {
     assert_eq!(assets.tempo, vec![(0, 60)]);
     assert_eq!(assets.play_lengths, vec![4]);
     // The report carries the identity of the bytes and the row length the player
-    // will use; 0x06 has no exporter, so it cannot be re-exported.
+    // will use; imported 0x06 tables are verbatim and cannot be re-exported.
     assert_eq!(imported.report.file_name, "(in-memory)");
     assert_eq!(imported.report.file_sha256.len(), 64);
     assert_eq!(imported.report.summary.samples_per_row, Some(60));

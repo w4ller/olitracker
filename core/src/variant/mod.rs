@@ -171,7 +171,8 @@ pub const VARIANTS_PROFILE: [VariantProfile; 4] = [
         cycles: measured::V05,
     },
     // 0x06: experimental 2 wavetable + 1 PCM/wavetable channel, 6-byte
-    // records with an fx pair and 6 ticks per row. Preview-only (no exporter).
+    // records with an fx pair and 6 ticks per row. Experimental target: authored
+    // songs export through the 0x06 serializer, imported tables stay verbatim.
     // The frequency table is fixed at 97 entries (notes 0..=95 + pause): an
     // imported file's values are used verbatim, while a hand-authored song uses
     // the canonical 0x06 table.

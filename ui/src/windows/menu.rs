@@ -150,8 +150,10 @@ pub fn about(app: &mut OliTrackerApp, ctx: &egui::Context) {
 /// whether re-exporting the imported project is byte-identical to it, and every
 /// value the frozen format could not represent.
 ///
-/// The title is neutral on purpose: 0x03/0x04/0x05 files are round-tripped,
-/// 0x06 has no exporter and cannot be re-exported at all (imported or authored).
+/// The title is neutral on purpose: 0x03/0x04/0x05 files are round-tripped.
+/// 0x06 is an experimental export target (Decision 27), but an imported file's
+/// tables are kept verbatim and never re-exported, so there is no round-trip
+/// check for it.
 pub fn import_report(app: &mut OliTrackerApp, ctx: &egui::Context) {
     let Some(report) = app.import_report.as_ref() else {
         return;
@@ -179,11 +181,11 @@ pub fn import_report(app: &mut OliTrackerApp, ctx: &egui::Context) {
                     .color(egui::Color32::from_rgb(150, 190, 230)),
                 );
             } else if matches!(report.round_trip, RoundTrip::Unreproducible(_)) {
-                // 0x06 has no exporter: an imported file's tables are kept
-                // verbatim, so there is nothing to compare against.
+                // 0x06 is an experimental export target, but an imported file's
+                // tables are kept verbatim, so there is nothing to compare against.
                 ui.label(
                     egui::RichText::new(
-                        "No exporter: 0x06 is preview-only, so there is no re-export check.",
+                        "Not re-exported: imported 0x06 tables are kept verbatim, so there is no re-export check.",
                     )
                     .strong()
                     .color(egui::Color32::from_rgb(150, 190, 230)),

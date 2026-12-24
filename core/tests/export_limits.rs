@@ -38,8 +38,8 @@ fn oversized_song(target: Target, patterns: usize) -> Song {
 }
 
 #[test]
-fn serializer_enforces_catalog_song_max_for_v03_and_v04() {
-    for target in [Target::Th3V03, Target::Th3V04] {
+fn serializer_enforces_catalog_song_max_for_every_gated_variant() {
+    for target in [Target::Th3V03, Target::Th3V04, Target::Th3V06] {
         let spec = spec_for_variant(target.variant_id()).expect("catalog spec");
         let song = oversized_song(target, 10);
         let got = th3::export_payload_len(&song).expect("measure oversized payload");
@@ -72,6 +72,7 @@ fn serializer_enforces_catalog_song_max_for_v03_and_v04() {
         let direct = match target {
             Target::Th3V03 => th3::export_v03(&song),
             Target::Th3V04 => th3::export_v04(&song),
+            Target::Th3V06 => olitracker_core::th3_v06::serialize_v06(&song),
             other => panic!("unexpected target {other:?}"),
         }
         .expect_err("direct serializer must refuse oversized payload");

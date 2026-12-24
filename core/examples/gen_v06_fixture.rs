@@ -1,9 +1,10 @@
 //! Deterministic generator for `tests/fixtures/test_v06_synth.bin`.
 //!
-//! `olitracker` has **no 0x06 exporter**: `Target::Th3V06` is preview-only
-//! (`th3::export` refuses it). So this small binary *builds a `Song`
-//! programmatically* and then packs its `Th3V06Assets` into the exact 0x06 byte
-//! layout the importer reads (`docs/TH3_FORMAT.md`, "Variant 0x06"). It is the
+//! This generator predates the 0x06 export target and stays independent of it:
+//! it *builds a `Song` programmatically* and then packs its `Th3V06Assets` into
+//! the exact 0x06 byte layout the importer reads (`docs/TH3_FORMAT.md`,
+//! "Variant 0x06"), so regenerating the fixture never depends on the serializer
+//! under test. It is the
 //! Olitracker-side counterpart of the Furnace `test_v06_fx.bin`: the same
 //! `spr = 591` tempo and the same 3-channel record/RLE shape, but synthesised
 //! here so the zero-order-hold row-timing test is isolated from any Furnace

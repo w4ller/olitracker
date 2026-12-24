@@ -455,8 +455,8 @@ impl Player {
     /// The song target must match this spec's `variant` metadata
     /// (`song.target.variant_id() == spec.variant`). Retained raw bytes are
     /// used when they carry this player's variant (imported files); otherwise
-    /// the song is serialized in memory through the existing TH3 exporter or
-    /// the preview-only 0x06 serializer. The player template code and payload
+    /// the song is serialized in memory through the TH3 exporter (the 0x06
+    /// serializer included). The player template code and payload
     /// are spliced into one image at [`Mc6809PlayerSpec::song_image_offset`],
     /// then the shared capture/resample pipeline renders and validates it
     /// against this spec's payload limit.
@@ -515,9 +515,10 @@ impl Player {
 
 /// Serialize an authored song with the existing in-memory paths.
 ///
-/// The TH3 exporter handles the frozen variants; 0x06 is preview-only and uses
-/// [`crate::th3_v06::serialize_v06`]. Keeping the selection here lets the UI
-/// render every catalog spec uniformly.
+/// The TH3 exporter handles the frozen variants and the experimental 0x06
+/// serializer; the fallback keeps the 0x06 error reachable for any target whose
+/// exporter refused. Keeping the selection here lets the UI render every catalog
+/// spec uniformly.
 fn serialize_song_payload(song: &Song) -> Result<Vec<u8>, PlayerError> {
     match crate::th3::export(song) {
         Ok(raw) => Ok(raw),

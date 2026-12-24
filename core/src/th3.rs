@@ -2,8 +2,10 @@
 //!
 //! Reference implementations (authoritative):
 //! - variant 0x03: thomsonBin3ch.cpp       -> thomson3ch.bin
-//! - variant 0x04: thomsonBin2ch1pcm.cpp   -> thomson2ch1pcm.bin   (TODO)
-//! - variant 0x05: thomsonBin3chSimple.cpp -> thomson3chsimple.bin (TODO)
+//! - variant 0x04: thomsonBin2ch1pcm.cpp   -> thomson2ch1pcm.bin
+//! - variant 0x05: thomsonBin3chSimple.cpp -> thomson3chsimple.bin
+//! - variant 0x06: thomsonBin2ch1pcmFx.cpp -> thomson2ch1pcmFx.bin (experimental;
+//!   authored songs only — `crate::th3_v06::serialize_v06`)
 //!
 //! See docs/TH3_FORMAT.md for the byte-level layouts.
 //!
@@ -42,9 +44,15 @@ fn export_bytes(song: &Song) -> Result<Vec<u8>, String> {
         Target::Th3V03 => export_v03(song),
         Target::Th3V04 => export_v04(song),
         Target::Th3V05 => export_v05(song),
-        Target::Th3V06 => Err(
-            "Th3V06 has no exporter (import/preview only); exporting it is refused".into(),
-        ),
+        Target::Th3V06 => {
+            // Imported 0x06 songs carry their tables verbatim (`Song::v06_raw`)
+            // and `serialize_v06_unchecked` rejects them; authored songs use the
+            // canonical asset path and are gated by the same catalog window as
+            // the frozen variants.
+            let bin = crate::th3_v06::serialize_v06_unchecked(song)?;
+            enforce_payload_window(Target::Th3V06, bin.len())?;
+            Ok(bin)
+        }
     }
 }
 
@@ -53,15 +61,15 @@ fn export_bytes(song: &Song) -> Result<Vec<u8>, String> {
 ///
 /// The export popup's capacity indicator needs the oversized byte count so it can
 /// show how far past the selected engine's `song_max` a song is. Actual exports
-/// go through [`export`] / [`export_with_report`] (and
-/// [`crate::th3_v06::serialize_v06`] for 0x06), which enforce the catalog limit;
-/// this helper never returns bytes and cannot be used as an export path.
+/// go through [`export`] / [`export_with_report`], which enforce the catalog
+/// limit (as does the [`crate::th3_v06::serialize_v06`] wrapper for 0x06); this
+/// helper never returns bytes and cannot be used as an export path.
 pub fn export_payload_len(song: &Song) -> Result<usize, String> {
     match song.target {
         Target::Th3V03 => serialize_v03(song).map(|bin| bin.len()),
         Target::Th3V04 => serialize_v04(song).map(|bin| bin.len()),
         Target::Th3V05 => export_v05(song).map(|bin| bin.len()),
-        Target::Th3V06 => crate::th3_v06::serialize_v06(song).map(|bin| bin.len()),
+        Target::Th3V06 => crate::th3_v06::serialize_v06_unchecked(song).map(|bin| bin.len()),
     }
 }
 
@@ -70,7 +78,7 @@ pub fn export_payload_len(song: &Song) -> Result<usize, String> {
 /// 0x05 has no catalog spec (and keeps its pre-catalog behaviour), so it is not
 /// gated here. The message mirrors `PlayerError::SongTooLarge` and reports the
 /// variant's own limit and payload window.
-fn enforce_payload_window(target: Target, got: usize) -> Result<(), String> {
+pub(crate) fn enforce_payload_window(target: Target, got: usize) -> Result<(), String> {
     let Some(spec) = spec_for_variant(target.variant_id()) else {
         return Ok(());
     };

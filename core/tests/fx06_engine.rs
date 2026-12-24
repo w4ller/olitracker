@@ -145,9 +145,17 @@ fn try_helpers_report_v06_as_available() {
 }
 
 #[test]
-fn export_refuses_v06() {
+fn imported_v06_tables_are_not_reexported() {
     let song = v06_song();
-    assert!(th3::export(&song).is_err());
+    assert!(
+        song.th3_v06.is_some(),
+        "fixture carries verbatim imported tables"
+    );
+    let err = th3::export(&song).expect_err("imported 0x06 tables are never re-exported");
+    assert!(
+        err.contains("imported"),
+        "error must explain why imported tables are refused: {err}"
+    );
     assert!(th3::export_with_report(&song).is_err());
 }
 

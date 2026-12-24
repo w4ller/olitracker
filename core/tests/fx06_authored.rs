@@ -5,7 +5,7 @@
 //! channel-2 PCM kit from `Song::samples`, and builds raw 6-byte records, play
 //! lengths and a tempo map from the song itself. These tests pin the canonical
 //! values, the authored -> `Th3V06Assets` / `V06Kit` path, playback through
-//! `Engine`, `.olt` round-trip and the export refusal.
+//! `Engine`, `.olt` round-trip and the experimental export target.
 
 use std::sync::Arc;
 
@@ -14,7 +14,7 @@ use olitracker_core::engine::{
     Timing, V06KitEntry,
 };
 use olitracker_core::freq::{generate_freq_table, pcm_increment, REF_NOTE, REF_V04};
-use olitracker_core::fx::{Record, WAVETABLE_MARKER};
+use olitracker_core::fx::{Record, NOTE_KEEP, WAVETABLE_MARKER};
 use olitracker_core::save::{load_from_str, save_to_string};
 use olitracker_core::song::*;
 use olitracker_core::th3;
@@ -598,8 +598,259 @@ fn authored_olt_round_trip_keeps_samples_and_playing() {
 }
 
 #[test]
-fn authored_export_is_still_refused() {
+fn authored_export_uses_the_0x06_serializer() {
     let song = authored_song();
-    assert!(th3::export(&song).is_err());
-    assert!(th3::export_with_report(&song).is_err());
+    let direct = olitracker_core::th3_v06::serialize_v06(&song)
+        .expect("authored 0x06 serializes directly");
+    assert_eq!(direct[3], 0x06, "variant byte");
+    let exported = th3::export(&song).expect("authored 0x06 is an export target");
+    assert_eq!(exported, direct, "dispatcher and serializer must agree");
+    let (reported, report) = th3::export_with_report(&song).expect("export with report");
+    assert_eq!(reported, direct);
+    assert_eq!(report, th3::ExportReport::default(), "no ignored effects");
+
+    let imported = olitracker_core::import_th3::import(&exported).expect("export re-imports");
+    assert_eq!(
+        imported.song.v06_raw.as_deref(),
+        Some(exported.as_slice()),
+        "raw bytes survive an import round-trip"
+    );
+    assert!(
+        th3::export(&imported.song).is_err(),
+        "imported 0x06 tables stay verbatim and are never re-exported"
+    );
+}
+
+/// Render one channel at 5000 Hz (one DAC tick per frame, clean 0x06 timing)
+/// and count low->high DAC transitions inside each `row_len`-frame window.
+/// Row length is `spr = 622` frames at the default 120 BPM tempo.
+fn row_edges(song: &Song, ch: usize, row_len: usize, rows: usize) -> Vec<u32> {
+    let mut engine = Engine::new(Arc::new(song.clone()), 5_000, true);
+    engine.set_v06_hardware_timing(false);
+    for c in 0..3 {
+        engine.set_muted(c, c != ch);
+    }
+    let out: Vec<u8> = (0..row_len * rows).map(|_| engine.next_dac()).collect();
+    let mut lo = u8::MAX;
+    let mut hi = 0u8;
+    for &d in &out {
+        lo = lo.min(d);
+        hi = hi.max(d);
+    }
+    assert!(hi > lo, "channel {ch} must be sounding");
+    let thr = lo + (hi - lo) / 2;
+    let mut edges = vec![0u32; rows];
+    let mut prev_high = out[0] > thr;
+    for (i, &d) in out.iter().enumerate() {
+        let high = d > thr;
+        if high && !prev_high {
+            edges[i / row_len] += 1;
+        }
+        prev_high = high;
+    }
+    edges
+}
+
+#[test]
+fn authored_effect_memory_carries_arpeggio_and_slide_across_rows() {
+    let mut song = authored_song();
+    song.pattern_length = 8;
+    song.patterns = vec![
+        vec![Pattern::new(8)],
+        vec![Pattern::new(8)],
+        vec![Pattern::new(8)],
+    ];
+    {
+        // Row 0 starts a slide down; row 4 retriggers the note with no effect
+        // cell, so it inherits the still-running slide (Furnace convention).
+        let rows = &mut song.patterns[0][0].rows;
+        rows[0].note = Some(36);
+        rows[0].instrument = Some(0);
+        rows[0].volume = Some(15);
+        rows[0].set_effect(0, Some(Effect { kind: 0x02, param: 8 }));
+        rows[4].note = Some(48);
+    }
+    {
+        // An arpeggio typed once on row 0 keeps running for the whole pattern.
+        let rows = &mut song.patterns[1][0].rows;
+        rows[0].note = Some(36);
+        rows[0].instrument = Some(0);
+        rows[0].volume = Some(15);
+        rows[0].set_effect(0, Some(Effect { kind: 0x00, param: 0x25 }));
+    }
+
+    let assets = authored_v06_assets(&song);
+    assert_eq!(
+        assets.patterns[0][0],
+        vec![
+            Record { note: 36, ins: 0, vol: 15, fx_type: 0x02, fx_param: 8, repeat: 3 },
+            Record { note: 48, ins: 0, vol: 15, fx_type: 0x02, fx_param: 8, repeat: 3 },
+        ],
+        "slide memory carried into the retrigger record; empty rows fold with the fx pair"
+    );
+    assert_eq!(
+        assets.patterns[1][0],
+        vec![Record {
+            note: 36,
+            ins: 0,
+            vol: 15,
+            fx_type: 0x00,
+            fx_param: 0x25,
+            repeat: 7,
+        }],
+        "arpeggio memory holds for every row of the pattern"
+    );
+}
+
+#[test]
+fn authored_effect_memory_clear_break_and_pending_rules() {
+    // A pause note suppresses emission (memory stays pending); a later real
+    // note resumes the remembered slide; an explicit all-zero arpeggio clears.
+    let mut song = authored_song();
+    song.pattern_length = 8;
+    song.patterns = vec![
+        vec![Pattern::new(8)],
+        vec![Pattern::new(8)],
+        vec![Pattern::new(8)],
+    ];
+    {
+        let rows = &mut song.patterns[0][0].rows;
+        rows[0].note = Some(36);
+        rows[0].instrument = Some(0);
+        rows[0].volume = Some(15);
+        rows[0].set_effect(0, Some(Effect { kind: 0x01, param: 4 }));
+        rows[3].note = Some(96); // pause
+        rows[4].note = Some(40); // resumes with the pending slide up
+        rows[5].set_effect(0, Some(Effect { kind: 0x00, param: 0 })); // explicit clear
+    }
+    let assets = authored_v06_assets(&song);
+    assert_eq!(
+        assets.patterns[0][0],
+        vec![
+            Record { note: 36, ins: 0, vol: 15, fx_type: 0x01, fx_param: 4, repeat: 2 },
+            Record { note: 96, ins: 0, vol: 15, fx_type: 0x00, fx_param: 0, repeat: 0 },
+            Record { note: 40, ins: 0, vol: 15, fx_type: 0x01, fx_param: 4, repeat: 0 },
+            Record {
+                note: NOTE_KEEP,
+                ins: 0,
+                vol: 15,
+                fx_type: 0x00,
+                fx_param: 0,
+                repeat: 2,
+            },
+        ],
+        "pause keeps the memory pending, the next note resumes it, 0000 clears it"
+    );
+
+    // A 0x0D break is not a pitch effect: the memory is untouched and the
+    // break row itself still carries the running pair.
+    let mut brk = authored_song();
+    {
+        let rows = &mut brk.patterns[0][0].rows;
+        rows[0].note = Some(36);
+        rows[0].instrument = Some(0);
+        rows[0].volume = Some(15);
+        rows[0].set_effect(0, Some(Effect { kind: 0x02, param: 8 }));
+        rows[2].set_effect(0, Some(Effect { kind: EFFECT_BREAK, param: 0 }));
+    }
+    let break_assets = authored_v06_assets(&brk);
+    assert_eq!(break_assets.play_lengths, vec![3], "0x0D ends the order at row 2");
+    assert_eq!(
+        break_assets.patterns[0][0],
+        vec![
+            Record { note: 36, ins: 0, vol: 15, fx_type: 0x02, fx_param: 8, repeat: 1 },
+            Record {
+                note: NOTE_KEEP,
+                ins: 0,
+                vol: 15,
+                fx_type: 0x02,
+                fx_param: 8,
+                repeat: 1,
+            },
+        ],
+        "break row keeps the running pair instead of clearing it"
+    );
+
+    // An effect written before the pattern's first real note is pending: the
+    // silent rows emit (0, 0) and the pair starts on the first note.
+    let mut pending = authored_song();
+    pending.patterns[0][0] = Pattern::new(4);
+    {
+        let rows = &mut pending.patterns[0][0].rows;
+        rows[0].set_effect(0, Some(Effect { kind: 0x00, param: 0x25 }));
+        rows[1].note = Some(36);
+        rows[1].instrument = Some(0);
+        rows[1].volume = Some(15);
+    }
+    let pending_assets = authored_v06_assets(&pending);
+    assert_eq!(
+        pending_assets.patterns[0][0],
+        vec![
+            Record {
+                note: NOTE_KEEP,
+                ins: 0,
+                vol: 15,
+                fx_type: 0x00,
+                fx_param: 0x00,
+                repeat: 0,
+            },
+            Record { note: 36, ins: 0, vol: 15, fx_type: 0x00, fx_param: 0x25, repeat: 2 },
+        ],
+        "effect before the first note is pending and starts on that note"
+    );
+}
+
+
+#[test]
+fn authored_channel2_wavetable_effect_memory_persists() {
+    let mut song = authored_song();
+    song.patterns[2][0] = Pattern::new(4);
+    {
+        let rows = &mut song.patterns[2][0].rows;
+        rows[0].note = Some(60);
+        rows[0].instrument = Some(0);
+        rows[0].volume = Some(15);
+        rows[0].set_effect(0, Some(Effect { kind: 0x02, param: 8 }));
+    }
+    let assets = authored_v06_assets(&song);
+    assert_eq!(
+        assets.patterns[2][0],
+        vec![Record {
+            note: 60,
+            ins: WAVETABLE_MARKER,
+            vol: 15,
+            fx_type: 0x02,
+            fx_param: 8,
+            repeat: 3,
+        }],
+        "ch2 wavetable records share the authored effect-memory rule"
+    );
+}
+
+#[test]
+fn authored_slide_persists_across_empty_rows_in_playback() {
+    let mut song = authored_song();
+    song.patterns[0][0] = Pattern::new(4);
+    {
+        let row = &mut song.patterns[0][0].rows[0];
+        row.note = Some(60);
+        row.instrument = Some(0);
+        row.volume = Some(15);
+        row.set_effect(0, Some(Effect { kind: 0x02, param: 8 }));
+    }
+    const ROW: usize = 622;
+    let edges = row_edges(&song, 0, ROW, 4);
+    assert!(
+        edges[0] > 0 && edges[3] * 5 < edges[0] * 4,
+        "slide down keeps lowering the pitch past row 0: {edges:?}"
+    );
+
+    // Control: the same song with no effect holds one pitch in every row.
+    let mut flat = song.clone();
+    flat.patterns[0][0].rows[0].set_effect(0, None);
+    let flat_edges = row_edges(&flat, 0, ROW, 4);
+    assert!(
+        (flat_edges[3] as i64 - flat_edges[0] as i64).abs() <= 2,
+        "without an effect the pitch does not change: {flat_edges:?}"
+    );
 }

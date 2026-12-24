@@ -26,8 +26,9 @@ pub enum Target {
     /// TH3 0x05: 3 wavetable channels, no volume, one fixed instrument per channel.
     Th3V05,
     /// TH3 0x06: experimental 2 wavetable + 1 PCM/wavetable channel with
-    /// per-tick FX. Authored songs preview with canonical tables; imported files
-    /// keep their own tables verbatim. [`crate::th3::export`] still refuses it.
+    /// per-tick FX. Authored songs preview and export (experimental target) with
+    /// canonical tables; imported files keep their own tables verbatim and are
+    /// never re-exported.
     Th3V06,
 }
 

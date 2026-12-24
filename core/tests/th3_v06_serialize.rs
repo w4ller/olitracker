@@ -1,8 +1,8 @@
 //! In-memory 0x06 serializer: canonical authored assets -> exact TH3 bytes.
 //!
-//! The serializer is the Decision-21 preview/serialization path for authored
-//! songs. It is **not** an export target: `th3::export(Th3V06)` stays refused.
-//! These tests pin the byte layout independently (header, sections, directory
+//! The serializer is the Decision-21 authored path and, since Decision 27, the
+//! implementation behind the experimental `th3::export(Th3V06)` target. These
+//! tests pin the byte layout independently (header, sections, directory
 //! offsets, size), check content parity against the canonical asset builders,
 //! round-trip the bytes through the real importer and both playback paths, and
 //! verify the player-payload size guard surfaces a clear error.
