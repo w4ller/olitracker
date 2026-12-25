@@ -5,12 +5,14 @@
 //! does not support are greyed but never hidden or cleared. The keyboard is
 //! primary: arrows move (Left/Right across sub-column fields; Shift+arrows
 //! extend a cell-level rectangular selection), piano-style keys enter notes
-//! **on the note column only**, hex digits
+//! **on the note column only** (the note + the selected instrument; the cell
+//! volume is left empty/inherited and the cursor advances by the session
+//! `edit_step` rows (default 1), see [`OliTrackerApp::try_enter_note`]), hex digits
 //! enter instrument/volume/effect fields (shared keys `C`, `D`, `E`, `B`, `2`, `3`,
 //! `5`, `6`, `7` are digits there and never play — see [`key_target`]; instrument and
 //! effect fields are bytes that shift per keystroke, the volume field is one nibble
-//! that a keystroke sets), Delete clears, Tab writes OFF. Edits go through the
-//! `Song` and push an undo snapshot.
+//! that a keystroke sets, and hex entry never moves the cursor), Delete clears,
+//! Tab writes OFF. Edits go through the `Song` and push an undo snapshot.
 //!
 //! [`TargetProfile`]: olitracker_core::song::TargetProfile
 
@@ -28,7 +30,8 @@ use crate::app::{AuditionSource, EditFocus, FieldKind, OliTrackerApp};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyTarget {
     /// Piano note: auditions in both edit modes, and with EDIT ON is written into
-    /// the note column ([`OliTrackerApp::try_enter_note`] gates the write).
+    /// the note column ([`OliTrackerApp::try_enter_note`] gates the write and
+    /// advances the cursor by the session `edit_step` rows, default 1).
     Note,
     /// Hex nibble for the cursor field; written only with EDIT ON.
     Hex,
@@ -237,10 +240,13 @@ fn handle_input(app: &mut OliTrackerApp, ctx: &egui::Context) {
     let shift = ctx.input(|i| i.modifiers.shift);
 
     // Tab writes OFF into the current channel's note column (it replaced the old
-    // backtick binding). egui's Tab focus move is cancelled up front in
+    // backtick binding) and then advances the cursor by `edit_step` rows
+    // (default 1), like note entry (`try_enter_off`). egui's Tab focus move is
+    // cancelled up front in
     // `OliTrackerApp::update` (`absorb_tab_focus`) while editing; here we just
     // consume the key so it is handled once. Shift+Tab is unassigned but still
-    // consumed; column navigation is Left/Right only (below).
+    // consumed (no write, no move); column navigation is Left/Right only (below).
+    // With EDIT OFF `take_note`/`try_*` drop the write and the cursor stays put.
     if take_key_mod(ctx, egui::Modifiers::SHIFT, egui::Key::Tab) {
         // Shift+Tab: intentionally unassigned.
     } else if take_key(ctx, egui::Key::Tab) {
@@ -815,6 +821,183 @@ mod tests {
         let mut app = grid_app(0, true);
         press(&mut app, egui::Key::C);
         assert_eq!(cell(&app).note, Some(app.octave * 12 + 4));
+    }
+
+    #[test]
+    fn note_column_note_key_advances_one_row_and_leaves_volume_inherited() {
+        let mut app = grid_app(0, true);
+        app.song.instruments[0].volume = 7;
+        app.selection.instrument = 0;
+        // A block selection is collapsed by the note entry.
+        app.anchor = Some(crate::app::PatternCursor { row: 0, field: 0 });
+        press(&mut app, egui::Key::C);
+        let row = cell(&app);
+        assert_eq!(row.note, Some(app.octave * 12 + 4));
+        assert_eq!(row.instrument, Some(0), "the selected instrument is stamped");
+        assert_eq!(row.volume, None, "the instrument default is not stamped");
+        assert_eq!(
+            app.cursor,
+            crate::app::PatternCursor { row: 1, field: 0 },
+            "the note entry steps down one row, same channel and column"
+        );
+        assert_eq!(app.anchor, None, "the block selection collapses");
+    }
+
+    #[test]
+    fn note_column_note_key_writes_nothing_and_does_not_move_with_edit_off() {
+        let mut app = grid_app(0, false);
+        press(&mut app, egui::Key::C);
+        assert_eq!(cell(&app).note, None, "EDIT OFF: no note written");
+        assert_eq!(
+            app.cursor,
+            crate::app::PatternCursor { row: 0, field: 0 },
+            "EDIT OFF: the cursor stays put"
+        );
+    }
+
+    #[test]
+    fn hex_column_keys_write_and_do_not_move_the_cursor() {
+        let mut app = grid_app(2, true); // volume column
+        press(&mut app, egui::Key::C);
+        assert_eq!(cell(&app).volume, Some(0x0C));
+        assert_eq!(
+            app.cursor,
+            crate::app::PatternCursor { row: 0, field: 2 },
+            "hex entry stays on the row"
+        );
+    }
+
+    #[test]
+    fn tab_writes_off_and_advances_one_row() {
+        let mut app = grid_app(0, true);
+        app.selection.instrument = 0;
+        // A block selection is collapsed by the OFF entry.
+        app.anchor = Some(crate::app::PatternCursor { row: 0, field: 0 });
+        press(&mut app, egui::Key::Tab);
+        let row = cell(&app);
+        assert_eq!(row.note, Some(NOTE_PAUSE), "Tab writes OFF");
+        assert_eq!(row.instrument, None, "OFF stamps no instrument");
+        assert_eq!(row.volume, None, "OFF stamps no volume");
+        assert_eq!(
+            app.cursor,
+            crate::app::PatternCursor { row: 1, field: 0 },
+            "the OFF entry steps down one row, same channel and column"
+        );
+        assert_eq!(app.anchor, None, "the block selection collapses");
+    }
+
+    #[test]
+    fn tab_writes_off_and_advances_from_a_hex_sub_column() {
+        // Tab works from any sub-column: the OFF lands in that row's note column
+        // and the cursor keeps the sub-column while stepping down.
+        for local in [1usize, 2, 3, 4] {
+            let mut app = grid_app(local, true);
+            press(&mut app, egui::Key::Tab);
+            let row = cell(&app);
+            assert_eq!(row.note, Some(NOTE_PAUSE), "field {local}: OFF written");
+            assert_eq!(row.instrument, None, "field {local}: no instrument");
+            assert_eq!(row.volume, None, "field {local}: no volume");
+            assert_eq!(
+                app.cursor,
+                crate::app::PatternCursor { row: 1, field: local },
+                "field {local}: the cursor steps down keeping the sub-column"
+            );
+        }
+    }
+
+    #[test]
+    fn tab_writes_off_and_clamps_at_the_last_row() {
+        let mut app = grid_app(0, true);
+        let last = app.song.pattern_length - 1;
+        app.cursor = crate::app::PatternCursor { row: last, field: 0 };
+        press(&mut app, egui::Key::Tab);
+        let pat = app.pattern_of(0).unwrap();
+        assert_eq!(
+            app.song.row(0, pat, last).unwrap().note,
+            Some(NOTE_PAUSE),
+            "the OFF is still written on the last row"
+        );
+        assert_eq!(
+            app.cursor,
+            crate::app::PatternCursor { row: last, field: 0 },
+            "the cursor stays on the last row"
+        );
+    }
+
+    #[test]
+    fn tab_with_edit_off_writes_nothing_and_does_not_move() {
+        // EDIT OFF: Tab belongs to egui focus navigation, so the grid neither
+        // writes OFF nor advances the cursor.
+        let mut app = grid_app(0, false);
+        press(&mut app, egui::Key::Tab);
+        assert_eq!(cell(&app).note, None, "EDIT OFF: no OFF written");
+        assert_eq!(
+            app.cursor,
+            crate::app::PatternCursor { row: 0, field: 0 },
+            "EDIT OFF: the cursor stays put"
+        );
+    }
+
+    #[test]
+    fn shift_tab_with_edit_on_writes_nothing_and_does_not_move() {
+        // Shift+Tab is unassigned but swallowed while editing: it must not write
+        // OFF over an existing note and must not move the cursor.
+        let mut app = grid_app(0, true);
+        let pat = app.pattern_of(0).unwrap();
+        app.song.row_mut(0, pat, 0).unwrap().note = Some(36);
+        press_mod(&mut app, egui::Key::Tab, egui::Modifiers::SHIFT);
+        assert_eq!(cell(&app).note, Some(36), "Shift+Tab leaves the note alone");
+        assert_eq!(
+            app.cursor,
+            crate::app::PatternCursor { row: 0, field: 0 },
+            "Shift+Tab does not move the cursor"
+        );
+    }
+
+    #[test]
+    fn note_key_and_tab_advance_by_the_edit_step() {
+        // The keyboard path uses the app's `edit_step` session state in both
+        // entry routes (default 1 elsewhere).
+        let mut app = grid_app(0, true);
+        app.set_edit_step(4);
+        press(&mut app, egui::Key::C);
+        assert_eq!(cell(&app).note, Some(app.octave * 12 + 4));
+        assert_eq!(
+            app.cursor,
+            crate::app::PatternCursor { row: 4, field: 0 },
+            "the note key jumps edit_step rows"
+        );
+        press(&mut app, egui::Key::Tab);
+        let pat = app.pattern_of(0).unwrap();
+        assert_eq!(
+            app.song.row(0, pat, 4).unwrap().note,
+            Some(NOTE_PAUSE),
+            "Tab writes OFF on the row the note entry landed on"
+        );
+        assert_eq!(
+            app.cursor,
+            crate::app::PatternCursor { row: 8, field: 0 },
+            "Tab jumps edit_step rows too"
+        );
+    }
+
+    #[test]
+    fn an_empty_volume_cell_paints_the_dim_placeholder_not_a_value() {
+        // With no auto-stamped volume an empty cell must read as inherited (`..`
+        // in the dim empty colour), clearly distinct from an explicit value.
+        let mut app = grid_app(0, true);
+        let pat = app.pattern_of(0).unwrap();
+        assert_eq!(
+            field_display(&app, 0, 0, 2),
+            ("..".to_owned(), true, false),
+            "an empty volume is the dim placeholder"
+        );
+        app.song.row_mut(0, pat, 0).unwrap().volume = Some(0x0F);
+        assert_eq!(
+            field_display(&app, 0, 0, 2),
+            ("0F".to_owned(), false, false),
+            "an explicit volume paints as a value"
+        );
     }
 
     #[test]

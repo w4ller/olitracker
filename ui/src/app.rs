@@ -224,27 +224,43 @@ pub fn resolve_audition_instrument(
     }
 }
 
-/// Resolve the volume a previewed note would use: the cursor cell's volume when
-/// set (pattern source), otherwise the instrument's fixed default volume. Pure.
+/// Resolve the volume a previewed note would use. Pure.
+///
+/// * **List / editor sources:** the selected instrument's fixed default volume
+///   (the same level its editor and the list readout show).
+/// * **Pattern source:** the **cell → running level** chain the engine and the
+///   exporters play, because an empty (`None`) cell volume means "inherit": the
+///   cursor cell's own volume when set, otherwise the most recent explicit
+///   volume above the cursor in the same channel/pattern, otherwise `0xF` (the
+///   channel's start level). The instrument's fixed volume is deliberately *not*
+///   a pattern fallback: it never gates the cell volume (decision 1), so
+///   previewing a cell must sound the level the song actually plays.
 pub fn resolve_audition_volume(
     source: AuditionSource,
     cursor: AuditionCursor,
     song: &Song,
     instrument: usize,
 ) -> u8 {
-    let default_vol = song
-        .instruments
-        .get(instrument)
-        .map(|i| i.volume.min(15))
-        .unwrap_or(15);
-    if source == AuditionSource::Pattern {
-        if let Some(pat) = song.order_pattern(cursor.order, cursor.channel) {
-            if let Some(v) = song.row(cursor.channel, pat, cursor.row).and_then(|r| r.volume) {
-                return v.min(15);
+    match source {
+        AuditionSource::List => song
+            .instruments
+            .get(instrument)
+            .map(|i| i.volume.min(15))
+            .unwrap_or(15),
+        AuditionSource::Pattern => {
+            if let Some(pat) = song.order_pattern(cursor.order, cursor.channel) {
+                // The cursor cell wins, then the last explicit volume above it.
+                let mut r = cursor.row + 1;
+                while r > 0 {
+                    r -= 1;
+                    if let Some(v) = song.row(cursor.channel, pat, r).and_then(|row| row.volume) {
+                        return v.min(15);
+                    }
+                }
             }
+            15
         }
     }
-    default_vol
 }
 
 
@@ -826,6 +842,14 @@ pub struct OliTrackerApp {
     /// Whether keyboard data entry (notes/hex/OFF/Delete) is enabled. Toggled by
     /// Space; when off the cursor still moves but nothing is written.
     pub edit_mode: bool,
+    /// Rows the cursor advances after a **note** or **`OFF`** write with EDIT ON:
+    /// `0` stays on the row (the block selection still collapses), `1` moves to
+    /// the next row, `N` jumps `N` rows (clamped at the last pattern row by
+    /// [`Self::move_row`]). **Session state only** — never in `Song`, never saved
+    /// in `.olt`, never part of an undo snapshot (those clone `Song`). Default
+    /// `1`; set it through [`Self::set_edit_step`]. The UI control that would
+    /// expose it is deferred (no widget yet).
+    pub edit_step: u8,
     /// Deferred value of the transport pattern-length `DragValue`. The widget
     /// edits this buffer every frame (dragging/typing), but the destructive
     /// resize is only applied once, when the edit finishes (see
@@ -932,6 +956,7 @@ impl Default for OliTrackerApp {
             os_clipboard: None,
             octave: 3,
             edit_mode: true,
+            edit_step: 1,
             pattern_len_edit,
             current_order: 0,
             follow_playback: true,
@@ -1705,7 +1730,8 @@ impl OliTrackerApp {
     }
 
     /// Move the cursor across fields, wrapping to the adjacent row at the ends
-    /// when `wrap` is set (Tab / Shift-Tab).
+    /// when `wrap` is set. (Tab is `OFF`, so the pattern grid only calls this
+    /// unwrapped — Left/Right never leave the row.)
     pub fn move_field(&mut self, delta: isize, wrap: bool) {
         self.anchor = None;
         let total = self.total_fields() as isize;
@@ -1766,16 +1792,48 @@ impl OliTrackerApp {
         }
     }
 
+    /// Set how many rows note / `OFF` entry advances the cursor
+    /// ([`Self::edit_step`]).
+    ///
+    /// The value is clamped to `0..=255` (`u8::MAX`); `0` keeps the cursor on the
+    /// row (the block selection still collapses), `1` moves to the next row, `N`
+    /// jumps `N` rows and the resulting row is clamped at the last pattern row by
+    /// [`Self::move_row`]. Session state only — never saved, never an undo step.
+    /// Ready for a future toolbar control; no widget calls it yet (tests are
+    /// its only caller, hence the `dead_code` allow until that control lands).
+    #[allow(dead_code)]
+    pub fn set_edit_step(&mut self, step: usize) {
+        self.edit_step = step.min(u8::MAX as usize) as u8;
+    }
+
+    /// Advance the cursor after a note / `OFF` write (EDIT ON): by
+    /// [`Self::edit_step`] rows, same channel and sub-column, clamped at the last
+    /// pattern row, collapsing any active block selection. `edit_step == 0` only
+    /// collapses the selection and leaves the row where it is.
+    fn advance_after_entry(&mut self) {
+        self.move_row(self.edit_step as isize, false);
+    }
+
     /// Enter a note from a piano semitone offset (`0..=24`), honoring edit mode.
-    /// When edit mode is OFF nothing is written: note keys only preview the sound
-    /// (not implemented yet, so they are a no-op) while the cursor still moves.
+    ///
+    /// With edit mode ON the note is written into the cursor cell (see
+    /// [`Self::enter_note`]) and the cursor then advances by
+    /// [`Self::edit_step`] rows (default `1`) in the same channel and column
+    /// (clamped at the last pattern row, any block selection collapsed), so a
+    /// melody can be typed without pressing Down between notes. The key-up
+    /// audition release is keyed on the held key, not on the cursor, so the
+    /// previewed note still stops when the key is released. With edit mode OFF
+    /// nothing is written and the cursor does not move (the key only auditions);
+    /// an offset past the note range (`None`) is a no-op too.
     pub fn try_enter_note(&mut self, semitone: u8) {
         if !self.edit_mode {
             return;
         }
-        if let Some(note) = self.note_for_semitone(semitone) {
-            self.enter_note(note);
-        }
+        let Some(note) = self.note_for_semitone(semitone) else {
+            return;
+        };
+        self.enter_note(note);
+        self.advance_after_entry();
     }
 
     /// Enter one hex nibble, honoring edit mode (no write when OFF).
@@ -1786,9 +1844,18 @@ impl OliTrackerApp {
     }
 
     /// Write OFF/note-off to the cursor row, honoring edit mode.
+    ///
+    /// With edit mode ON the `OFF` is written into the cursor row's note column
+    /// (from any sub-column, see [`Self::enter_off`]) and the cursor then advances
+    /// by [`Self::edit_step`] rows (default `1`), exactly like
+    /// [`Self::try_enter_note`]: same channel and sub-column, clamped at the last
+    /// pattern row, any block selection collapsed, so a break can be typed
+    /// without pressing Down between `OFF`s. With edit mode OFF nothing is
+    /// written and the cursor does not move.
     pub fn try_enter_off(&mut self) {
         if self.edit_mode {
             self.enter_off();
+            self.advance_after_entry();
         }
     }
 
@@ -1801,31 +1868,35 @@ impl OliTrackerApp {
 
     /// Enter `note` (0..=95) into the cursor cell, snapshotting for undo.
     ///
-    /// Per decision 1, typing a note also stamps the **currently selected**
-    /// instrument into the cell and, when the cell's volume is still empty, the
-    /// instrument's fixed default volume. This is editor-only convenience: the
-    /// instrument volume never multiplies or gates the cell volume, so preview and
-    /// export are unaffected. When no instrument exists the note is written alone.
+    /// Per decision 1 (as revised) typing a note writes the **note** and the
+    /// **currently selected instrument** only: the cell volume is left exactly as
+    /// it was — `None` stays `None` ("inherit" the channel's running level, `0xF`
+    /// at song start) and an existing `Some(v)` is preserved. The instrument's
+    /// fixed volume is a list/editor default and is never stamped into cells, so
+    /// the written cell is the cell the engine and the exporters already play.
+    /// When no instrument exists the note is written alone. The cursor is not
+    /// moved here (`try_enter_note` advances it).
     pub fn enter_note(&mut self, note: u8) {
         let ins_index = self.selection.instrument;
-        // Only stamp an instrument (and its default volume) when one is selected.
+        // Only stamp an instrument when one is selected.
         let stamp = self
             .song
             .instruments
             .get(ins_index)
-            .map(|ins| (ins_index.min(u8::MAX as usize) as u8, ins.volume.min(15)));
+            .map(|_| ins_index.min(u8::MAX as usize) as u8);
         self.edit_current_cell(|row| {
             row.note = Some(note);
-            if let Some((idx, default_vol)) = stamp {
+            if let Some(idx) = stamp {
                 row.instrument = Some(idx);
-                if row.volume.is_none() {
-                    row.volume = Some(default_vol);
-                }
             }
         });
     }
 
     /// Enter a note-off/pause ([`NOTE_PAUSE`]) into the cursor cell.
+    ///
+    /// Only the note column of the cursor row is written: instrument and volume
+    /// are left exactly as they were. The cursor is not moved here
+    /// (`try_enter_off` advances it).
     pub fn enter_off(&mut self) {
         self.edit_current_cell(|row| row.note = Some(NOTE_PAUSE));
     }
@@ -1835,8 +1906,8 @@ impl OliTrackerApp {
     /// keystroke, like a tracker byte field. The **volume** field is a single
     /// nibble (`Row::volume`, documented `0..=15`), so a keystroke *sets* it —
     /// there is no high digit to shift in. (The old `(cur << 4 | digit).min(15)`
-    /// turned every keystroke into `15` on any non-empty cell, and typing a note
-    /// stamps the instrument's default volume, so the column looked dead.)
+    /// turned every keystroke into `15` on any non-empty cell, so the column
+    /// looked dead.) Hex entry never moves the cursor.
     pub fn enter_hex(&mut self, digit: u8) {
         let digit = digit & 0x0F;
         match self.field_kind(self.cursor_local()) {
@@ -4018,9 +4089,179 @@ mod tests {
     }
 
     #[test]
-    fn note_entry_writes_instrument_and_default_volume() {
-        // Typing a note stamps the selected instrument and its default volume when
-        // the cell volume is empty (decision 1, editor-only).
+    fn off_entry_writes_pause_only_and_advances_one_row() {
+        // `try_enter_off` (Tab): the OFF goes into the note column of the cursor
+        // row and the cursor steps down one row, like note entry. Instrument and
+        // volume are never stamped.
+        let mut app = blank();
+        app.selection.instrument = 0;
+        app.cursor = PatternCursor { row: 2, field: 0 };
+        app.try_enter_off();
+        let pat = app.pattern_of(0).unwrap();
+        let cell = app.song.row(0, pat, 2).unwrap();
+        assert_eq!(cell.note, Some(NOTE_PAUSE));
+        assert_eq!(cell.instrument, None, "no instrument is stamped on OFF");
+        assert_eq!(cell.volume, None, "no volume is stamped on OFF");
+        assert_eq!(
+            app.cursor,
+            PatternCursor { row: 3, field: 0 },
+            "the OFF entry steps down one row, keeping the channel and column"
+        );
+
+        // From a hex sub-column the OFF still lands in the note column and the
+        // cursor keeps that sub-column while stepping down.
+        app.cursor = PatternCursor { row: 4, field: 2 };
+        app.try_enter_off();
+        assert_eq!(note_at(&app, 4), Some(NOTE_PAUSE));
+        assert_eq!(app.song.row(0, pat, 4).unwrap().volume, None);
+        assert_eq!(app.cursor, PatternCursor { row: 5, field: 2 });
+    }
+
+    #[test]
+    fn off_entry_advances_one_row_and_collapses_the_selection() {
+        let mut app = blank();
+        // A block selection anchored two rows up, cursor on row 2's note column.
+        app.anchor = Some(cell(0, 0));
+        app.cursor = cell(2, 0);
+        app.try_enter_off();
+        let pat = app.pattern_of(0).unwrap();
+        assert_eq!(app.song.row(0, pat, 2).unwrap().note, Some(NOTE_PAUSE));
+        assert_eq!(app.cursor, PatternCursor { row: 3, field: 0 });
+        assert_eq!(app.anchor, None, "the block selection collapses");
+    }
+
+    #[test]
+    fn off_entry_clamps_the_advance_at_the_last_row() {
+        let mut app = blank();
+        let last = app.song.pattern_length - 1;
+        app.cursor = PatternCursor { row: last, field: 0 };
+        app.try_enter_off();
+        assert_eq!(note_at(&app, last), Some(NOTE_PAUSE), "the OFF is still written");
+        assert_eq!(app.cursor.row, last, "the cursor stays on the last row");
+        assert_eq!(app.cursor.field, 0, "the column is unchanged");
+    }
+
+    #[test]
+    fn edit_off_tab_neither_writes_nor_moves() {
+        let mut app = blank();
+        app.edit_mode = false;
+        app.cursor = PatternCursor { row: 2, field: 0 };
+        app.try_enter_off();
+        assert_eq!(note_at(&app, 2), None, "no OFF written with EDIT OFF");
+        assert_eq!(
+            app.cursor,
+            PatternCursor { row: 2, field: 0 },
+            "and no cursor advance either"
+        );
+        assert!(!app.undo.can_undo(), "no undo snapshot pushed when OFF");
+    }
+
+    #[test]
+    fn edit_step_defaults_to_one_and_clamps() {
+        // `edit_step` is session state: one row by default, settable over
+        // `0..=255` (no widget yet — `set_edit_step` is the entry point), and it
+        // never lives in the song.
+        let mut app = blank();
+        assert_eq!(app.edit_step, 1, "default advance is one row");
+        app.set_edit_step(4);
+        assert_eq!(app.edit_step, 4);
+        app.set_edit_step(0);
+        assert_eq!(app.edit_step, 0, "0 = stay on the row");
+        app.set_edit_step(1000);
+        assert_eq!(app.edit_step, u8::MAX, "clamped to 0..=255");
+    }
+
+    #[test]
+    fn zero_edit_step_writes_and_stays_on_the_row() {
+        let mut app = blank();
+        app.set_edit_step(0);
+        app.selection.instrument = 0;
+        // A block selection anchored two rows up still collapses.
+        app.anchor = Some(cell(0, 0));
+        app.cursor = cell(2, 0);
+        app.try_enter_note(0); // Z at octave 3 = C-3 (36)
+        assert_eq!(note_at(&app, 2), Some(36), "the note is still written");
+        assert_eq!(
+            app.cursor,
+            PatternCursor { row: 2, field: 0 },
+            "edit_step 0 keeps the cursor on the row"
+        );
+        assert_eq!(app.anchor, None, "the block selection collapses anyway");
+
+        app.anchor = Some(cell(0, 0));
+        app.try_enter_off();
+        assert_eq!(note_at(&app, 2), Some(NOTE_PAUSE), "the OFF is written");
+        assert_eq!(
+            app.cursor,
+            PatternCursor { row: 2, field: 0 },
+            "OFF obeys edit_step 0 as well"
+        );
+        assert_eq!(app.anchor, None, "and collapses the selection too");
+    }
+
+    #[test]
+    fn edit_step_jumps_multiple_rows_for_notes_and_off() {
+        let mut app = blank();
+        app.set_edit_step(4);
+        app.selection.instrument = 0;
+        app.cursor = PatternCursor { row: 2, field: 0 };
+        app.try_enter_note(0);
+        assert_eq!(note_at(&app, 2), Some(36));
+        assert_eq!(
+            app.cursor,
+            PatternCursor { row: 6, field: 0 },
+            "the note entry jumps edit_step rows in the same channel/column"
+        );
+
+        // From a hex sub-column OFF jumps the same way, lands in the note
+        // column and stamps no instrument or volume.
+        app.cursor = PatternCursor { row: 8, field: 2 };
+        app.try_enter_off();
+        let pat = app.pattern_of(0).unwrap();
+        let cell = app.song.row(0, pat, 8).unwrap();
+        assert_eq!(cell.note, Some(NOTE_PAUSE));
+        assert_eq!(cell.instrument, None);
+        assert_eq!(cell.volume, None);
+        assert_eq!(
+            app.cursor,
+            PatternCursor { row: 12, field: 2 },
+            "the OFF entry jumps edit_step rows keeping the sub-column"
+        );
+    }
+
+    #[test]
+    fn edit_step_clamps_the_advance_at_the_last_row() {
+        let mut app = blank();
+        app.set_edit_step(4);
+        let last = app.song.pattern_length - 1;
+        // A jump that would overshoot clamps on the last row.
+        app.cursor = PatternCursor { row: last - 2, field: 0 };
+        app.try_enter_note(0);
+        assert_eq!(note_at(&app, last - 2), Some(36), "the note is still written");
+        assert_eq!(app.cursor.row, last, "the jump clamps at the last row");
+
+        app.cursor = PatternCursor { row: last - 1, field: 2 };
+        app.try_enter_off();
+        assert_eq!(note_at(&app, last - 1), Some(NOTE_PAUSE));
+        assert_eq!(
+            app.cursor,
+            PatternCursor { row: last, field: 2 },
+            "OFF clamps the same way, keeping the sub-column"
+        );
+
+        // Even a maximal step (255 rows) clamps cleanly.
+        app.set_edit_step(u8::MAX as usize);
+        app.cursor = PatternCursor { row: 0, field: 0 };
+        app.try_enter_note(0);
+        assert_eq!(note_at(&app, 0), Some(36));
+        assert_eq!(app.cursor.row, last);
+    }
+
+    #[test]
+    fn note_entry_writes_instrument_and_leaves_volume_inherited() {
+        // Typing a note stamps the selected instrument only: the cell volume stays
+        // `None` ("inherit", decision 1 as revised) and never takes the
+        // instrument's fixed default volume.
         let mut app = blank();
         app.song.instruments[0].volume = 9;
         app.selection.instrument = 0;
@@ -4030,9 +4271,12 @@ mod tests {
         let cell = app.song.row(0, pat, 3).unwrap();
         assert_eq!(cell.note, Some(48));
         assert_eq!(cell.instrument, Some(0));
-        assert_eq!(cell.volume, Some(9), "default instrument volume applied");
+        assert_eq!(
+            cell.volume, None,
+            "the instrument default volume is not stamped into the cell"
+        );
 
-        // A cell that already has a volume keeps it (only empty volumes are filled).
+        // A cell that already has a volume keeps it.
         app.song.row_mut(0, pat, 4).unwrap().volume = Some(3);
         app.cursor = PatternCursor { row: 4, field: 0 };
         app.enter_note(50);
@@ -4040,6 +4284,78 @@ mod tests {
         assert_eq!(cell.note, Some(50));
         assert_eq!(cell.instrument, Some(0));
         assert_eq!(cell.volume, Some(3), "existing cell volume preserved");
+    }
+
+    #[test]
+    fn note_entry_advances_one_row_and_collapses_the_selection() {
+        let mut app = blank();
+        app.selection.instrument = 0;
+        // A block selection anchored two rows up, cursor on row 2's note column.
+        app.anchor = Some(cell(0, 0));
+        app.cursor = cell(2, 0);
+        app.try_enter_note(0); // Z at octave 3 = C-3 (36)
+        let pat = app.pattern_of(0).unwrap();
+        let typed = app.song.row(0, pat, 2).unwrap();
+        assert_eq!(typed.note, Some(36));
+        assert_eq!(typed.instrument, Some(0));
+        assert_eq!(typed.volume, None, "no volume is stamped");
+        assert_eq!(
+            app.cursor,
+            PatternCursor { row: 3, field: 0 },
+            "the cursor steps down one row, keeping the channel and column"
+        );
+        assert_eq!(app.anchor, None, "the block selection collapses");
+        assert_eq!(app.song.row(0, pat, 3).unwrap().note, None, "nothing else written");
+    }
+
+    #[test]
+    fn edit_off_note_entry_neither_writes_nor_moves() {
+        let mut app = blank();
+        app.edit_mode = false;
+        app.cursor = PatternCursor { row: 2, field: 0 };
+        app.try_enter_note(0);
+        assert_eq!(note_at(&app, 2), None, "no write with EDIT OFF");
+        assert_eq!(
+            app.cursor,
+            PatternCursor { row: 2, field: 0 },
+            "and no cursor advance either"
+        );
+        assert!(!app.undo.can_undo(), "no undo snapshot pushed when OFF");
+    }
+
+    #[test]
+    fn note_entry_clamps_the_advance_at_the_last_row() {
+        let mut app = blank();
+        let last = app.song.pattern_length - 1;
+        app.cursor = PatternCursor { row: last, field: 0 };
+        app.try_enter_note(0);
+        assert_eq!(note_at(&app, last), Some(36), "the note is still written");
+        assert_eq!(app.cursor.row, last, "the cursor stays on the last row");
+        assert_eq!(app.cursor.field, 0, "the column is unchanged");
+    }
+
+    #[test]
+    fn note_entry_past_the_note_range_writes_and_moves_nothing() {
+        let mut app = blank();
+        app.octave = 7;
+        app.cursor = PatternCursor { row: 5, field: 0 };
+        // 7 * 12 + 24 = 108 > 95: no note for this offset.
+        app.try_enter_note(24);
+        assert_eq!(note_at(&app, 5), None);
+        assert_eq!(app.cursor, PatternCursor { row: 5, field: 0 });
+        assert!(!app.undo.can_undo(), "nothing was edited");
+    }
+
+    #[test]
+    fn hex_entry_never_moves_the_cursor() {
+        let mut app = blank();
+        app.cursor = PatternCursor { row: 2, field: 1 }; // instrument column
+        app.try_enter_hex(0x1);
+        app.try_enter_hex(0x2);
+        assert_eq!(app.cursor, PatternCursor { row: 2, field: 1 });
+        app.cursor.field = 2; // volume column
+        app.try_enter_hex(0xF);
+        assert_eq!(app.cursor, PatternCursor { row: 2, field: 2 });
     }
 
     #[test]
@@ -5071,10 +5387,54 @@ mod tests {
             resolve_audition_instrument(AuditionSource::Pattern, cursor, &app.song, 0),
             Some(1)
         );
-        // Volume: no cell volume set -> the instrument's default volume (12).
+        // Volume: no cell volume set and none above -> the channel's start level
+        // (15). The instrument's fixed volume (12) is a list/editor default, never
+        // a pattern fallback (decision 1 as revised).
         assert_eq!(
             resolve_audition_volume(AuditionSource::Pattern, cursor, &app.song, 1),
-            12
+            15
+        );
+    }
+
+    #[test]
+    fn audition_pattern_volume_inherits_the_last_explicit_volume_above() {
+        let mut app = blank();
+        let pat = app.pattern_of(0).unwrap();
+        app.song.row_mut(0, pat, 1).unwrap().volume = Some(6);
+        app.song.row_mut(0, pat, 4).unwrap().volume = Some(11);
+        app.song.instruments[0].volume = 4; // never a pattern fallback
+        app.audition_source = AuditionSource::Pattern;
+
+        // The cell's own volume wins.
+        app.cursor = PatternCursor { row: 4, ..Default::default() };
+        let cursor = app.audition_cursor();
+        assert_eq!(
+            resolve_audition_volume(AuditionSource::Pattern, cursor, &app.song, 0),
+            11
+        );
+
+        // An empty volume cell inherits the last explicit volume above it.
+        app.cursor = PatternCursor { row: 6, ..Default::default() };
+        let cursor = app.audition_cursor();
+        assert_eq!(
+            resolve_audition_volume(AuditionSource::Pattern, cursor, &app.song, 0),
+            11,
+            "row 6 inherits row 4's 11"
+        );
+        app.cursor = PatternCursor { row: 3, ..Default::default() };
+        let cursor = app.audition_cursor();
+        assert_eq!(
+            resolve_audition_volume(AuditionSource::Pattern, cursor, &app.song, 0),
+            6,
+            "row 3 inherits row 1's 6"
+        );
+
+        // Nothing above row 0: the channel start level (15), not the instrument's 4.
+        app.cursor = PatternCursor { row: 0, ..Default::default() };
+        let cursor = app.audition_cursor();
+        assert_eq!(
+            resolve_audition_volume(AuditionSource::Pattern, cursor, &app.song, 0),
+            15
         );
     }
 
@@ -5874,9 +6234,11 @@ mod tests {
 
     #[test]
     fn volume_column_takes_a_hex_digit_after_a_typed_note() {
-        // The desktop repro: typing a note stamps the instrument's default volume
-        // (15), and the old `(cur << 4 | digit).min(15)` then turned every later
-        // keystroke back into 15, so the column looked dead.
+        // The desktop repro: a note entry used to stamp the instrument's default
+        // volume (15) and the old `(cur << 4 | digit).min(15)` turned every later
+        // keystroke back into 15, so the column looked dead. Now the typed note
+        // leaves the volume empty (inherit) and steps the cursor down one row; the
+        // volume column still sets one nibble per hex key.
         let ctx = egui::Context::default();
         let mut app = blank();
         app.cursor = PatternCursor { row: 1, field: 0 };
@@ -5884,15 +6246,23 @@ mod tests {
         press_frame(&mut app, &ctx, egui::Key::C);
         let typed = cell_at(&app, 1);
         assert_eq!(typed.note, Some(app.octave * 12 + 4));
-        assert_eq!(typed.volume, Some(15), "the note stamps the instrument volume");
+        assert_eq!(typed.volume, None, "no instrument volume is stamped");
+        assert_eq!(app.cursor.row, 2, "the note entry advanced one row");
 
-        // Walk to the volume column with the real arrow path.
+        // Walk back up to the typed row and across to its volume column with the
+        // real arrow path.
+        press_frame(&mut app, &ctx, egui::Key::ArrowUp);
+        assert_eq!(app.cursor.row, 1);
         press_frame(&mut app, &ctx, egui::Key::ArrowRight);
         press_frame(&mut app, &ctx, egui::Key::ArrowRight);
         assert_eq!(app.field_kind(app.cursor_local()), FieldKind::Volume);
 
         press_frame(&mut app, &ctx, egui::Key::Num5);
-        assert_eq!(cell_at(&app, 1).volume, Some(5), "5 on a volume of 15");
+        assert_eq!(
+            cell_at(&app, 1).volume,
+            Some(5),
+            "5 on an empty (inherited) volume"
+        );
         press_frame(&mut app, &ctx, egui::Key::Num0);
         assert_eq!(cell_at(&app, 1).volume, Some(0), "0 is a real volume");
         press_frame(&mut app, &ctx, egui::Key::F);
