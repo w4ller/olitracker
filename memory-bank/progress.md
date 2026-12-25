@@ -1314,6 +1314,78 @@
       workspace cargo, catalog `--check`, root 2 `run_tests.py` green. Docs:
       `DECISIONS.md` 12/26, `UI_SPEC.md` Export popup, `EXPORT_MATRIX.md`.
 
+- [x] **Note-entry refinement (decision 1 erratum) — no auto-stamped volume,
+      cursor advances.** `app::enter_note` now writes only the note + the
+      selected instrument: an empty (`Row::volume == None`) cell stays empty
+      ("inherit" the channel's running level, `0xF` at song start — the
+      engine/exporter semantics), an existing `Some(v)` is kept; the
+      instrument's fixed volume is a list/editor default only.
+      `app::try_enter_note` steps the cursor one row down after the write (same
+      channel/column, clamped at the last pattern row, block selection
+      collapsed; EDIT OFF writes nothing and moves nothing, an out-of-range
+      offset is a no-op, hex entry never moves). `resolve_audition_volume` for
+      `AuditionSource::Pattern` follows the same running level (cursor cell →
+      last explicit volume above the cursor in that channel/pattern → `0xF`);
+      only `AuditionSource::List` keeps the instrument's fixed volume, so a
+      pattern preview sounds what the song plays. No model/`.olt`/TH3/timing/
+      player change. Tests: `note_entry_writes_instrument_and_leaves_volume_inherited`
+      (renamed), `note_entry_advances_one_row_and_collapses_the_selection`,
+      `edit_off_note_entry_neither_writes_nor_moves`,
+      `note_entry_clamps_the_advance_at_the_last_row`,
+      `note_entry_past_the_note_range_writes_and_moves_nothing`,
+      `hex_entry_never_moves_the_cursor`,
+      `audition_pattern_volume_inherits_the_last_explicit_volume_above`,
+      `windows::pattern::tests::note_column_note_key_advances_one_row_and_leaves_volume_inherited`,
+      `note_column_note_key_writes_nothing_and_does_not_move_with_edit_off`,
+      `hex_column_keys_write_and_do_not_move_the_cursor`,
+      `an_empty_volume_cell_paints_the_dim_placeholder_not_a_value`;
+      `volume_column_takes_a_hex_digit_after_a_typed_note` reworked for the
+      advancing cursor. Workspace tests green (246 UI). Docs: `DECISIONS.md`
+      decision 1 erratum, `UI_SPEC.md` Conventions / Pattern window / history.
+
+- [x] **`Tab` (`OFF`) advances the cursor one row, like note entry.**
+      `app::try_enter_off` keeps `enter_off`'s write (only the cursor row's note
+      column becomes `OFF`; no instrument, no volume) and then calls
+      `move_row(1, false)`: same channel and sub-column, clamped at the last
+      pattern row, block selection collapsed. Guards unchanged — with EDIT OFF
+      (or a focused text field / open dialog) `Tab` keeps its egui focus
+      navigation and neither writes nor moves (`pattern_captures_tab`,
+      `absorb_tab_focus`), and `Shift+Tab` stays unassigned/swallowed with no
+      write and no move. Tests (+9, 255 UI): app
+      `off_entry_writes_pause_only_and_advances_one_row` (note column and a hex
+      sub-column), `off_entry_advances_one_row_and_collapses_the_selection`,
+      `off_entry_clamps_the_advance_at_the_last_row`,
+      `edit_off_tab_neither_writes_nor_moves`; `windows::pattern`
+      `tab_writes_off_and_advances_one_row`,
+      `tab_writes_off_and_advances_from_a_hex_sub_column`,
+      `tab_writes_off_and_clamps_at_the_last_row`,
+      `tab_with_edit_off_writes_nothing_and_does_not_move`,
+      `shift_tab_with_edit_on_writes_nothing_and_does_not_move`.
+      Docs: `DECISIONS.md` decision 1 erratum, `UI_SPEC.md` Keyboard (Notes /
+      Data / Tab-focus), Note entry, Pattern window actions, note-entry
+      refinement paragraph. UI only: no model/`.olt`/TH3/timing/player change.
+
+- [x] **Configurable note/`OFF` advance: `edit_step` session state (default 1).**
+      New `OliTrackerApp::edit_step: u8` (default `1`) replaces the hardcoded
+      one-row advance: both `try_enter_note` and `try_enter_off` now call the
+      shared `advance_after_entry` → `move_row(edit_step as isize, false)`
+      (same channel/sub-column, clamped at `pattern_length - 1`, block selection
+      collapsed). `edit_step == 0` writes the note/`OFF` and collapses the
+      selection while the cursor stays on the row; `N` jumps `N` rows; overshoot
+      clamps. `set_edit_step(usize)` clamps to `0..=255` (`u8::MAX`) — ready for
+      a future toolbar control, **no widget added yet**. Session/UI state only:
+      never in `Song`, never in `.olt`, never in an undo snapshot (the undo
+      stack clones `Song`). EDIT OFF and hex entry still never move. Tests (+5,
+      260 UI): `app::tests::edit_step_defaults_to_one_and_clamps`,
+      `zero_edit_step_writes_and_stays_on_the_row`,
+      `edit_step_jumps_multiple_rows_for_notes_and_off`,
+      `edit_step_clamps_the_advance_at_the_last_row`,
+      `windows::pattern::tests::note_key_and_tab_advance_by_the_edit_step`.
+      Docs: `UI_SPEC.md` Keyboard (Notes/Data/Tab-focus), Note entry (new
+      **Edit step** paragraph), Pattern window actions, refinement paragraph;
+      `DECISIONS.md` decision 1 erratum. UI only: no core/`.olt`/TH3/timing/
+      player/catalog change.
+
 ## In progress
 - [ ] Emulated 0x03/0x04 rollout (Decision 21): Phase A audit, then fixture
       pinning and UI/cross-validation wiring.
@@ -1333,10 +1405,10 @@
 - [ ] User smoke test of the pattern key routing: on a hex column `C D E B 2 3 5 6 7`
       write the digit and stay silent; on the note column they still play; EDIT OFF
       stays silent on hex columns; the instrument/sample editors keep auditioning.
-- [ ] User smoke test of **volume entry** after the `7e5ce60` fix: type a note
-      (which stamps volume 15), move to `vl`, and press `0-9 A-F` — the value must
-      change on every keystroke (a volume key *sets* the nibble; `0` is a real
-      volume).
+- [ ] User smoke test of **volume entry** after the `7e5ce60` fix and the
+      note-entry refinement: typing a note leaves `vl` empty (`..`, inherited) and
+      steps the cursor one row down; `vl` then takes `0-9 A-F` with one nibble per
+      key (`0` is a real volume) and the cursor does not move.
 - [ ] User smoke test of the **unsaved-changes guard**: edit a pattern (the
       window title shows `olitracker *`), then File → New / Open / Import `.bin` /
       Quit and the window X each open the "Save changes?" modal; Cancel keeps the

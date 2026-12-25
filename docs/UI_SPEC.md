@@ -76,9 +76,13 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   model (0..=95 semitone, 96 = OFF; `C-3` = note `36` = the player's reference note,
   `freq::REF_NOTE`). They are stored/edited as names, never as TH3 frequency
   counters (decision 16).
-- A cell field that is `None` is empty/inherited. The editor displays the
-  resolved/inherited value greyed, and an explicitly set value normally. There
-  are no separate "set" flags (decision 3).
+- A cell field that is `None` is empty/inherited. The grid paints it as the
+  greyed `..` placeholder (never as a value) and paints an explicitly set value
+  normally; there are no separate "set" flags (decision 3). For the **volume**
+  field that means: `..` = inherit the channel's running level (`0F` at song
+  start, the engine/exporter semantics), a two-digit hex value = an explicit
+  level. The instrument's fixed volume is a list/editor default only and is
+  never written into a cell (decision 1 erratum).
 - Columns unsupported by the current target are greyed but never cleared
   (decision 4). The set of supported columns comes from `TargetProfile`
   (decision 11).
@@ -95,7 +99,12 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
     cursor exactly as before.
   - **Notes:** lower row `Z S X D C V G B H N J M` is the base octave; upper row
     `Q 2 W 3 E R 5 T 6 Y 7 U I` is one octave higher (`Q` = `C` of base+1). Base
-    octave defaults to 3 (`Z` = `C-3`, `Q` = `C-4`).
+    octave defaults to 3 (`Z` = `C-3`, `Q` = `C-4`). With EDIT ON a note key
+    writes the note + selected instrument and advances the cursor by the
+    session `edit_step` rows — **one row down** by default — in the same
+    channel/column (see **Note entry** above); `Tab` (which writes `OFF`)
+    advances the same way; hex keys never move the cursor, and Delete leaves it
+    where it is.
   - **Column rule (hex digits vs note keys):** the **cursor column decides the key
     map before the note-key table is consulted** (`windows::pattern::key_target`,
     pure and unit-tested). On the **note** column a piano key enters a note
@@ -111,10 +120,14 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
     **effect** fields are bytes, so a keystroke shifts the value left by four bits
     (`1` then `2` = `0x12`); the **volume** field is a **single nibble**
     (`Row::volume` is `0..=15`), so a keystroke **sets** it (`C` = 12, `0` = a real
-    volume 0 — there is no high digit to shift in). Tab writes `OFF` into the
-    cursor's note column from any column (see **Tab / focus** below); Delete
-    clears. Space toggles **edit mode** (OFF = note/hex keys do not write; the
-    cursor still moves). The toolbar shows `EDIT ON`/`OFF`.
+    volume 0 — there is no high digit to shift in). Hex entry never moves the
+    cursor. Tab writes `OFF` into the cursor's note column from any column and
+    advances the cursor by the session `edit_step` rows (default **one row
+    down**), exactly like note entry (see **Tab / focus** below); Delete clears.
+    Space toggles **edit mode** (OFF =
+    note/hex keys do not write and neither a note key nor Tab advances the
+    cursor; the cursor still moves with the arrows). The toolbar shows
+    `EDIT ON`/`OFF`.
   - **Keyboard audition:** the note keys sound through the preview voices, but only
     where they would also write a note: outside the pattern grid (lists,
     instrument/wavetable/sample editors — the audition source is then the selected
@@ -123,19 +136,27 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
     source: while the pattern grid has focus it receives the keys
     (`windows::pattern::handle_input`), so a hex column stays silent even when a
     list/editor is the audition source — that source only picks the instrument,
-    volume and channel the preview resolves (`List` = selected item, `Pattern` =
-    cursor cell). Nothing auditions while a text field, the file browser or a
-    modal dialog (yes/no confirmation, "save changes?") owns the keyboard.
+    volume and channel the preview resolves (`List` = selected item and its
+    fixed default volume; `Pattern` = the cursor cell's instrument and the volume
+    the cell plays: its own volume, else the last explicit volume above it in
+    that channel/pattern, else `0F`). Nothing auditions while a text field, the
+    file browser or a modal dialog (yes/no confirmation, "save changes?") owns
+    the keyboard.
     Octave keys, Tab, Backspace/Delete, arrows and the clipboard
     shortcuts are column independent; a key-up always releases the voice its
     key-down started, even if the cursor moved to another column meanwhile.
   - **Tab / focus:** while edit mode is ON and the pattern has the keyboard (no
-    text field focused, no dialog open), Tab writes `OFF` and does **not** move
-    egui keyboard focus; Shift+Tab is unassigned and is likewise swallowed. With
-    edit mode OFF — or when a text field / dialog has focus — Tab and Shift+Tab
-    keep their normal egui focus navigation. (egui 0.27 resolves the Tab focus
-    move in `begin_pass`, before `update`, so the editor cancels it there rather
-    than consuming the key.)
+    text field focused, no dialog open), Tab writes `OFF` into the cursor row's
+    note column (from any sub-column) and then advances the cursor by the
+    session `edit_step` rows (default **one row down**) in the same channel and
+    sub-column (clamped at the last pattern row, any block selection
+    collapsed), exactly like note entry; it does **not** move
+    egui keyboard focus. Shift+Tab is unassigned and is likewise swallowed — it
+    writes no `OFF` and does not move the cursor. With edit mode OFF — or when a
+    text field / dialog has focus — Tab and Shift+Tab keep their normal egui
+    focus navigation and the grid neither writes nor moves. (egui 0.27 resolves
+    the Tab focus move in `begin_pass`, before `update`, so the editor cancels it
+    there rather than consuming the key.)
   - **Clipboard:** Ctrl+C / Ctrl+X / Ctrl+V copy/cut/paste only the selected
     rectangular block of sub-column cells (a collapsed selection is a single
     cell). Copy/Cut also publish the block as OS clipboard text — one line per
@@ -214,9 +235,41 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
     per-channel mute remains the measured-engine mix switch. When the 10 s
     buffer ends the stream returns to true silence; press Play to render it
     again.
-  - **Note entry:** typing a note also stamps the **selected instrument** into the
-    cell and, when the cell volume is empty, that instrument's default volume
-    (decision 1; editor-only, never gates export).
+  - **Note entry:** typing a note (EDIT ON) writes the **note** and stamps the
+    **selected instrument** into the cell, then advances the cursor by the
+    session `edit_step` rows (default **one row down**, see **Edit step** below)
+    in the same channel and column (clamped at the last pattern row, any
+    block selection collapsed) so a melody can be typed without pressing Down.
+    The cell **volume is left exactly as it was**: `None` stays `None` (inherit
+    the channel's running level) and an existing `Some(v)` is preserved — the
+    instrument's fixed volume is a list/editor default only and is never stamped
+    into cells (decision 1 and its erratum). With EDIT OFF a note key neither
+    writes nor moves the cursor (it only auditions), and an offset past the note
+    range (`B-7` reached) is a no-op. Hex entry never moves the cursor. A
+    pattern-source preview resolves the volume the way the song plays: the
+    cursor cell's volume, else the last explicit volume above the cursor in that
+    channel/pattern, else `0F` (a list/editor preview uses the instrument's
+    fixed volume). The key's own preview is resolved **before** the write and
+    the advance (`handle_audition_keys` runs before `windows::pattern::show`),
+    so a note key sounds the row it was typed into, and key-up still releases
+    the voice its key-down started.
+    **`OFF` (`Tab`) follows the same rule:** with EDIT ON it writes `OFF` into
+    the cursor row's note column (from any sub-column, stamping no instrument or
+    volume) and then advances the cursor by the same `edit_step` rows (default
+    one row) in the same channel and sub-column (clamped, block selection
+    collapsed); with EDIT OFF, or when a text field / dialog owns the keyboard,
+    `Tab` keeps its egui focus navigation and nothing is written or moved, and
+    Shift+Tab never writes or moves.
+    **Edit step (`OliTrackerApp::edit_step`, session state):** the row advance
+    after a note or `OFF` write is configurable. `edit_step` is an internal
+    session-only counter, default `1`; `0` writes and stays on the row (the block
+    selection still collapses), `N` jumps `N` rows, and any jump that would
+    overshoot clamps on the last pattern row. `set_edit_step` clamps to
+    `0..=255`. It is never a `Song` field, never written to `.olt` and never
+    part of an undo snapshot (the undo stack clones `Song`); EDIT OFF and hex
+    entry never advance the cursor whatever the step. **No UI control exposes it
+    yet** — the toolbar widget is deferred, so users currently always get the
+    default of one row.
   - **Focus:** clicking anywhere in the **Pattern** or **Orders** grid clears any
     egui text-field/DragValue focus (BPM, pattern length, …) so the tracker
     shortcuts resume immediately; pressing Enter/Escape inside those fields also
@@ -319,10 +372,16 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   volume, and `effect_columns` effects (type + parameter), each field `Option`
   (`None` = empty/inherited, decision 3).
 - **Actions:** cursor navigation; note/instrument/volume/effect entry (a typed
-  note stamps the selected instrument + default volume, see conventions; the
-  volume byte is one nibble, so a hex key sets it while instrument/effect bytes
-  shift); `OFF` / empty; cell-block select, copy, paste, delete (only the
-  selected sub-column fields; a collapsed selection is a single-cell operation);
+  note stamps the selected instrument only and advances the cursor by the
+  session `edit_step` rows, default one row down, leaving the cell volume
+  empty/inherited — see **Note entry** under
+  conventions; the volume byte is one nibble, so a hex key sets it while
+  instrument/effect bytes shift, and hex entry never moves the cursor); `OFF` /
+  empty (Tab writes `OFF` into the row's note column and, like note entry,
+  advances the cursor by `edit_step` rows, default one row down); cell-block
+  select, copy, paste, delete (only
+  the selected sub-column fields; a collapsed selection is a single-cell
+  operation);
   **insert row** / **delete row** via the `+row`/`-row` toolbar buttons (shift
   the rows, keep the global length — `Song::insert_row`/`Song::delete_row`);
   effect-column count via the `fx cols` control; column greying driven by the
@@ -864,8 +923,10 @@ resize (the DragValue buffer is committed once on release so intermediate values
 never truncate rows), one-octave-apart note rows (default octave 3), numpad `/`/`*`
 octave via text events, Tab = `OFF`, Enter toggling playback, Space toggling edit
 mode, clipboard via `Event::Copy`/`Cut`/`Paste`, and the playing-order highlight +
-follow. Step 8c then implemented: note entry that stamps the selected instrument +
-default volume; **play from cursor** / **play from order start** (`Engine::with_start`);
+follow. Step 8c then implemented: note entry that stamps the selected instrument
+(since revised to leave the cell volume inherited and advance the cursor — see
+the note-entry refinement below); **play from cursor** / **play from order start**
+(`Engine::with_start`);
 **insert/delete row** (`Song::insert_row`/`delete_row`); real **lists** editing
 (add/duplicate/delete/rename, referenced-delete confirmation, reindex-safe
 `Song::remove_*`); the **instrument editor**; the working **export popup**
@@ -910,3 +971,29 @@ mode** one / entire row) in `windows/orders.rs`. Model helpers added:
 uses two digits, clamps to existing patterns, never exceeds `0xFF`, and is
 gated behind no dialog/browser/text field; no TH3 layout, timing, player,
 `.olt` format or exporter change.
+
+**Note-entry refinement** (decision 1 erratum): typing a note no longer stamps
+the instrument's fixed volume into the cell. `OliTrackerApp::enter_note` writes
+only the note + the selected instrument — an empty (`None`) cell volume stays
+empty, i.e. "inherit" the running level the engine and exporters already play,
+and an existing `Some(v)` is kept — and `try_enter_note` then advances the cursor
+by the session `edit_step` rows (**one row down** by default) in the same
+channel/column (clamped at the last pattern row,
+any block selection collapsed; EDIT OFF writes nothing and moves nothing, hex
+entry never moves the cursor). `resolve_audition_volume` for the **pattern**
+source follows the same running level (cursor cell → last explicit volume above
+the cursor in that channel/pattern → `0F`); only a list/editor source keeps the
+instrument's fixed volume. **`OFF` (`Tab`) matches note entry:** `try_enter_off`
+writes `OFF` into the cursor row's note column (from any sub-column, stamping no
+instrument or volume) and then advances the cursor by the same `edit_step` rows
+through the shared `advance_after_entry` (`move_row(edit_step as isize, false)`,
+clamped at the last pattern row, block selection collapsed), so a break can be
+typed without pressing Down. The guards are
+unchanged: EDIT OFF — or a focused text field / open dialog — keeps Tab as egui
+focus navigation and neither writes nor moves, and Shift+Tab stays
+unassigned/swallowed with no write and no move. The hardcoded one-row step was
+then lifted into `OliTrackerApp::edit_step` (session state, default `1`,
+`set_edit_step` clamped to `0..=255`; `0` stays on the row, `N` jumps `N` rows,
+overshoot clamps on the last row) — never a `Song` field, never saved in `.olt`,
+never part of undo — with no UI widget wired to it yet. Pure UI change: no model
+field, TH3 byte, timing, player or `.olt` change.

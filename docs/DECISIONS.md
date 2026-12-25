@@ -16,9 +16,28 @@ byte-identical.
    *Consequence:* `Instrument { name, source: InstrumentSource, volume: u8 }`
    with `InstrumentSource = Wavetable(usize) | Sample(usize)`.
 
-   *Volume semantics:* the instrument fixed volume is only a **default the
-   editor applies when a note is entered**. It must never multiply or gate the
-   cell volume, so neither preview nor export changes (Q3).
+   *Volume semantics:* the instrument fixed volume is a **list/editor default
+   only**. It must never multiply or gate the cell volume, so neither preview
+   nor export changes (Q3).
+
+   *Erratum (note entry):* the first implementation also **stamped** that
+   default into the cell volume when a note was typed into a cell with an empty
+   volume. That is reverted: note entry writes the **note and the selected
+   instrument only**. `Row::volume` keeps its meaning — `None` = **inherit** the
+   channel's running level (`0xF` at song start, the engine/exporter semantics)
+   and an existing `Some(v)` is untouched — and the note entry now advances the
+   cursor one row down in the same channel/column (clamped at the last row, any
+   block selection collapsed) so melodies can be typed without pressing Down.
+   `OFF` (`Tab`) follows the same rule: it writes `OFF` into the row's note
+   column (no instrument, no volume) and steps the cursor one row down the same
+   way; Shift+Tab writes nothing and does not move, and with edit mode OFF Tab
+   stays egui focus navigation (no write, no move).
+   The advance is the session-only `OliTrackerApp::edit_step` (default `1`, no
+   UI control yet): it is not a `Song` field, is never saved in `.olt` and never
+   part of undo — so this stays a UI-only concern, not a format or model change.
+   A pattern-source audition resolves the volume the same way the song plays
+   (cell → last explicit volume above the cursor → `0xF`); only a list/editor
+   audition uses the instrument's fixed volume.
 
 2. **Flat lists, no folders.** Instruments, wavetables and samples are three
    flat named lists. An instrument *references* a wavetable/sample by index.

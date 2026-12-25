@@ -258,8 +258,14 @@ variant-aware (0x03/0x04/0x05). 0x03 stays byte-identical (snapshot green).
 Richer editing across the windows, no new dependencies (commits `4f57155`,
 `fe382ae`, `2dbf31a`, `da2c84f`, `86856c8`, `293d978`, `658120f`, `899eefa`):
 
-- Note entry stamps the selected instrument + its default volume when the cell
-  volume is empty (decision 1, editor-only).
+- Note entry stamps the selected instrument when the cell volume is empty
+  (decision 1, editor-only). **Superseded** by the note-entry refinement: a note
+  now writes the note + selected instrument only (cell volume stays empty =
+  inherit) and steps the cursor one row down; `Tab` (`OFF`) does the same (writes
+  `OFF` to the row's note column, then steps down one row; Shift+Tab and EDIT
+  OFF neither write nor move); the advance is now the session-only
+  `OliTrackerApp::edit_step` (default `1`, `0` = stay, `N` = jump `N` rows,
+  `set_edit_step` clamped to `0..=255`, no UI control yet); see `progress.md`.
 - `Engine::with_start(song, host_rate, loop, order, row)` (clamps into range, no
   scan-back); `new` delegates to it. Transport: Play / **Play here** (cursor) /
   **Play order** / Stop via `start_playback_at`.
