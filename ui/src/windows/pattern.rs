@@ -1608,6 +1608,36 @@ mod tests {
         assert_eq!(app.cursor, PatternCursor { row: 2, field: 0 });
     }
 
+    #[test]
+    fn ctrl_a_extends_only_the_current_column_to_every_row() {
+        let mut app = grid_app(0, true);
+        let last_row = app.song.pattern_length - 1;
+        app.cursor = PatternCursor { row: 3, field: 0 };
+        press_mod(&mut app, egui::Key::A, egui::Modifiers::COMMAND);
+        assert_eq!(
+            app.selection_bounds(),
+            SelectionBounds {
+                row0: 0,
+                row1: last_row,
+                field0: 0,
+                field1: 0
+            },
+            "Ctrl+A covers every row of the cursor sub-column only"
+        );
+        assert_eq!(app.cursor, PatternCursor { row: last_row, field: 0 });
+        assert!(app.focus == EditFocus::Pattern);
+    }
+
+    #[test]
+    fn ctrl_a_is_ignored_when_the_pattern_grid_does_not_have_focus() {
+        let mut app = grid_app(0, true);
+        app.focus = EditFocus::Orders;
+        app.cursor = PatternCursor { row: 2, field: 1 };
+        press_mod(&mut app, egui::Key::A, egui::Modifiers::COMMAND);
+        assert_eq!(app.anchor, None, "Ctrl+A must not hijack Orders focus");
+        assert_eq!(app.cursor, PatternCursor { row: 2, field: 1 });
+    }
+
     /// Run one real `show` frame with a large viewport and an optional key event.
     fn show_frame(
         app: &mut OliTrackerApp,

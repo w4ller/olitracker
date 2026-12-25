@@ -344,6 +344,26 @@ impl SelectionRect {
         let cursor = step_cell(cursor, delta_row, delta_field, rows, fields);
         Self { anchor, cursor }
     }
+
+    /// Column-preserving select-all: stretch the rectangle vertically over
+    /// every row (`anchor.row = 0`, `cursor.row = rows - 1`, clamped to `0` for
+    /// an empty grid) while leaving both fields untouched. The horizontal span
+    /// stays exactly the current selection's columns (or the single cursor
+    /// column when the selection is collapsed), a reversed horizontal drag
+    /// keeps its direction (`anchor.field > cursor.field`), and repeated calls
+    /// are idempotent so they cannot leak into adjacent columns.
+    pub fn expanded_to_all_rows(&self, rows: usize) -> Self {
+        Self {
+            anchor: PatternCursor {
+                row: 0,
+                field: self.anchor.field,
+            },
+            cursor: PatternCursor {
+                row: rows.saturating_sub(1),
+                field: self.cursor.field,
+            },
+        }
+    }
 }
 
 /// Move a pattern cell by `(delta_row, delta_field)`, clamped to a grid of
@@ -2007,13 +2027,16 @@ impl OliTrackerApp {
         self.status = Some("Pasted".to_owned());
     }
 
-    /// Select the whole cell grid (all rows, all channels, every sub-column).
+    /// Select every row of the current horizontal sub-column span. The active
+    /// selection keeps its columns (a collapsed cursor selects its own single
+    /// sub-column; a selection spanning every column of every channel selects
+    /// the whole grid) and its horizontal drag direction, so the Edit menu,
+    /// the toolbar `Sel all` button and Ctrl+A all share this behavior.
     pub fn select_all(&mut self) {
-        self.anchor = Some(PatternCursor::default());
-        self.cursor = PatternCursor {
-            row: self.song.pattern_length.saturating_sub(1),
-            field: self.total_fields().saturating_sub(1),
-        };
+        let rows = self.song.pattern_length.max(1);
+        let rect = self.selection_rect().expanded_to_all_rows(rows);
+        self.anchor = Some(rect.anchor);
+        self.cursor = rect.cursor;
         self.focus = EditFocus::Pattern;
     }
 
@@ -2283,12 +2306,15 @@ impl OliTrackerApp {
     }
 
     /// Deep-clone the selected order: every channel's referenced pattern is
-    /// copied into a fresh pattern (other channels are padded with empty ones),
-    /// the new order is inserted right after the source and selected.
+    /// copied into that channel's next free pattern slot (`Song::clone_pattern_into`
+    /// reuses the lowest index of the channel that is unreferenced and empty,
+    /// appending a fresh rectangular slot only when none exists), the new order
+    /// is inserted right after the source and selected.
     ///
-    /// A cell whose pattern cannot be cloned (out-of-range index, or a pool
-    /// already at the 256-pattern ceiling) keeps its original index, so the new
-    /// order never points at a pattern that does not exist. One undo snapshot.
+    /// A cell whose pattern cannot be cloned (out-of-range index, or the pools
+    /// already at the 256-pattern ceiling with no free slot) keeps its original
+    /// index, so the new order never points at a pattern that does not exist.
+    /// One undo snapshot.
     pub fn deep_clone_order(&mut self) {
         let order = self.current_order;
         let Some(row) = self.song.orders.get(order).copied() else {
@@ -2322,10 +2348,10 @@ impl OliTrackerApp {
     }
 
     /// The cloned order row for a deep clone of `order`: each channel's
-    /// referenced pattern is copied into a fresh pattern through
-    /// `Song::clone_pattern_into` and the cell points at the copy. A cell whose
-    /// pattern cannot be cloned keeps its original index. The caller pushes the
-    /// undo snapshot and places the row.
+    /// referenced pattern is copied into that channel's next free pattern slot
+    /// through `Song::clone_pattern_into` and the cell points at the copy. A
+    /// cell whose pattern cannot be cloned keeps its original index. The caller
+    /// pushes the undo snapshot and places the row.
     fn deep_clone_row(&mut self, order: usize, row: [u8; 3]) -> [u8; 3] {
         let mut cloned = row;
         for ch in 0..self.channel_count() {
@@ -4579,6 +4605,45 @@ mod tests {
     }
 
     #[test]
+    fn selection_rect_expands_to_all_rows_keeping_the_field_span_and_direction() {
+        // Forward horizontal drag: anchor stays the left edge, cursor the right.
+        let forward = SelectionRect::new(cell(2, 1), cell(4, 3));
+        let expanded = forward.expanded_to_all_rows(64);
+        assert_eq!(expanded.anchor, cell(0, 1));
+        assert_eq!(expanded.cursor, cell(63, 3));
+        assert_eq!(
+            expanded.bounds(),
+            SelectionBounds {
+                row0: 0,
+                row1: 63,
+                field0: 1,
+                field1: 3
+            }
+        );
+        // Reversed horizontal drag keeps anchor on the right, cursor on the left.
+        let backward = SelectionRect::new(cell(5, 4), cell(2, 2));
+        let expanded = backward.expanded_to_all_rows(64);
+        assert_eq!(expanded.anchor, cell(0, 4));
+        assert_eq!(expanded.cursor, cell(63, 2));
+        assert_eq!(
+            expanded.bounds(),
+            SelectionBounds {
+                row0: 0,
+                row1: 63,
+                field0: 2,
+                field1: 4
+            }
+        );
+        // Collapsed single cell and an empty grid both clamp the row to 0.
+        let collapsed = SelectionRect::new(cell(3, 1), cell(3, 1)).expanded_to_all_rows(64);
+        assert_eq!(collapsed.anchor, cell(0, 1));
+        assert_eq!(collapsed.cursor, cell(63, 1));
+        let empty = SelectionRect::new(cell(3, 1), cell(3, 1)).expanded_to_all_rows(0);
+        assert_eq!(empty.anchor, cell(0, 1));
+        assert_eq!(empty.cursor, cell(0, 1));
+    }
+
+    #[test]
     fn unshifted_move_clears_the_selection_but_escape_leaves_the_cursor() {
         let mut app = blank();
         app.cursor = cell(2, 1);
@@ -4748,18 +4813,149 @@ mod tests {
     }
 
     #[test]
-    fn select_all_selects_every_field_cell_in_the_grid() {
+    fn select_all_from_a_single_cursor_selects_only_that_column() {
         let mut app = blank();
+        let last_row = app.song.pattern_length - 1;
+        // Cursor mid-pattern on the note sub-column of channel 0, no selection.
+        app.cursor = cell(5, 0);
         app.select_all();
-        let expected = SelectionBounds {
-            row0: 0,
-            row1: app.song.pattern_length - 1,
-            field0: 0,
-            field1: app.total_fields() - 1,
-        };
-        assert_eq!(app.selection_bounds(), expected);
+        assert_eq!(
+            app.selection_bounds(),
+            SelectionBounds {
+                row0: 0,
+                row1: last_row,
+                field0: 0,
+                field1: 0
+            },
+            "Ctrl+A keeps the single cursor column and covers every row"
+        );
+        assert_eq!(app.anchor, Some(cell(0, 0)));
+        assert_eq!(app.cursor, cell(last_row, 0));
         assert!(app.has_block_selection());
-        assert_eq!(app.cursor, cell(expected.row1, expected.field1));
+    }
+
+    #[test]
+    fn select_all_from_a_partial_vertical_selection_keeps_its_column() {
+        let mut app = blank();
+        let last_row = app.song.pattern_length - 1;
+        // Shift+Down selected rows 2..=4 of the instrument column (field 1).
+        app.anchor = Some(cell(2, 1));
+        app.cursor = cell(4, 1);
+        app.select_all();
+        assert_eq!(
+            app.selection_bounds(),
+            SelectionBounds {
+                row0: 0,
+                row1: last_row,
+                field0: 1,
+                field1: 1
+            }
+        );
+        assert_eq!(app.anchor, Some(cell(0, 1)));
+        assert_eq!(app.cursor, cell(last_row, 1));
+    }
+
+    #[test]
+    fn select_all_from_note_instrument_volume_selects_only_those_columns() {
+        let mut app = blank();
+        let last_row = app.song.pattern_length - 1;
+        // Horizontal selection of note+instrument+volume of channel 0 (0..=2).
+        app.anchor = Some(cell(0, 0));
+        app.cursor = cell(0, 2);
+        app.select_all();
+        assert_eq!(
+            app.selection_bounds(),
+            SelectionBounds {
+                row0: 0,
+                row1: last_row,
+                field0: 0,
+                field1: 2
+            },
+            "Ctrl+A expands only the rows of the selected multi-column span"
+        );
+        assert_eq!(app.anchor, Some(cell(0, 0)));
+        assert_eq!(app.cursor, cell(last_row, 2));
+    }
+
+    #[test]
+    fn select_all_from_a_full_row_selects_the_whole_grid() {
+        let mut app = blank();
+        let last_row = app.song.pattern_length - 1;
+        let last_field = app.total_fields() - 1;
+        // Selection spanning every sub-column of every channel on one row.
+        app.anchor = Some(cell(0, 0));
+        app.cursor = cell(0, last_field);
+        app.select_all();
+        assert_eq!(
+            app.selection_bounds(),
+            SelectionBounds {
+                row0: 0,
+                row1: last_row,
+                field0: 0,
+                field1: last_field
+            }
+        );
+        assert_eq!(app.anchor, Some(cell(0, 0)));
+        assert_eq!(app.cursor, cell(last_row, last_field));
+    }
+
+    #[test]
+    fn select_all_preserves_a_reversed_horizontal_drag_direction() {
+        let mut app = blank();
+        let last_row = app.song.pattern_length - 1;
+        let fields = app.fields_per_channel();
+        // Anchor at field 7, cursor at field 4 (Shift+Left across channels):
+        // the drag runs right-to-left, so anchor stays the right edge.
+        let high_field = fields + 2;
+        let low_field = fields - 1;
+        app.anchor = Some(cell(3, high_field));
+        app.cursor = cell(3, low_field);
+        app.select_all();
+        assert_eq!(
+            app.selection_bounds(),
+            SelectionBounds {
+                row0: 0,
+                row1: last_row,
+                field0: low_field,
+                field1: high_field
+            }
+        );
+        assert_eq!(
+            app.anchor,
+            Some(cell(0, high_field)),
+            "anchor keeps the right edge of a reversed drag"
+        );
+        assert_eq!(
+            app.cursor,
+            cell(last_row, low_field),
+            "cursor keeps the left edge of a reversed drag"
+        );
+    }
+
+    #[test]
+    fn repeated_select_all_stays_within_the_selected_columns() {
+        let mut app = blank();
+        let last_row = app.song.pattern_length - 1;
+        app.cursor = cell(4, 1);
+        app.select_all();
+        let first = app.selection_bounds();
+        assert_eq!(
+            first,
+            SelectionBounds {
+                row0: 0,
+                row1: last_row,
+                field0: 1,
+                field1: 1
+            }
+        );
+        app.select_all();
+        assert_eq!(
+            app.selection_bounds(),
+            first,
+            "a second Ctrl+A must not widen into neighbouring columns"
+        );
+        assert_eq!(app.anchor, Some(cell(0, 1)));
+        assert_eq!(app.cursor, cell(last_row, 1));
     }
 
     #[test]
@@ -4862,41 +5058,143 @@ mod tests {
     #[test]
     fn deep_clone_order_creates_independent_patterns_per_channel() {
         let mut app = blank();
-        app.song.add_pattern(); // pattern 1 on every channel
         let src0 = app.song.orders[0][0] as usize;
         app.song.row_mut(0, src0, 2).unwrap().note = Some(40);
         app.song.row_mut(1, 0, 2).unwrap().note = Some(50);
+        app.song.row_mut(2, 0, 3).unwrap().note = Some(52);
         let before = app.song.patterns[0].len();
         let channels = app.channel_count();
+        assert_eq!(before, 1, "one pattern per channel");
 
         app.deep_clone_order();
 
         assert_eq!(app.song.orders.len(), 2, "the clone is inserted below");
         assert_eq!(app.current_order, 1);
+        // (00, 00, 00) clones to (01, 01, 01): ch0 has to append slot 1 and the
+        // other channels reuse the empty slot that append just padded them with,
+        // so the pools grow by one slot for the whole clone, not one per channel.
+        assert_eq!(app.song.orders[1], [1, 1, 1]);
         for ch in 0..channels {
             assert_eq!(
                 app.song.patterns[ch].len(),
-                before + channels,
-                "one fresh pattern per channel, channel {ch}"
+                before + 1,
+                "channel {ch}: one new slot for the whole clone"
             );
-            let idx = app.song.orders[1][ch] as usize;
-            assert!(idx >= before, "channel {ch} points at a fresh pattern");
         }
-        // The clone carries the source data...
-        let new0 = app.song.orders[1][0] as usize;
-        let new1 = app.song.orders[1][1] as usize;
-        assert_eq!(app.song.row(0, new0, 2).unwrap().note, Some(40));
-        assert_eq!(app.song.row(1, new1, 2).unwrap().note, Some(50));
+        // The clone carries each channel's source data...
+        assert_eq!(app.song.row(0, 1, 2).unwrap().note, Some(40));
+        assert_eq!(app.song.row(1, 1, 2).unwrap().note, Some(50));
+        assert_eq!(app.song.row(2, 1, 3).unwrap().note, Some(52));
         // ...and editing it never touches the source.
-        app.song.row_mut(0, new0, 2).unwrap().note = Some(60);
+        app.song.row_mut(0, 1, 2).unwrap().note = Some(60);
         assert_eq!(app.song.row(0, src0, 2).unwrap().note, Some(40));
 
         // One undo step restores both the order list and the pattern pools.
         assert_eq!(app.undo.depth(), 1, "one snapshot for the whole clone");
         app.undo_edit();
         assert_eq!(app.song.orders.len(), 1);
-        assert_eq!(app.song.patterns[0].len(), before);
+        for ch in 0..channels {
+            assert_eq!(app.song.patterns[ch].len(), before, "channel {ch}");
+        }
     }
+
+    #[test]
+    fn deep_clone_order_reuses_empty_padding_without_growing_the_pools() {
+        let mut app = blank();
+        app.song.add_pattern(); // pattern 1 on every channel, unreferenced
+        app.song.row_mut(0, 0, 1).unwrap().note = Some(40);
+        app.song.row_mut(1, 0, 1).unwrap().note = Some(41);
+        app.song.row_mut(2, 0, 1).unwrap().note = Some(42);
+
+        app.deep_clone_order();
+
+        // The unused empty padding slot 1 is free on every channel.
+        assert_eq!(app.song.orders[1], [1, 1, 1]);
+        for ch in 0..app.channel_count() {
+            assert_eq!(app.song.patterns[ch].len(), 2, "channel {ch}: no new slot");
+        }
+        assert_eq!(app.song.row(0, 1, 1).unwrap().note, Some(40));
+        assert_eq!(app.song.row(1, 1, 1).unwrap().note, Some(41));
+        assert_eq!(app.song.row(2, 1, 1).unwrap().note, Some(42));
+    }
+
+    #[test]
+    fn deep_clone_order_uses_each_channels_next_free_slot() {
+        let mut app = blank();
+        app.song.add_pattern(); // pattern 1 on every channel
+        app.song.orders = vec![[0, 0, 0], [1, 0, 0]];
+        // ch0[1] is used by order 1; ch1[1] and ch2[1] are unused empty padding.
+        app.song.row_mut(0, 1, 0).unwrap().note = Some(30);
+        app.song.row_mut(0, 0, 1).unwrap().note = Some(40);
+        app.song.row_mut(1, 0, 1).unwrap().note = Some(41);
+        app.song.row_mut(2, 0, 1).unwrap().note = Some(42);
+        app.current_order = 0;
+
+        app.deep_clone_order();
+
+        // ch0 has both slots in use, so it appends slot 2; ch1 and ch2 reuse the
+        // empty padding slot 1.
+        assert_eq!(app.song.orders, vec![[0, 0, 0], [2, 1, 1], [1, 0, 0]]);
+        assert_eq!(app.current_order, 1);
+        for ch in 0..app.channel_count() {
+            assert_eq!(app.song.patterns[ch].len(), 3, "channel {ch}");
+        }
+        // The copies carry each channel's source data...
+        assert_eq!(app.song.row(0, 2, 1).unwrap().note, Some(40));
+        assert_eq!(app.song.row(1, 1, 1).unwrap().note, Some(41));
+        assert_eq!(app.song.row(2, 1, 1).unwrap().note, Some(42));
+        // ...the referenced pattern 1 of ch0 keeps its data...
+        assert_eq!(app.song.row(0, 1, 0).unwrap().note, Some(30));
+        // ...and the sources are untouched.
+        assert_eq!(app.song.row(0, 0, 1).unwrap().note, Some(40));
+    }
+
+    #[test]
+    fn deep_clone_order_never_overwrites_unreferenced_non_empty_patterns() {
+        let mut app = blank();
+        app.song.add_pattern(); // pattern 1 on every channel
+        // ch0[1] is unreferenced but holds data: never a clone target.
+        app.song.row_mut(0, 1, 0).unwrap().note = Some(0x11);
+        app.song.row_mut(0, 0, 1).unwrap().note = Some(40);
+
+        app.deep_clone_order();
+
+        assert_eq!(app.song.orders, vec![[0, 0, 0], [2, 1, 1]]);
+        for ch in 0..app.channel_count() {
+            assert_eq!(app.song.patterns[ch].len(), 3, "channel {ch}");
+        }
+        assert_eq!(app.song.row(0, 1, 0).unwrap().note, Some(0x11), "data kept");
+        assert_eq!(app.song.row(0, 2, 1).unwrap().note, Some(40), "copy appended");
+    }
+
+    #[test]
+    fn deep_clone_order_keeps_the_cell_at_the_256_pattern_ceiling() {
+        use olitracker_core::song::MAX_PATTERNS;
+
+        let mut app = blank();
+        app.song.set_pattern_length(1);
+        for _ in 0..(MAX_PATTERNS - 1) {
+            app.song.add_pattern();
+        }
+        assert_eq!(app.song.patterns[0].len(), MAX_PATTERNS);
+        // Every pattern index is referenced on every channel: no free slot.
+        app.song.orders = (0..MAX_PATTERNS).map(|i| [i as u8; 3]).collect();
+        app.current_order = 0;
+
+        app.deep_clone_order();
+
+        assert_eq!(app.song.orders.len(), 257, "the cloned order is inserted");
+        assert_eq!(
+            app.song.orders[1],
+            [0, 0, 0],
+            "cells that cannot be cloned keep their original index"
+        );
+        for ch in 0..app.channel_count() {
+            assert_eq!(app.song.patterns[ch].len(), MAX_PATTERNS, "channel {ch}");
+        }
+        assert_eq!(app.undo.depth(), 1);
+    }
+
 
     #[test]
     fn alt_arrows_reorder_orders_while_plain_arrows_move_the_cursor() {
@@ -8449,22 +8747,22 @@ mod tests {
         assert_eq!(app.current_order, 1, "the copy is selected");
         assert_eq!(pool_sizes(&app), before, "a shallow copy makes no pattern");
 
-        // `++` right-click: deep clone right below (fresh pattern per channel).
+        // `++` right-click: deep clone right below, each channel's copy going
+        // into its next free slot. ch0 has slots 0 and 1 in use, so it appends
+        // slot 2 (the pools grow by one and stay rectangular); ch1 reuses slot 2
+        // (the empty padding that append just created) and ch2 reuses the unused
+        // padding slot 1.
         let mut app = orders_app(&[[1, 0, 0], [0, 1, 0]]);
         let before = pool_sizes(&app);
         click_orders(&mut app, &ctx, "++", RIGHT, egui::Modifiers::default());
         assert_eq!(app.song.orders.len(), 3, "the deep clone is inserted below");
         assert_eq!(app.current_order, 1);
+        assert_eq!(app.song.orders[1], [2, 2, 1], "per-channel next free slot");
         for ch in 0..channels {
             assert_eq!(
                 app.song.patterns[ch].len(),
-                before[ch] + channels,
-                "channel {ch}: one clone per channel (the pools stay rectangular)"
-            );
-            assert_eq!(
-                app.song.orders[1][ch] as usize,
-                before[ch] + ch,
-                "channel {ch} points at its own fresh pattern"
+                before[ch] + 1,
+                "channel {ch}: only ch0 needed a new slot (the pools stay rectangular)"
             );
         }
         assert_eq!(app.song.orders[2], [0, 1, 0], "the next order moved down");
@@ -8478,23 +8776,20 @@ mod tests {
         assert_eq!(app.current_order, 2, "the appended copy is selected");
         assert_eq!(pool_sizes(&app), before, "a shallow copy makes no pattern");
 
-        // `⇓` right-click: deep clone appended at the end.
+        // `⇓` right-click: deep clone appended at the end, same per-channel
+        // next-free-slot placement as the `++` right-click above.
         let mut app = orders_app(&[[1, 0, 0], [0, 1, 0]]);
         let before = pool_sizes(&app);
         click_orders(&mut app, &ctx, "⇓", RIGHT, egui::Modifiers::default());
         assert_eq!(app.song.orders.len(), 3);
         assert_eq!(app.current_order, 2, "the deep clone is appended and selected");
         assert_eq!(app.song.orders[1], [0, 1, 0], "the other orders are kept");
+        assert_eq!(app.song.orders[2], [2, 2, 1], "per-channel next free slot");
         for ch in 0..channels {
             assert_eq!(
                 app.song.patterns[ch].len(),
-                before[ch] + channels,
-                "channel {ch}: one clone per channel (the pools stay rectangular)"
-            );
-            assert_eq!(
-                app.song.orders[2][ch] as usize,
-                before[ch] + ch,
-                "channel {ch} points at its own fresh pattern"
+                before[ch] + 1,
+                "channel {ch}: only ch0 needed a new slot (the pools stay rectangular)"
             );
         }
     }

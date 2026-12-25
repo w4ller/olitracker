@@ -931,8 +931,13 @@ byte for byte; `git am` also works once the user's work-in-progress is committed
   channel). Escape calls `clear_selection`; unshifted arrows also clear the
   anchor through `move_row`/`move_field` while keeping their exact old cursor
   movement. Shift-click still sets the cursor/anchor via `set_cursor`.
-  Ctrl+A (`select_all`) selects the whole grid by putting the cursor on the
-  last row and last global field. `clamp_cursor` also clamps the anchor.
+  Ctrl+A (`select_all`) extends the selection to every row while keeping the
+  current horizontal sub-column span (`SelectionRect::expanded_to_all_rows`): a
+  collapsed cursor selects its own single column, a partial or multi-column
+  selection expands vertically over just those columns, a full-row selection
+  selects the whole grid, a reversed Shift+Left/Right drag keeps its direction,
+  and repeated presses never widen the span. `clamp_cursor` also clamps the
+  anchor.
 - **Clipboard:** `clipboard: Vec<Vec<Option<u8>>>` is a rows x fields matrix;
   one entry is one sub-column cell value (`None` = empty source). Copy/Cut/Delete
   operate on the selected rect's fields only; Paste starts at the cursor, keeps
@@ -1541,3 +1546,57 @@ audit.
   `TH3_FORMAT.md` 0x06 status block, `UI_SPEC.md` (preview, export popup,
   import report), `PLAYER_TIMING.md`, `memory-bank/systemPatterns.md`,
   `progress.md`.
+
+## Column-preserving select-all (done)
+
+- New pure `SelectionRect::expanded_to_all_rows(rows)` stretches the selection
+  vertically to `0..rows-1` while leaving `anchor.field`/`cursor.field`
+  untouched, so the horizontal sub-column span and drag direction are
+  preserved; repeated calls are idempotent.
+- `OliTrackerApp::select_all` now applies it to `self.selection_rect()` instead
+  of jumping to `(0,0)..=(last_row, last_field)`: a collapsed cursor selects
+  all rows of its own column, a partial/multi-column selection expands only
+  those columns, a full-row selection selects the whole grid, and a reversed
+  Shift+Left drag keeps `anchor.field > cursor.field`.
+- Edit -> Select All, the toolbar `Sel all` button and the pattern `Ctrl+A`
+  binding all call `select_all`; keyboard/focus guards (`EditFocus::Pattern`,
+  `wants_keyboard_input`, file browser) are unchanged.
+- Tests: `app::tests` (one pure `SelectionRect` expansion test + six
+  `select_all` app tests: single cursor, partial vertical column,
+  note+instrument+volume subset, full-row whole grid, reversed horizontal drag,
+  repeated Ctrl+A) and `windows::pattern::tests` (`Ctrl+A` key wiring plus
+  Orders-focus guard). UI only: no `olitracker-core`, `.olt`, TH3 exporter,
+  player catalog or timing change.
+- Docs: `UI_SPEC.md` Keyboard (Move/cell selection), Clipboard, Edit menu and
+  Cell selection sections; `memory-bank/progress.md` updated.
+
+## Orders deep clone reuses per-channel free slots (done)
+
+- **Model:** new `core::song::MAX_PATTERNS = 256` (the u8 order-cell / `.olt`
+  `pattern_count` ceiling) and `Pattern::is_empty()`
+  (`rows.iter().all(Row::is_empty)`). `Song::clone_pattern_into(ch, src)` now
+  targets `Song::next_free_pattern_slot(ch, src)` — the lowest index in `ch`'s
+  pool (`0..min(pool_len, 256)`) that no order references for `ch`, whose
+  pattern is empty, and that is not `src`. The copy replaces that slot in place
+  (no pool growth, other channels untouched). Only with no free slot does it
+  append a rectangular slot (copy in `ch`, empty `Pattern::new(pattern_length)`
+  elsewhere) while `idx < MAX_PATTERNS`; otherwise `None` with nothing modified.
+  Out-of-range `ch`/`src` still `None`. Unreferenced non-empty patterns are
+  never overwritten; `add_pattern` is unchanged.
+- **UI:** `deep_clone_row` / `deep_clone_order` / `deep_clone_order_at_end`
+  logic unchanged (a cell keeps its original index when the core returns
+  `None`). `(00, 00, 00)` → `(01, 01, 01)` with pools `+1`;
+  `orders (00, 00, 00) + (01, 00, 00)` deep-cloning order 0 → `(02, 01, 01)`;
+  the `orders_app(&[[1, 0, 0], [0, 1, 0]])` toolbar case → `[2, 2, 1]`.
+- **Tests:** four core `song::tests` (`..._appends_when_no_free_slot_exists`,
+  `..._reuses_per_channel_free_slots`,
+  `..._never_overwrites_unreferenced_non_empty_patterns`,
+  `..._respects_the_256_pattern_ceiling`) and five UI `app::tests` (rewritten
+  `deep_clone_order_creates_independent_patterns_per_channel`, new
+  `..._reuses_empty_padding_without_growing_the_pools`,
+  `..._uses_each_channels_next_free_slot`,
+  `..._never_overwrites_unreferenced_non_empty_patterns`,
+  `..._keeps_the_cell_at_the_256_pattern_ceiling`, updated toolbar right-click
+  assertions).
+- **Docs:** `UI_SPEC.md` Orders deep clone and milestone narrative; no
+  `.olt`/TH3/exporter/timing/player/catalog change.

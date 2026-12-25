@@ -96,7 +96,13 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
     note column; Shift+Right then Shift+Down selects note+instrument over two
     rows; Shift+Left/Up invert the same way, clamped at the grid edges). Escape
     or any unshifted arrow clears the selection; unshifted arrows still move the
-    cursor exactly as before.
+    cursor exactly as before. Ctrl+A extends the selection to every row
+    (`0..=pattern_length - 1`) while keeping its horizontal sub-column span: a
+    collapsed cursor selects all rows of its own single column, a partial or
+    multi-column selection expands vertically over just those columns, and a
+    selection spanning every column selects the whole grid; a reversed
+    Shift+Left/Right drag keeps its direction and repeated Ctrl+A never widens
+    the span.
   - **Notes:** lower row `Z S X D C V G B H N J M` is the base octave; upper row
     `Q 2 W 3 E R 5 T 6 Y 7 U I` is one octave higher (`Q` = `C` of base+1). Base
     octave defaults to 3 (`Z` = `C-3`, `Q` = `C-4`). With EDIT ON a note key
@@ -174,7 +180,12 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
     collapses, so repeated pastes stack the block down the pattern. The Edit
     menu, the toolbar buttons and Ctrl+C/X/V all call the same methods. Skipped
     while a text field has egui keyboard focus or a dialog / the file browser is
-    open, so text copy/paste is never hijacked. Ctrl+A selects the whole grid;
+    open, so text copy/paste is never hijacked. Ctrl+A extends the selection to
+    every row of the current horizontal sub-column span — the active selection's
+    columns, or the single cursor sub-column when collapsed; a selection spanning
+    all columns selects the whole grid — without widening into other columns
+    (pressing it again is idempotent). The Edit menu's Select All and the
+    toolbar `Sel all` button call the same method;
     Ctrl+Z / Ctrl+Y undo/redo. In egui 0.27 copy/cut/paste arrive as
     `Event::Copy`/`Event::Cut`/`Event::Paste`, not key events.
   - **Transport:** Enter toggles playback. When stopped it runs the action
@@ -289,7 +300,9 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
     Import `.bin`… / Quit are **discarding actions**: with unsaved changes they
     are first gated by the "save changes?" modal (see below); with a clean song
     they run immediately.
-  - *Edit:* Undo, Redo, Cut/Copy/Paste (cell and block), Select All.
+  - *Edit:* Undo, Redo, Cut/Copy/Paste (cell and block), Select All (the same
+    `select_all` as Ctrl+A: all rows of the selected sub-columns, or the cursor
+    sub-column when collapsed).
   - *Settings:* shortcuts, theme, font, audio device, row highlight (added last,
     decision 15).
   - *View:* show/hide the left column, the right editor panel, the pattern and the
@@ -329,12 +342,17 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   Every command pushes one undo snapshot and keeps the moved/copied order
   selected; a move past either end is a no-op with no undo step.
 - **Deep clone:** **right-click** on an order row or cell deep-clones that order
-  (no confirmation dialog): every channel's referenced pattern is copied into a
-  fresh independent pattern (`core::song::Song::clone_pattern_into`, which pads
-  the other channels with empty patterns so the pools stay rectangular), the new
-  order is inserted right below the source and selected. A cell whose pattern
-  cannot be cloned (out-of-range index or the 256-pattern ceiling) keeps its
-  original index. One undo snapshot.
+  (no confirmation dialog): every channel's referenced pattern is copied into
+  that channel's **next free slot** (`core::song::Song::clone_pattern_into` —
+  the lowest pattern index of the channel that no order references for that
+  channel *and* whose pattern is empty, e.g. an empty rectangular padding slot),
+  so `(00, 00, 00)` over a single pattern clones to `(01, 01, 01)` and the pools
+  grow by one slot for the whole clone instead of one per channel. Unreferenced
+  patterns that still hold data are never overwritten: when no free slot exists
+  a fresh rectangular slot is appended (the other channels are padded with empty
+  patterns). The new order is inserted right below the source and selected. A
+  cell whose pattern cannot be cloned (out-of-range index or the 256-pattern
+  ceiling with no free slot) keeps its original index. One undo snapshot.
 - **Order edit mode** (combo box, session state only — never saved in `.olt`,
   never dirty, never undone; default **Click to change**):
   - **Click to change** — left-click on the shown order's cell adds 1
@@ -391,7 +409,13 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
   across all channels; fields are note, instrument, volume, and kind/param per
   effect column). `SelectionRect::extended` is the pure anchor-fixed,
   edge-clamped math (`SelectionRect::bounds` normalizes inverted drags) and
-  `OliTrackerApp::selection_bounds` returns the inclusive bounds. The painter
+  `OliTrackerApp::selection_bounds` returns the inclusive bounds.
+  `SelectionRect::expanded_to_all_rows` is the pure column-preserving select-all
+  (stretch rows to `0..rows-1`, keep both fields and their drag direction);
+  `OliTrackerApp::select_all` (Edit menu, toolbar `Sel all`, Ctrl+A) applies it
+  to the current selection, so a collapsed cursor selects its own sub-column, a
+  partial or multi-column selection expands vertically over just those columns,
+  and a full-row selection selects the whole grid. The painter
   fills only the selected cell runs (never whole rows/channels, inter-channel
   gaps unhighlighted) and the cursor fill remains one field cell.
 - **Playback follow:** while playing, the window follows the playing order by
@@ -963,7 +987,10 @@ in `frame` (see the section above); no `.olt`, TH3, timing or player change.
 Furnace-style **order management** adds: the shared-cursor highlight (row =
 `current_order`, column = `cursor_channel()`), the `up`/`down` (Alt+Up/Alt+Down)
 order moves and `dup end` (shallow copy at the end), right-click deep clone
-(per-channel pattern copies through `Song::clone_pattern_into`, no confirmation),
+(per-channel pattern copies through `Song::clone_pattern_into` into each
+channel's lowest free slot — unreferenced *and* empty, never an unreferenced
+pattern holding data — appending a rectangular slot only when none exists, no
+confirmation),
 and the two session-only order settings (four **order edit modes** with a
 two-digit nibble buffer in `OliTrackerApp::order_typed`, and the **order change
 mode** one / entire row) in `windows/orders.rs`. Model helpers added:

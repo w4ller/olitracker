@@ -1386,6 +1386,45 @@
       `DECISIONS.md` decision 1 erratum. UI only: no core/`.olt`/TH3/timing/
       player/catalog change.
 
+- [x] **Column-preserving `Ctrl+A` / Select All.** New pure
+      `SelectionRect::expanded_to_all_rows(rows)` stretches the active
+      selection to rows `0..=pattern_length - 1` while keeping its horizontal
+      fields and drag direction; `OliTrackerApp::select_all` applies it to
+      `selection_rect()` (collapsed cursor selects its own sub-column). Edit
+      menu Select All, toolbar `Sel all` and pattern `Ctrl+A` share the method;
+      focus guards untouched. Tests: one pure rect test + six app select-all
+      tests (single column, partial vertical, note+ins+vol subset, full-row
+      whole grid, reversed horizontal drag, repeated press) + two pattern
+      key-wiring/focus-guard tests. Docs: `UI_SPEC.md` updated. UI only: no
+      core/`.olt`/TH3/timing/player/catalog change.
+
+- [x] **Orders deep clone reuses per-channel free slots.** `Song::clone_pattern_into`
+      now places the copy in the channel's next **free** slot — the lowest
+      pattern index of that channel that no order references for it *and* whose
+      `Pattern::is_empty()` holds (empty rectangular padding), never the source
+      itself and never an unreferenced pattern that still holds data. Only when
+      no free slot exists does it append a fresh rectangular slot (other channels
+      padded with empty patterns), and it refuses (`None`, nothing modified) once
+      the pools reach `MAX_PATTERNS = 256` (the u8 order cell / `.olt`
+      `pattern_count` ceiling); out-of-range stays `None`. `add_pattern`
+      (`+ pattern`) and `ui::app::deep_clone_row` logic are unchanged (a cell
+      that cannot be cloned keeps its original index). Result: `(00, 00, 00)`
+      over a single pattern deep-clones to `(01, 01, 01)` with one new slot
+      instead of `(01, 02, 03)` with three. Tests: core
+      `clone_pattern_into_appends_when_no_free_slot_exists`,
+      `..._reuses_per_channel_free_slots`,
+      `..._never_overwrites_unreferenced_non_empty_patterns`,
+      `..._respects_the_256_pattern_ceiling`; UI
+      `deep_clone_order_creates_independent_patterns_per_channel` (rewritten:
+      `[1, 1, 1]`, pools `+1`),
+      `deep_clone_order_reuses_empty_padding_without_growing_the_pools`,
+      `deep_clone_order_uses_each_channels_next_free_slot` (`[2, 1, 1]`),
+      `deep_clone_order_never_overwrites_unreferenced_non_empty_patterns`,
+      `deep_clone_order_keeps_the_cell_at_the_256_pattern_ceiling`, plus the
+      toolbar right-click assertions (`[2, 2, 1]`, pools `+1`). Docs:
+      `UI_SPEC.md` Orders deep clone + milestone narrative. No
+      `.olt`/TH3/exporter/timing/player/catalog change.
+
 ## In progress
 - [ ] Emulated 0x03/0x04 rollout (Decision 21): Phase A audit, then fixture
       pinning and UI/cross-validation wiring.

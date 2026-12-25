@@ -10,6 +10,10 @@ pub const WAVE_LEN: usize = 256;
 pub const NOTE_PAUSE: u8 = 96;
 /// DAC amplitude steps per channel: 3 channels * 21 = 63 = 6-bit DAC full scale.
 pub const WAVE_MAX: u8 = 21;
+/// Pattern index ceiling: an order cell is a `u8`, so at most 256 patterns
+/// (`0x00..=0xFF`) can ever be referenced per channel. Matches the `.olt`
+/// reader, which rejects `pattern_count` above 256.
+pub const MAX_PATTERNS: usize = 256;
 
 /// Effect ID: pattern break (stops the order scan / ends the row run).
 pub const EFFECT_BREAK: u8 = 0x0D;
@@ -254,6 +258,13 @@ impl Pattern {
         Pattern {
             rows: vec![Row::default(); len],
         }
+    }
+
+    /// True when every row is empty (no note, instrument, volume or effect).
+    /// Used to tell a reusable rectangular padding slot from an unreferenced
+    /// pattern that still holds data.
+    pub fn is_empty(&self) -> bool {
+        self.rows.iter().all(Row::is_empty)
     }
 }
 
@@ -847,11 +858,18 @@ impl Song {
         true
     }
 
-    /// Deep-clone the pattern `src` of channel `ch` into a **new** pattern
-    /// appended to every channel's pool (channels are first padded so the pool
-    /// stays rectangular), returning the new pattern index. Returns `None` when
-    /// `ch` or `src` is out of range (never panics on edited indices). The copy
-    /// is independent: editing it never touches the source pattern.
+    /// Deep-clone the pattern `src` of channel `ch` into that channel's next
+    /// **free** slot: the lowest pattern index of `ch` that no order references
+    /// for `ch` and whose pattern is empty (all rows [`Row::is_empty`], e.g. a
+    /// rectangular padding slot), skipping `src` itself. Unreferenced patterns
+    /// that still hold data are never overwritten. When `ch`'s pool has no free
+    /// slot a fresh rectangular slot is appended instead (every channel is
+    /// padded with empty patterns so the pools stay rectangular), as long as
+    /// the pools are below [`MAX_PATTERNS`]. Returns the index the copy landed
+    /// in, or `None` when `ch`/`src` is out of range or the 256-pattern ceiling
+    /// leaves no slot (then nothing is modified and the caller keeps its
+    /// index). The copy is independent: editing it never touches the source
+    /// pattern.
     pub fn clone_pattern_into(&mut self, ch: usize, src: usize) -> Option<usize> {
         let src_ok = self
             .patterns
@@ -861,8 +879,15 @@ impl Song {
         if !src_ok {
             return None;
         }
-        let idx = self.patterns.iter().map(Vec::len).max().unwrap_or(0);
         let copy = self.patterns[ch][src].clone();
+        if let Some(idx) = self.next_free_pattern_slot(ch, src) {
+            self.patterns[ch][idx] = copy;
+            return Some(idx);
+        }
+        let idx = self.patterns.iter().map(Vec::len).max().unwrap_or(0);
+        if idx >= MAX_PATTERNS {
+            return None;
+        }
         for (c, channel) in self.patterns.iter_mut().enumerate() {
             while channel.len() < idx {
                 channel.push(Pattern::new(self.pattern_length));
@@ -874,6 +899,23 @@ impl Song {
             }
         }
         Some(idx)
+    }
+
+    /// Lowest pattern index in `ch`'s pool (within [`MAX_PATTERNS`]) that no
+    /// order references for `ch` and whose pattern is empty, skipping `skip`
+    /// (the clone source). Used by [`Song::clone_pattern_into`] so a deep clone
+    /// reuses empty rectangular padding instead of growing the pools.
+    fn next_free_pattern_slot(&self, ch: usize, skip: usize) -> Option<usize> {
+        let pool = self.patterns.get(ch)?;
+        let limit = pool.len().min(MAX_PATTERNS);
+        (0..limit).find(|&idx| {
+            idx != skip
+                && pool[idx].is_empty()
+                && !self
+                    .orders
+                    .iter()
+                    .any(|o| o.get(ch).map(|&p| p as usize) == Some(idx))
+        })
     }
 
     /// Insert an empty row at `row` in **every channel's** pattern referenced at
@@ -1573,12 +1615,14 @@ mod tests {
     }
 
     #[test]
-    fn clone_pattern_into_appends_an_independent_copy() {
+    fn clone_pattern_into_appends_when_no_free_slot_exists() {
         let mut song = Song::new(Target::Th3V03);
         song.set_pattern_length(4);
         song.patterns[1][0].rows[2].note = Some(42);
         let before = song.patterns[1].len();
 
+        // Pattern 0 is referenced by order 0 on every channel and the pools hold
+        // no other slot, so the clone has to append a new rectangular slot.
         let idx = song
             .clone_pattern_into(1, 0)
             .expect("pattern 0 exists on channel 1");
@@ -1599,6 +1643,93 @@ mod tests {
         assert_eq!(song.clone_pattern_into(9, 0), None);
         assert_eq!(song.clone_pattern_into(1, 99), None);
         assert_eq!(song.patterns[1].len(), before + 1);
+    }
+
+    #[test]
+    fn clone_pattern_into_reuses_per_channel_free_slots() {
+        let mut song = Song::new(Target::Th3V03);
+        song.set_pattern_length(4);
+        // Slot 0 is referenced, slot 1 is empty rectangular padding on every channel.
+        song.add_pattern();
+        song.patterns[1][0].rows[2].note = Some(42);
+
+        // Channel 1's slot 1 is empty and unreferenced: the clone lands there and
+        // the pools do not grow.
+        let idx = song.clone_pattern_into(1, 0).expect("pattern 0 exists");
+        assert_eq!(idx, 1);
+        for ch in 0..3 {
+            assert_eq!(song.patterns[ch].len(), 2, "channel {ch}: no new slot");
+        }
+        assert_eq!(song.patterns[1][1].rows[2].note, Some(42));
+        assert!(song.patterns[0][1].rows.iter().all(Row::is_empty));
+        // Deep copy: editing the clone never touches the source.
+        song.patterns[1][1].rows[2].note = Some(60);
+        assert_eq!(song.patterns[1][0].rows[2].note, Some(42));
+
+        // A clone never lands on its own (empty, unreferenced) source: slot 1 is
+        // still free and wins over the skipped source slot 2.
+        song.add_pattern();
+        assert_eq!(song.clone_pattern_into(0, 2), Some(1));
+        assert_eq!(song.patterns[0].len(), 3);
+    }
+
+    #[test]
+    fn clone_pattern_into_never_overwrites_unreferenced_non_empty_patterns() {
+        let mut song = Song::new(Target::Th3V03);
+        song.set_pattern_length(4);
+        song.add_pattern(); // slot 1 is unreferenced on every channel...
+        song.patterns[0][0].rows[1].note = Some(40);
+        song.patterns[0][1].rows[0].note = Some(0x11); // ...but holds data on channel 0
+
+        // Slot 1 is not free for channel 0, so the clone appends slot 2 instead of
+        // overwriting the unreferenced pattern.
+        assert_eq!(song.clone_pattern_into(0, 0), Some(2));
+        assert_eq!(song.patterns[0].len(), 3);
+        assert_eq!(song.patterns[0][1].rows[0].note, Some(0x11), "data kept");
+        assert_eq!(song.patterns[0][2].rows[1].note, Some(40), "copy appended");
+        // Channel 1's slot 1 is still empty padding, so it is reused.
+        assert_eq!(song.clone_pattern_into(1, 0), Some(1));
+        assert_eq!(song.patterns[1].len(), 3);
+    }
+
+    #[test]
+    fn clone_pattern_into_respects_the_256_pattern_ceiling() {
+        // Fill every slot up to the u8-addressable ceiling and reference each of
+        // them, leaving no free slot.
+        let mut song = Song::new(Target::Th3V03);
+        song.set_pattern_length(1);
+        for _ in 0..(MAX_PATTERNS - 1) {
+            song.add_pattern();
+        }
+        assert_eq!(song.patterns[0].len(), MAX_PATTERNS);
+        song.orders = (0..MAX_PATTERNS).map(|i| [i as u8; 3]).collect();
+        song.patterns[0][0].rows[0].note = Some(41);
+
+        // No free slot and nothing left to append: refused, nothing changes.
+        assert_eq!(song.clone_pattern_into(0, 0), None);
+        for ch in 0..3 {
+            assert_eq!(song.patterns[ch].len(), MAX_PATTERNS, "channel {ch}");
+        }
+        assert_eq!(song.patterns[0][5].rows[0].note, None);
+
+        // A slot that becomes unreferenced (and is still empty) can be reused
+        // even at the ceiling: no append is needed.
+        song.orders[5][0] = 0;
+        assert_eq!(song.clone_pattern_into(0, 0), Some(5));
+        assert_eq!(song.patterns[0][5].rows[0].note, Some(41));
+        assert_eq!(song.patterns[0].len(), MAX_PATTERNS);
+
+        // Slots past the ceiling are never used, even when the pools already hold
+        // more patterns than a u8 order cell can address.
+        let mut over = Song::new(Target::Th3V03);
+        over.set_pattern_length(1);
+        for _ in 0..(MAX_PATTERNS + 43) {
+            over.add_pattern(); // 1 + 299 = 300 patterns, past the ceiling
+        }
+        assert_eq!(over.patterns[0].len(), MAX_PATTERNS + 44);
+        over.orders = (0..MAX_PATTERNS).map(|i| [i as u8; 3]).collect();
+        assert_eq!(over.clone_pattern_into(0, 0), None);
+        assert_eq!(over.patterns[0].len(), MAX_PATTERNS + 44);
     }
 
     #[test]
