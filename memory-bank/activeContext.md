@@ -1600,3 +1600,38 @@ audit.
   assertions).
 - **Docs:** `UI_SPEC.md` Orders deep clone and milestone narrative; no
   `.olt`/TH3/exporter/timing/player/catalog change.
+
+## Target-faithful keyboard audition (done)
+
+- **Core:** `Song::first_wavetable_instrument_on_channel(ch)` (first wavetable
+  instrument in play order, samples skipped) — `th3::scan_v05` now calls it
+  (0x05 export bytes unchanged). `PreviewBank` owns a `[u32; 97]` PCM
+  increment table (`canonical_pcm_increments()` = `freq::pcm_increment` for
+  0..96, 0 at OFF; `with_tables`, `set_pcm_increments`, read-only
+  `pcm_increment(note)` / `freq(note)`); `trigger_gated` steps samples with
+  the bank's table instead of `freq::pcm_increment` directly.
+- **UI:** pure `resolve_audition_for_target` → `AuditionResolution::{Play,
+  Silent}`. `AuditionSource::Pattern` is target-faithful: 0x05 forces volume
+  `15` and uses the fixed channel wavetable (falling back to the resolved
+  instrument); a `Sample` instrument is **silent with a status hint** on
+  targets without PCM (0x03/0x05: `0xNN has no PCM channel — sample instrument
+  is not exported here`) and on channels 0/1 of 0x04/0x06 (`PCM samples only
+  export on channel 3 (CH2) for 0x04/0x06`), and sounds normally on 0x04/0x06
+  channel index 2. `AuditionSource::List` (lists, editors, instrument/sample
+  Play buttons) stays target-unrestricted. `current_audition` is `None` on a
+  silent resolution, `audition_status` shows `Audition: silent — …`. New
+  `song_pcm_increments(song)` prefers `th3_v06.pcm_increments` (imported 0x06)
+  else canonical; `ensure_audio` / `trigger_preview` push it into the bank.
+  `set_target` calls `resync_preview_tables` (tick clock, freq table, PCM
+  increments, release_all + clear `held_keys`).
+- **Tests:** core `preview::tests` (`custom_pcm_increments_step_the_sample_voice`,
+  `canonical_increments_match_freq_table_and_zero_pause`), `song::tests`
+  (`first_wavetable_instrument_on_channel_follows_play_order`),
+  `th3::tests::scan_v05_channel_instruments_match_the_song_helper`; UI
+  `app::tests` (`target_audition_0x05_*`, `target_audition_0x03_*`,
+  `target_audition_0x04_and_0x06_*`, `grid_sample_audition_*`,
+  `set_target_resyncs_the_preview_bank_and_releases_held_voices`,
+  `imported_0x06_sample_audition_uses_the_files_pcm_increments`).
+- **Docs:** `docs/UI_SPEC.md` Keyboard audition (target fidelity),
+  `docs/DECISIONS.md` Decision 21 addendum. No exporter byte, `.olt` field,
+  `Timing` constant or `PLAYER_SPECS` change.

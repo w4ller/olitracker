@@ -451,6 +451,94 @@ byte-identical.
     here (no new synthesis, the serializer is the export path), and imported
     0x06 songs are still never re-exported.
 
+    *Addendum (target-faithful keyboard audition):* the "instrument audition
+    keeps the simple resolver path" sentence above stands, with one
+    clarification. The **pattern-grid** audition (`AuditionSource::Pattern`)
+    resolves against the song's target through the pure
+    `ui::app::resolve_audition_for_target`: on 0x05 the volume is forced to
+    `0F` and the instrument is `Song::first_wavetable_instrument_on_channel`
+    (the exact `scan_v05` rule — the exporter now calls the same helper, its
+    bytes unchanged); a `Sample` instrument stays **silent** with a status hint
+    where the exporter emits no PCM (0x03/0x05, and channels 0/1 of 0x04/0x06)
+    and auditions normally on 0x04/0x06 ch2. The right-hand lists/editors
+    (`AuditionSource::List`, `preview_play_note`, `preview_sample_play_note`)
+    stay target-unrestricted. `PreviewBank` owns a `[u32; 97]` PCM increment
+    table (`freq::pcm_increment`, or the imported 0x06 file's own
+    `th3_v06.pcm_increments`), so an imported 0x06 sample auditions with the
+    same step as `Engine`; `set_target` resyncs the preview tick clock,
+    frequency and increment tables and releases held voices. Emulated playback
+    stays transport-only — audition always uses the measured preview voices.
+    No exporter byte, `.olt` field, `Timing` constant or `PLAYER_SPECS` entry
+    changes.
+
+    *Addendum (emulated-mode grid audition, supersedes the "transport-only"
+    sentence above):* in `EngineMode::Emulated` the **pattern-grid** keyboard
+    audition no longer opens a `PreviewBank` voice. `preview_note_on` hands the
+    resolved cell to `OliTrackerApp::emulated_audition_note_on`, which builds a
+    throwaway one-note `Song` (`core::preview::audition_song` + `AuditionCell`:
+    the real target, `bpm`, `rows_per_beat`, `tempo_mode`, instruments,
+    wavetables and samples verbatim, `orders = [[0, 0, 0]]`, one sparse
+    `AUDITION_PATTERN_LENGTH` (64)-row pattern per channel, `effect_columns = 1`,
+    `th3_v06`/`v06_raw` cleared so the mini song is always **authored** and
+    `render_authored` serializes it through the unchanged Decision 27 path —
+    `th3::export`, i.e. `serialize_v06` for authored 0x06, imported bytes are
+    never replayed and never re-exported) and renders
+    `EMULATED_AUDITION_SECONDS = 0.5` s at the stream's host rate with
+    `Player::render_authored`. The buffer plays from a new fixed-size
+    `AudioShared::emulated_voices` bank (`EmulatedVoice` over the existing
+    `EmulatedPlayback`, `MAX_EMULATED_VOICES = MAX_PREVIEW_VOICES`,
+    steal-the-oldest at capacity) summed with the song and the preview bank on
+    the same `0..=63` DAC budget, so the audio callback still allocates nothing.
+    The cell carries the cursor channel, the resolved instrument and volume, and
+    the cursor row's column-0 effect filtered by
+    `core::preview::audition_effect` — only `TargetProfile::allowed_effects`
+    (0x06 `0x00`/`0x01`/`0x02`, nothing on 0x03/0x04/0x05), minus `0x0D` break
+    (in a one-order mini song it would wrap to row 0 and retrigger the note
+    every row) and `0xF0` BPM (it would rewrite the audition's tempo map); the
+    0x06 serializer's decision-23 effect memory then re-emits a copied
+    arpeggio/slide on every held row, so it sustains for the whole render. The
+    key-up **drops** the buffer instantly (no gain ramp): the voice leaves the
+    mix on the next sample. `held_keys` now stores
+    `AuditionSlot { Preview(usize), Emulated(usize) }`, so a key-up, a channel
+    mute, `stop_playback`, `set_target` and `release_all_auditions` cut exactly
+    the voice a key-down started; `set_engine_mode` calls `silence_preview` on a
+    real change so a render from the other engine cannot keep sounding.
+    `AuditionSource::List` and the editor/button previews (`preview_play_note`,
+    `preview_sample_play_note`) keep the fast target-unrestricted `PreviewBank`
+    path, and Measured mode is untouched. The target gates of the earlier
+    addendum run **first**: a muted channel or a `Silent` resolution never
+    reaches the emulator. A failed render (oversized authored payload surfaces
+    as `PlayerError::Serialize`) sets the status line
+    `emulated 0xNN audition failed (<reason>) — using the fast preview` and
+    falls back to the preview voice, so a key press always sounds. Two accepted
+    limitations: a key held longer than 0.5 s goes quiet until pressed again
+    (the render is synchronous — ≈ 0.15 s of debug-build CPU per key press, and
+    nothing while held), and an **imported** 0x06 file auditions with the
+    canonical 0x06 tables because the mini song is authored (its own
+    `pcm_increments`/`freq`/`volume_rows` stay on the `PreviewBank` path).
+    Frozen-path invariants: no exporter byte, `.olt` field, `Timing` constant,
+    `PLAYER_SPECS`/catalog entry, player image or `th3`/`th3_v06`/`import_th3`/
+    `engine`/`mc6809_player`/`mc6809`/`variant` change; `core` stays std-only
+    and no dependency is added. Pinned by `core::preview::tests`
+    (`audition_song_keeps_target_tempo_and_assets`,
+    `audition_song_places_every_cell_and_grows_past_the_default_length`,
+    `audition_effect_keeps_per_tick_effects_and_drops_structural_ones`,
+    `emulated_audition_sounds_the_note_for_every_catalog_variant`,
+    `emulated_audition_carries_the_06_arpeggio_into_the_render`), `ui::audio`
+    `tests` (`emulated_audition_voice_sounds_and_drops_on_release`,
+    `emulated_audition_buffer_ends_by_itself`,
+    `emulated_audition_steals_the_oldest_voice_at_capacity`,
+    `emulated_audition_mixes_with_the_song_on_the_same_dac_budget`,
+    `release_all_auditions_clears_both_banks`) and `ui::app` `tests`
+    (`emulated_grid_audition_renders_the_note_through_the_catalog_player`,
+    `emulated_grid_audition_key_up_drops_the_render`,
+    `emulated_grid_audition_key_press_and_release_through_a_frame`,
+    `emulated_grid_audition_keeps_the_silence_gates_first`,
+    `fast_preview_stays_for_lists_and_measured_mode`,
+    `switching_the_engine_mode_cuts_the_held_emulated_audition`,
+    `muting_a_channel_drops_its_emulated_audition`,
+    `a_failed_emulated_audition_render_falls_back_to_the_fast_voice`).
+
 ## fx06 MainLoop timing
 
 22. **The fx06 `MainLoop` channel-2 out-of-range path is 4 cycles slower, and

@@ -145,9 +145,47 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
     volume and channel the preview resolves (`List` = selected item and its
     fixed default volume; `Pattern` = the cursor cell's instrument and the volume
     the cell plays: its own volume, else the last explicit volume above it in
-    that channel/pattern, else `0F`). Nothing auditions while a text field, the
-    file browser or a modal dialog (yes/no confirmation, "save changes?") owns
-    the keyboard.
+    that channel/pattern, else `0F`). **Target fidelity:** a `Pattern`-source
+    audition follows what the current target actually exports, while a
+    `List`-source audition (Instruments/Wavetables/Samples lists and the
+    instrument/sample editor Play buttons) stays target-unrestricted so any
+    wavetable or PCM sample always previews from the right-hand panels. In the
+    grid, on **0x05** (no volume column, one fixed instrument per channel) the
+    volume is forced to `0F` and the instrument is the first wavetable
+    instrument used on the cursor channel (the `scan_v05` rule, falling back to
+    the resolved instrument when the channel references none); a **sample**
+    instrument stays **silent** with a status hint where the exporter emits no
+    PCM — `0x03 has no PCM channel — sample instrument is not exported here`
+    on 0x03/0x05, `PCM samples only export on channel 3 (CH2) for 0x04/0x06`
+    on channels 0/1 of 0x04/0x06 — and auditions normally on 0x04/0x06 channel
+    index 2 (the third grid channel) with the target's clock and PCM
+    increments (an imported 0x06 file keeps its own 97-entry increment table).
+    The status-bar readout shows the silent resolution (`Audition: silent — …`)
+    and `current_audition` is `None` there. A target change resyncs the preview
+    tick clock, frequency table and PCM increments and releases every held
+    preview voice. **Emulated mode:** with the catalog toggle on
+    **Emulated 6809**, a `Pattern`-source audition renders the note through the
+    matched catalog 6809 player instead of opening a preview voice
+    (`grid_uses_emulated_audition`): the resolved cursor cell becomes a one-note
+    throwaway song (`core::preview::audition_song` — the real target, tempo,
+    instruments, wavetables and samples verbatim, one order, a sparse 64-row
+    pattern, plus the cursor row's allowed column-0 effect minus `0x0D`
+    break/`0xF0` BPM), rendered for a bounded **0.5 s** at the host rate
+    (`EMULATED_AUDITION_SECONDS`) and played from a separate fixed-size bank
+    mixed on the same 6-bit DAC budget. The key-up drops the render immediately
+    (no fade), so a key held longer than 0.5 s goes quiet until it is pressed
+    again. If the render fails — e.g. the payload exceeds the spec's `song_max`
+    — the status line shows
+    `emulated 0xNN audition failed (<reason>) — using the fast preview` and the
+    note falls back to the preview voice, so a key press always sounds. A
+    `List`/editor audition, and every audition in Measured mode, keeps the fast
+    `PreviewBank` path. The mute and silent-resolution gates above still run
+    first, so those cases never start a render; switching the engine, muting
+    the channel, `set_target` or stopping playback cuts a held render. An
+    imported 0x06 file auditions with the **canonical** 0x06 tables (the mini
+    song is authored), not with the file's own tables. Nothing auditions while
+    a text field, the file browser or a modal dialog (yes/no confirmation, "save
+    changes?") owns the keyboard.
     Octave keys, Tab, Backspace/Delete, arrows and the clipboard
     shortcuts are column independent; a key-up always releases the voice its
     key-down started, even if the cursor moved to another column meanwhile.
@@ -245,7 +283,11 @@ file (sizes and tabs are UI state only, kept by egui/`tabs` while the app runs).
     no live row playhead in this milestone (the playhead atomic stays idle);
     per-channel mute remains the measured-engine mix switch. When the 10 s
     buffer ends the stream returns to true silence; press Play to render it
-    again.
+    again. In the same mode the **pattern-grid keyboard audition** renders each
+    key press through the same catalog player for a bounded 0.5 s and plays that
+    buffer beside the song (see **Keyboard audition** above); the right-hand
+    lists and editors keep the fast preview voices, and switching the toggle
+    cuts a held audition.
   - **Note entry:** typing a note (EDIT ON) writes the **note** and stamps the
     **selected instrument** into the cell, then advances the cursor by the
     session `edit_step` rows (default **one row down**, see **Edit step** below)
@@ -1024,3 +1066,17 @@ then lifted into `OliTrackerApp::edit_step` (session state, default `1`,
 overshoot clamps on the last row) — never a `Song` field, never saved in `.olt`,
 never part of undo — with no UI widget wired to it yet. Pure UI change: no model
 field, TH3 byte, timing, player or `.olt` change.
+
+**Target-faithful and emulated audition:** the grid's keyboard audition now
+resolves against the song's target (0x05 forces full volume and the channel's
+first wavetable instrument; a sample on a target/channel that exports no PCM
+stays silent with a status hint) while the lists and editors preview any
+instrument, and — with the catalog engine toggle on **Emulated 6809** — a grid
+key press renders the note through the real 6809 player for a bounded 0.5 s
+(`core::preview::audition_song` + `EMULATED_AUDITION_SECONDS`, played from the
+shared mixer's emulated-audition bank) instead of opening a preview voice. A
+key-up drops the render, a failed render reports itself and falls back to the
+preview voice, and a `List`/editor audition (or any audition in Measured mode)
+keeps the fast preview path. See **Keyboard audition** and **Catalog preview
+engine toggle** above and decision 21's two addenda; no `.olt`, TH3, exporter,
+timing, player or catalog change.

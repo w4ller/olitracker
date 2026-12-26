@@ -17,13 +17,19 @@
 //! - the amplitude is attenuated with the same [`VOLUME_TABLE`] as the engine, so
 //!   the summed preview output stays inside the same `0..=63` DAC budget.
 //!
+//! The module also builds the throwaway one-note [`Song`] ([`audition_song`])
+//! that the real catalog 6809 player renders in emulated mode: the UI's grid
+//! audition hands the resolved note, instrument and volume to
+//! [`crate::mc6809_player::Player::render_authored`] through it instead of
+//! opening a preview voice.
+//!
 //! [`quantize_wavetable`]: crate::song::quantize_wavetable
 //! [`resolved_sample_data`]: crate::song::resolved_sample_data
 
 use std::sync::Arc;
 
 use crate::freq;
-use crate::song::WAVE_MAX;
+use crate::song::{Effect, Pattern, Song, WAVE_MAX};
 use crate::volume::VOLUME_TABLE;
 
 /// Maximum simultaneous preview voices.
@@ -78,6 +84,10 @@ pub struct PreviewBank {
     /// Frequency counter table of the current target (owned, so triggering a
     /// note does no target lookup).
     freq_table: [u16; 97],
+    /// PCM sample increments (16.16, note 51 = `0x1_0000`) of the current song:
+    /// `freq::pcm_increment` for an authored song, the imported 0x06 file's own
+    /// table when `Song::th3_v06` carries one.
+    pcm_increments: [u32; 97],
     /// Monotonic trigger counter used to steal the oldest voice.
     age: u64,
     /// Host-rate -> DAC-tick accumulator for the preview voices.
@@ -86,12 +96,30 @@ pub struct PreviewBank {
     dac: u8,
 }
 
+/// Canonical PCM increment table: `freq::pcm_increment` for notes `0..96`, 0 at
+/// `NOTE_PAUSE` (96) — the table `engine::authored_v06_assets` synthesizes.
+pub fn canonical_pcm_increments() -> [u32; 97] {
+    let mut table = [0u32; 97];
+    for (n, slot) in table.iter_mut().enumerate().take(96) {
+        *slot = freq::pcm_increment(n as u8);
+    }
+    table
+}
+
 impl PreviewBank {
-    /// An empty bank using `freq_table` (see [`crate::engine::freq_table`]).
+    /// An empty bank using `freq_table` (see [`crate::engine::freq_table`]) and
+    /// the canonical PCM increments ([`canonical_pcm_increments`]).
     pub fn with_freq_table(freq_table: [u16; 97]) -> Self {
+        Self::with_tables(freq_table, canonical_pcm_increments())
+    }
+
+    /// An empty bank with both tables owned (frequency counters and PCM
+    /// increments), so triggering a note does no table lookup outside the bank.
+    pub fn with_tables(freq_table: [u16; 97], pcm_increments: [u32; 97]) -> Self {
         PreviewBank {
             voices: [None, None, None],
             freq_table,
+            pcm_increments,
             age: 0,
             cycle_acc: 0.0,
             dac: 0,
@@ -107,6 +135,25 @@ impl PreviewBank {
     /// Replace the frequency table (when the export target changes).
     pub fn set_freq_table(&mut self, freq_table: [u16; 97]) {
         self.freq_table = freq_table;
+    }
+
+    /// Replace the PCM increment table (an imported 0x06 file's own table, or
+    /// [`canonical_pcm_increments`] for everything else).
+    pub fn set_pcm_increments(&mut self, pcm_increments: [u32; 97]) {
+        self.pcm_increments = pcm_increments;
+    }
+
+    /// PCM increment a sample voice for `note` would use right now.
+    pub fn pcm_increment(&self, note: u8) -> u32 {
+        self.pcm_increments
+            .get(note as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Frequency counter a wavetable voice for `note` would start with.
+    pub fn freq(&self, note: u8) -> u16 {
+        self.freq_table.get(note as usize).copied().unwrap_or(0)
     }
 
     /// Start a held voice (a key down) and return its slot index.
@@ -154,7 +201,7 @@ impl PreviewBank {
             note,
             volume: volume.min(15),
             freq: self.freq_table.get(note as usize).copied().unwrap_or(0),
-            inc: freq::pcm_increment(note),
+            inc: self.pcm_increment(note),
             phase: 0,
             pos: 0,
             age: self.age,
@@ -282,6 +329,132 @@ impl Default for PreviewBank {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// One grid-audition cell of the throwaway [`Song`] the catalog 6809 player
+/// renders ([`audition_song`]).
+///
+/// `row` is the pattern row inside the mini song's single order. The pattern
+/// grid with a note right now only fills row 0; the slice shape is the
+/// multi-row hook for instrument automations (a note followed by per-row effect
+/// cells).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuditionCell {
+    /// Grid channel (`0..Target::channel_count()`; out-of-range is ignored).
+    pub channel: usize,
+    /// Row inside the mini song's one order (`0`-based).
+    pub row: usize,
+    /// `0..=95` semitone, `96` = note off/pause, `None` = the channel's running
+    /// state (empty row).
+    pub note: Option<u8>,
+    /// Instrument index in the real song's instrument list (`None` = keep).
+    pub instrument: Option<u8>,
+    /// Volume `0..=15` (`None` = keep the player's running level).
+    pub volume: Option<u8>,
+    /// Column-0 effect, already filtered by the caller to what the target
+    /// exports (see [`audition_song`]).
+    pub effect: Option<Effect>,
+}
+
+/// Pattern length (rows) of the throwaway audition song.
+///
+/// 64 rows is the same default a real [`Song`] uses, keeps the row count inside
+/// the u8 `play_lengths` the 0x06 player table stores, and is long enough that
+/// an ordinary song's tempo never wraps the pattern (and so retriggers the note)
+/// inside the 0.5 s emulated render: 64 rows at 4 rows/beat and 255 BPM last
+/// 3.8 s. Empty trailing rows cost nothing in the payload: the frozen exporters
+/// RLE-compress them and the 0x06 serializer folds them into the record's
+/// `repeat`.
+pub const AUDITION_PATTERN_LENGTH: usize = 64;
+
+/// Build the throwaway [`Song`] a catalog 6809 player renders for a grid
+/// audition ([`crate::mc6809_player::Player::render_authored`]).
+///
+/// The mini song keeps the real song's **target, tempo and assets verbatim**
+/// (`bpm`, `rows_per_beat`, `tempo_mode`, `instruments`, `wavetables`,
+/// `samples`), so the exporter/serializer writes the same tables and resolves
+/// the same instrument/sample indices as for the real song, and every variant's
+/// channel rules hold unchanged (`0x04`/`0x06` channel index 2 is the PCM
+/// channel, channels 0/1 are wavetable-only). Everything else is a single
+/// order `[[0, 0, 0]]` of one sparse pattern per channel holding `cells`.
+///
+/// `th3_v06` and `v06_raw` are cleared: the mini song is always **authored**, so
+/// `render_authored` serializes it (`th3::export` / `serialize_v06`) instead of
+/// replaying an imported file's retained payload — which would be the whole
+/// file, not the auditioned note. For an imported 0x06 file that also means the
+/// mini song uses the **canonical** 0x06 tables rather than the file's own
+/// `pcm_increments`/`freq`/`volume_rows`. The caller filters `effect` (see
+/// [`audition_effect`]) because a copied `0x0D` break would truncate the order
+/// to one row (retriggering the note every row) and a `0xF0` tempo would
+/// rewrite the tempo map.
+///
+/// Pure data construction: no `.olt`, undo, or session state is touched, and the
+/// result is dropped as soon as the render completes.
+pub fn audition_song(song: &Song, cells: &[AuditionCell]) -> Song {
+    let highest = cells.iter().map(|cell| cell.row).max().unwrap_or(0);
+    let len = AUDITION_PATTERN_LENGTH.max(highest.saturating_add(1));
+    let mut patterns: Vec<Vec<Pattern>> = (0..song.target.channel_count())
+        .map(|_| vec![Pattern::new(len)])
+        .collect();
+    for cell in cells {
+        let Some(row) = patterns
+            .get_mut(cell.channel)
+            .and_then(|channel| channel.first_mut())
+            .and_then(|pat| pat.rows.get_mut(cell.row))
+        else {
+            continue;
+        };
+        row.note = cell.note;
+        row.instrument = cell.instrument;
+        row.volume = cell.volume.map(|v| v.min(15));
+        row.set_effect(0, cell.effect);
+    }
+    Song {
+        name: song.name.clone(),
+        author: song.author.clone(),
+        target: song.target,
+        bpm: song.bpm,
+        rows_per_beat: song.rows_per_beat,
+        tempo_mode: song.tempo_mode,
+        pattern_length: len,
+        effect_columns: 1,
+        instruments: song.instruments.clone(),
+        wavetables: song.wavetables.clone(),
+        samples: song.samples.clone(),
+        patterns,
+        orders: vec![[0, 0, 0]],
+        th3_v06: None,
+        v06_raw: None,
+    }
+}
+
+/// Column-0 effect an audition cell may carry, filtered to what the target
+/// actually plays AND what is safe in a one-order audition pattern.
+///
+/// Keeps only effects the target's [`TargetProfile::allowed_effects`] lists —
+/// the 0x06 per-tick effects (`0x00` arpeggio, `0x01`/`0x02` slides) on 0x06,
+/// nothing on 0x03/0x04/0x05 — and drops the structural ones:
+///
+/// - [`EFFECT_BREAK`] (`0x0D`) ends the order at its own row, which in a
+///   single-note mini song would wrap the player back to row 0 and retrigger the
+///   note every row;
+/// - [`EFFECT_BPM`] (`0xF0`) rewrites the tempo map of the audition instead of
+///   sounding like the song it came from.
+///
+/// The 0x06 serializer keeps a copied effect in its per-channel effect memory
+/// and re-emits it on every held row (`record.repeat`), so a note carrying an
+/// arpeggio or a slide sustains that effect for the whole bounded render.
+///
+/// [`TargetProfile::allowed_effects`]: crate::song::TargetProfile::allowed_effects
+pub fn audition_effect(song: &Song, effect: Option<Effect>) -> Option<Effect> {
+    let effect = effect?;
+    if !song.target.profile().allowed_effects.contains(&effect.kind) {
+        return None;
+    }
+    if effect.kind == crate::song::EFFECT_BREAK || effect.kind == crate::song::EFFECT_BPM {
+        return None;
+    }
+    Some(effect)
 }
 
 #[cfg(test)]
@@ -418,6 +591,42 @@ mod tests {
     }
 
     #[test]
+    fn custom_pcm_increments_step_the_sample_voice() {
+        // An imported 0x06 file carries its own 97-entry PCM increment table:
+        // the bank must step sample voices with it, not with the canonical one.
+        let mut b = bank();
+        let mut inc = canonical_pcm_increments();
+        inc[48] = 0x4_0000; // 4 bytes per DAC tick at note 48
+        b.set_pcm_increments(inc);
+        assert_eq!(b.pcm_increment(48), 0x4_0000);
+        let data: Arc<[u8]> = Arc::from(vec![10u8; 13].into_boxed_slice());
+        b.trigger(data, VoiceKind::Sample, 48, 15).unwrap();
+        // Indices 4, 8, 12 on the first three ticks, then 16 is past the end.
+        for _ in 0..3 {
+            b.mix_tick();
+        }
+        assert!(b.is_active());
+        b.mix_tick();
+        assert!(
+            !b.is_active(),
+            "the custom increment (4 bytes/tick) must end a 13-byte sample after 3 ticks"
+        );
+    }
+
+    #[test]
+    fn canonical_increments_match_freq_table_and_zero_pause() {
+        let inc = canonical_pcm_increments();
+        assert_eq!(inc.len(), 97);
+        for n in 0..96u8 {
+            assert_eq!(inc[n as usize], freq::pcm_increment(n), "note {n}");
+        }
+        assert_eq!(inc[96], 0, "note 96 (OFF) never steps a sample");
+        // `with_freq_table` defaults to the same canonical table.
+        let b = PreviewBank::with_freq_table(flat_table(0));
+        assert_eq!(b.pcm_increment(51), 0x1_0000, "note 51 is the PCM root");
+    }
+
+    #[test]
     fn empty_data_plays_nothing() {
         let mut b = bank();
         assert_eq!(b.trigger(Arc::from(&[][..]), VoiceKind::Sample, 48, 15), None);
@@ -487,6 +696,243 @@ mod tests {
         }
         let ms = frames as f64 * 1000.0 / 48_000.0;
         assert!((ms - 352.0).abs() < 5.0, "gate lasted {ms:.1} ms");
+    }
+
+    // --- Emulated-mode grid audition mini song (decision 21 addendum) -------
+
+    /// A 0x04/0x06-shaped song: the default square wavetable instrument plus a
+    /// sample instrument on index 1, with a non-default tempo and tempo mode so
+    /// the "kept verbatim" assertions bite.
+    fn song_with_sample_and_wave(target: Target) -> Song {
+        let mut song = Song::new(target);
+        song.bpm = 135;
+        song.rows_per_beat = 6;
+        song.tempo_mode = crate::song::TempoMode::Exact;
+        song.pattern_length = 32;
+        song.samples.push(crate::song::Sample {
+            name: "pcm".into(),
+            data: vec![5, 9, 21, 0, 3, 7, 11, 2],
+            source: None,
+            loop_start: None,
+        });
+        song.instruments.push(crate::song::Instrument {
+            name: "pcm".into(),
+            source: crate::song::InstrumentSource::Sample(0),
+            volume: 9,
+        });
+        song
+    }
+
+    fn cell(
+        channel: usize,
+        row: usize,
+        note: u8,
+        instrument: Option<u8>,
+        volume: Option<u8>,
+        effect: Option<Effect>,
+    ) -> AuditionCell {
+        AuditionCell {
+            channel,
+            row,
+            note: Some(note),
+            instrument,
+            volume,
+            effect,
+        }
+    }
+
+    #[test]
+    fn audition_song_keeps_target_tempo_and_assets() {
+        let song = song_with_sample_and_wave(Target::Th3V06);
+        let mini = audition_song(&song, &[cell(2, 0, 48, Some(1), Some(9), None)]);
+        assert_eq!(mini.target, song.target, "the target drives the exporter");
+        assert_eq!(mini.bpm, 135, "the note plays at the song's tempo");
+        assert_eq!(mini.rows_per_beat, 6);
+        assert_eq!(mini.tempo_mode, crate::song::TempoMode::Exact);
+        assert_eq!(mini.effect_columns, 1);
+        assert_eq!(mini.instruments.len(), song.instruments.len());
+        for (a, b) in mini.instruments.iter().zip(&song.instruments) {
+            assert_eq!(a.source, b.source, "instrument indices resolve the same");
+            assert_eq!(a.volume, b.volume);
+        }
+        assert_eq!(mini.wavetables.len(), song.wavetables.len());
+        assert_eq!(mini.wavetables[0].points, song.wavetables[0].points);
+        assert_eq!(mini.samples.len(), song.samples.len());
+        assert_eq!(mini.samples[0].data, song.samples[0].data);
+        assert_eq!(mini.samples[0].loop_start, song.samples[0].loop_start);
+        assert!(
+            mini.th3_v06.is_none() && mini.v06_raw.is_none(),
+            "the mini song is authored: an imported payload must not be replayed"
+        );
+        assert_eq!(mini.orders, vec![[0, 0, 0]]);
+        assert_eq!(mini.pattern_length, AUDITION_PATTERN_LENGTH);
+        assert_eq!(mini.patterns.len(), 3, "one pattern per channel");
+        for channel in &mini.patterns {
+            assert_eq!(channel.len(), 1);
+            assert_eq!(channel[0].rows.len(), AUDITION_PATTERN_LENGTH);
+        }
+        let row = &mini.patterns[2][0].rows[0];
+        assert_eq!(row.note, Some(48));
+        assert_eq!(row.instrument, Some(1));
+        assert_eq!(row.volume, Some(9));
+        assert_eq!(row.primary_effect(), None);
+        assert!(mini.patterns[0][0].is_empty(), "channel 0 stays silent");
+        assert!(mini.patterns[1][0].is_empty(), "channel 1 stays silent");
+        assert!(
+            mini.patterns[2][0].rows[1..].iter().all(|r| r.is_empty()),
+            "only the auditioned row carries the note"
+        );
+    }
+
+    #[test]
+    fn audition_song_places_every_cell_and_grows_past_the_default_length() {
+        let song = song_with_sample_and_wave(Target::Th3V06);
+        let arp = Effect {
+            kind: 0x00,
+            param: 0x37,
+        };
+        let mini = audition_song(
+            &song,
+            &[
+                cell(0, 0, 36, Some(0), Some(15), None),
+                cell(0, 4, 43, None, None, Some(arp)),
+                cell(9, 0, 50, None, None, None), // out of range: ignored
+            ],
+        );
+        let ch0 = &mini.patterns[0][0];
+        assert_eq!(ch0.rows[0].note, Some(36));
+        assert_eq!(ch0.rows[0].volume, Some(15));
+        assert_eq!(ch0.rows[4].note, Some(43));
+        assert_eq!(ch0.rows[4].primary_effect(), Some(arp));
+        assert_eq!(mini.pattern_length, AUDITION_PATTERN_LENGTH);
+
+        let long = AUDITION_PATTERN_LENGTH + 3;
+        let grown = audition_song(&song, &[cell(1, long, 40, None, None, None)]);
+        assert_eq!(grown.pattern_length, long + 1);
+        assert_eq!(grown.patterns[1][0].rows.len(), long + 1);
+        assert_eq!(grown.patterns[1][0].rows[long].note, Some(40));
+        assert_eq!(grown.patterns[0][0].rows.len(), long + 1);
+    }
+
+    #[test]
+    fn audition_effect_keeps_per_tick_effects_and_drops_structural_ones() {
+        let v06 = song_with_sample_and_wave(Target::Th3V06);
+        let arp = Effect {
+            kind: 0x00,
+            param: 0x37,
+        };
+        assert_eq!(audition_effect(&v06, Some(arp)), Some(arp));
+        let slide = Effect {
+            kind: 0x01,
+            param: 1,
+        };
+        assert_eq!(audition_effect(&v06, Some(slide)), Some(slide));
+        assert_eq!(
+            audition_effect(
+                &v06,
+                Some(Effect {
+                    kind: crate::song::EFFECT_BPM,
+                    param: 120,
+                })
+            ),
+            None,
+            "a tempo change must not rewrite the audition tempo map"
+        );
+
+        // 0x03/0x04 only allow break/BPM, so nothing survives the filter — a
+        // copied break would wrap the one-order pattern and retrigger the note.
+        for target in [Target::Th3V03, Target::Th3V04] {
+            let song = song_with_sample_and_wave(target);
+            assert_eq!(audition_effect(&song, Some(arp)), None, "{target:?}");
+            assert_eq!(
+                audition_effect(
+                    &song,
+                    Some(Effect {
+                        kind: crate::song::EFFECT_BREAK,
+                        param: 0,
+                    })
+                ),
+                None,
+                "{target:?}"
+            );
+        }
+        assert_eq!(audition_effect(&v06, None), None);
+    }
+
+    /// Back from the normalized `f32` render to the 6-bit DAC values the
+    /// exporter wrote (inverse of `engine::dac_to_sample`).
+    fn rendered_dac(samples: &[f32]) -> Vec<u8> {
+        samples
+            .iter()
+            .map(|s| (((s + 1.0) * 0.5) * 63.0).round().clamp(0.0, 63.0) as u8)
+            .collect()
+    }
+
+    /// Render `seconds` of `mini` through its own catalog player at 48 kHz.
+    fn render_song_authored(
+        mini: &Song,
+        seconds: f64,
+    ) -> Result<Vec<f32>, crate::mc6809_player::PlayerError> {
+        let spec = crate::mc6809_player::spec_for_variant(mini.target.variant_id())
+            .expect("every catalog variant has a spec");
+        let player = crate::mc6809_player::Player::from_spec(spec)
+            .expect("the catalog player builds from its own spec");
+        player.render_authored(mini, seconds, 48_000)
+    }
+
+    /// Render 20 ms of an auditioned note through the real catalog player.
+    fn render_audition(target: Target, cells: &[AuditionCell]) -> Vec<u8> {
+        let song = song_with_sample_and_wave(target);
+        let mini = audition_song(&song, cells);
+        let rendered = render_song_authored(&mini, 0.02).expect("the mini song must fit the budget");
+        rendered_dac(&rendered)
+    }
+
+    #[test]
+    fn emulated_audition_sounds_the_note_for_every_catalog_variant() {
+        // Wavetable note on channel 0 and (0x04/0x06) sample note on the PCM
+        // channel 2, translated through the real player's renderer.
+        let cases: [(Target, usize, u8); 5] = [
+            (Target::Th3V03, 0, 0),
+            (Target::Th3V04, 0, 0),
+            (Target::Th3V06, 0, 0),
+            (Target::Th3V04, 2, 1),
+            (Target::Th3V06, 2, 1),
+        ];
+        for (target, channel, instrument) in cases {
+            let dac = render_audition(
+                target,
+                &[cell(channel, 0, 48, Some(instrument), Some(15), None)],
+            );
+            assert!(
+                dac.iter().skip(1).any(|&d| d > 0),
+                "{target:?} ch{channel} produced no sound"
+            );
+        }
+    }
+
+    #[test]
+    fn emulated_audition_carries_the_06_arpeggio_into_the_render() {
+        let arp = Effect {
+            kind: 0x00,
+            param: 0x37,
+        };
+        let song = song_with_sample_and_wave(Target::Th3V06);
+        let plain_song = audition_song(&song, &[cell(0, 0, 48, Some(0), Some(15), None)]);
+        let arp_song = audition_song(&song, &[cell(0, 0, 48, Some(0), Some(15), Some(arp))]);
+        let plain_payload = crate::th3_v06::serialize_v06(&plain_song).unwrap();
+        let arp_payload = crate::th3_v06::serialize_v06(&arp_song).unwrap();
+        assert_ne!(
+            plain_payload, arp_payload,
+            "the copied arpeggio must reach the serialized payload"
+        );
+        // 150 ms covers several 0x06 ticks (6 ticks per row at 135 BPM).
+        let plain = rendered_dac(
+            &render_song_authored(&plain_song, 0.15).expect("the plain mini song renders"),
+        );
+        let arped =
+            rendered_dac(&render_song_authored(&arp_song, 0.15).expect("the arp mini song renders"));
+        assert_ne!(plain, arped, "the copied arpeggio must reach the player");
     }
 
     #[test]

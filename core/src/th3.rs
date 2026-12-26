@@ -914,7 +914,6 @@ pub fn export_v04(song: &Song) -> Result<Vec<u8>, String> {
 /// channel and no volume column).
 fn scan_v05(song: &Song) -> (Vec<u8>, [Option<usize>; 3]) {
     let mut notes: Vec<u8> = Vec::new();
-    let mut channel_ins: [Option<usize>; 3] = [None, None, None];
 
     for order in &song.orders {
         for row in 0..song.pattern_length {
@@ -926,12 +925,6 @@ fn scan_v05(song: &Song) -> (Vec<u8>, [Option<usize>; 3]) {
                         notes.push(n);
                     }
                 }
-                if let Some(i) = cell.instrument {
-                    let i = i as usize;
-                    if song.is_wavetable_instrument(i) && channel_ins[ch].is_none() {
-                        channel_ins[ch] = Some(i);
-                    }
-                }
             }
         }
     }
@@ -940,6 +933,10 @@ fn scan_v05(song: &Song) -> (Vec<u8>, [Option<usize>; 3]) {
         notes.push(NOTE_PAUSE);
     }
     notes.sort_unstable();
+    // One fixed instrument per channel: the first wavetable instrument used
+    // there (`Song::first_wavetable_instrument_on_channel`, the same rule the
+    // pattern-grid audition follows).
+    let channel_ins = [0, 1, 2].map(|ch| song.first_wavetable_instrument_on_channel(ch));
     (notes, channel_ins)
 }
 
@@ -1059,5 +1056,64 @@ pub fn export_v05(song: &Song) -> Result<Vec<u8>, String> {
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::song::{Instrument, InstrumentSource, Pattern, Sample};
+
+    /// The 0x05 scan's fixed per-channel instrument must be exactly the
+    /// [`Song::first_wavetable_instrument_on_channel`] rule (the same helper the
+    /// pattern-grid audition uses): first wavetable instrument in play order,
+    /// sample instruments skipped.
+    #[test]
+    fn scan_v05_channel_instruments_match_the_song_helper() {
+        let mut song = Song::new(Target::Th3V05);
+        song.pattern_length = 4;
+        song.patterns = vec![
+            vec![Pattern::new(4)],
+            vec![Pattern::new(4)],
+            vec![Pattern::new(4)],
+        ];
+        song.orders = vec![[0, 0, 0]];
+        // Instrument 1 is a PCM sample, instrument 2 a second wavetable: 0x05
+        // can only play the wave, so the scan must skip the sample and pick 2.
+        song.samples.push(Sample {
+            name: "s".into(),
+            data: vec![1, 2, 3, 4],
+            source: None,
+            loop_start: None,
+        });
+        song.instruments.push(Instrument {
+            name: "pcm".into(),
+            source: InstrumentSource::Sample(0),
+            volume: 15,
+        });
+        song.instruments.push(Instrument {
+            name: "saw".into(),
+            source: InstrumentSource::Wavetable(0),
+            volume: 15,
+        });
+        // Channel 0: sample first, then the wavetable instrument.
+        song.patterns[0][0].rows[0].instrument = Some(1);
+        song.patterns[0][0].rows[1].instrument = Some(2);
+        // Channel 1: the built-in wavetable instrument 0.
+        song.patterns[1][0].rows[0].instrument = Some(0);
+        // Channel 2: never references an instrument.
+
+        let (notes, channel_ins) = scan_v05(&song);
+        assert_eq!(
+            channel_ins,
+            [
+                song.first_wavetable_instrument_on_channel(0),
+                song.first_wavetable_instrument_on_channel(1),
+                song.first_wavetable_instrument_on_channel(2),
+            ],
+            "the 0x05 scan must use the shared helper"
+        );
+        assert_eq!(channel_ins, [Some(2), Some(0), None]);
+        assert!(notes.contains(&NOTE_PAUSE), "the scan always keeps OFF");
+    }
 }
 

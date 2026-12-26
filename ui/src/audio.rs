@@ -8,8 +8,14 @@
 //! built once — lazily, on the first Play or the first note — and kept alive for
 //! the app's lifetime. Both sound sources share it:
 //!
-//! - the song [`Engine`] (`Some` only while the transport is playing),
-//! - a fixed-size [`PreviewBank`] of audition voices.
+//! - the song [`Engine`] (`Some` only while the transport is playing) or, on the
+//!   opt-in emulated engine, the pre-rendered [`EmulatedPlayback`],
+//! - a fixed-size [`PreviewBank`] of audition voices (the fast, target-unrestricted
+//!   path used by the right-hand lists/editors),
+//! - a fixed-size bank of pre-rendered **emulated** audition voices
+//!   ([`EmulatedVoice`]): the pattern-grid audition in emulated mode renders the
+//!   note through the catalog 6809 player and plays that buffer (decision 21
+//!   addendum).
 //!
 //! They are summed on the same 6-bit DAC budget (`0..=63`) by [`AudioShared`],
 //! exactly like the hardware mixer, and the callback reaches the state only with
@@ -23,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use cpal::traits::DeviceTrait;
 use cpal::{FromSample, SizedSample, StreamConfig};
 use olitracker_core::engine::{dac_to_sample, Engine};
-use olitracker_core::preview::PreviewBank;
+use olitracker_core::preview::{PreviewBank, MAX_PREVIEW_VOICES};
 
 use crate::app::{pack_position, PLAYHEAD_IDLE};
 
@@ -62,6 +68,55 @@ impl EmulatedPlayback {
         self.pos += 1;
         sample_to_dac(sample)
     }
+
+    /// Host-rate frames still unplayed. Used to pick which emulated audition
+    /// voice to steal when every slot is busy (the oldest has the fewest left,
+    /// because every voice renders the same bounded duration).
+    pub fn remaining(&self) -> usize {
+        self.samples.len().saturating_sub(self.pos)
+    }
+}
+
+/// Simultaneous emulated audition voices: one per grid channel, the same DAC
+/// budget [`PreviewBank`] uses.
+pub const MAX_EMULATED_VOICES: usize = MAX_PREVIEW_VOICES;
+
+/// One pre-rendered emulated catalog-player audition voice (decision 21
+/// addendum).
+///
+/// The buffer is one bounded render of the auditioned note (the pattern-grid
+/// audition renders before opening the stream, see
+/// [`crate::app::EMULATED_AUDITION_SECONDS`]); the key-up **drops** it
+/// instantly, so a released voice leaves the mix on the next sample (a DAC step
+/// to the next source's level, not a fade). The voice has no gate of its own:
+/// it ends when its buffer runs out or when it is released.
+pub struct EmulatedVoice {
+    playback: EmulatedPlayback,
+    /// Note this voice was started for, so a stale key-up cannot cut a newer
+    /// note that reused the same slot.
+    note: u8,
+}
+
+impl EmulatedVoice {
+    /// Wrap a rendered buffer as the audition of `note`.
+    pub fn new(playback: EmulatedPlayback, note: u8) -> Self {
+        EmulatedVoice { playback, note }
+    }
+
+    /// True while the rendered buffer still has frames left.
+    pub fn is_active(&self) -> bool {
+        self.playback.is_active()
+    }
+
+    /// The note this voice auditions.
+    pub fn note(&self) -> u8 {
+        self.note
+    }
+
+    /// Host-rate frames left in the render (steal-order key).
+    fn remaining(&self) -> usize {
+        self.playback.remaining()
+    }
 }
 
 /// Inverse of [`dac_to_sample`] for the exact 63-level grid the emulator emits.
@@ -82,6 +137,10 @@ pub struct AudioShared {
     pub emulated: Option<EmulatedPlayback>,
     /// Keyboard-audition voices (fixed size, no allocation while rendering).
     pub voices: PreviewBank,
+    /// Emulated-mode grid-audition voices: one bounded catalog-player render
+    /// each, dropped on key-up. Empty bank while the mode is Measured, so the
+    /// ordinary path costs one branch per slice.
+    pub emulated_voices: [Option<EmulatedVoice>; MAX_EMULATED_VOICES],
     /// Device sample rate, for the preview voices' own DAC tick clock.
     pub host_rate: u32,
     /// DAC tick clock (cycles) the preview voices advance at.
@@ -101,7 +160,87 @@ impl AudioShared {
                 .unwrap_or(0),
         };
         let preview = self.voices.next_amp(self.host_rate, self.tick_cycles);
-        (song as u16 + preview as u16).min(DAC_MAX) as u8
+        let emulated_audition = self.next_emulated_audition();
+        (song as u16 + preview as u16 + emulated_audition as u16).min(DAC_MAX) as u8
+    }
+
+    /// One host-rate DAC value of the emulated audition mix (`0..=63`), dropping
+    /// every voice whose buffer just ended so the callback can go silent.
+    fn next_emulated_audition(&mut self) -> u8 {
+        let mut sum: u16 = 0;
+        for slot in self.emulated_voices.iter_mut() {
+            let Some(voice) = slot.as_mut() else {
+                continue;
+            };
+            sum += voice.playback.next_dac() as u16;
+            if !voice.is_active() {
+                *slot = None;
+            }
+        }
+        sum.min(DAC_MAX) as u8
+    }
+
+    /// Start one pre-rendered emulated audition voice for `note` and return its
+    /// slot index.
+    ///
+    /// A free (or already-exhausted) slot is used first; when every slot is
+    /// sounding, the voice with the fewest frames left — the oldest trigger,
+    /// since every voice renders the same bounded duration — is stolen, matching
+    /// [`PreviewBank`]'s steal-the-oldest rule. No allocation happens here beyond
+    /// the render the caller already built.
+    pub fn trigger_emulated_audition(&mut self, playback: EmulatedPlayback, note: u8) -> usize {
+        let free = self
+            .emulated_voices
+            .iter()
+            .position(|voice| voice.as_ref().map_or(true, |voice| !voice.is_active()));
+        let slot = free.unwrap_or_else(|| {
+            (0..MAX_EMULATED_VOICES)
+                .min_by_key(|&i| {
+                    self.emulated_voices[i]
+                        .as_ref()
+                        .map_or(0, EmulatedVoice::remaining)
+                })
+                .unwrap_or(0)
+        });
+        self.emulated_voices[slot] = Some(EmulatedVoice::new(playback, note));
+        slot
+    }
+
+    /// Drop the emulated voice in `slot` if it still auditions `note` (a stale
+    /// key-up must not cut a newer note).
+    pub fn release_emulated_slot_if(&mut self, slot: usize, note: u8) {
+        if self
+            .emulated_voices
+            .get(slot)
+            .and_then(|voice| voice.as_ref())
+            .is_some_and(|voice| voice.note() == note)
+        {
+            self.emulated_voices[slot] = None;
+        }
+    }
+
+    /// Drop the emulated voice in `slot` unconditionally (channel mute).
+    pub fn release_emulated_slot(&mut self, slot: usize) {
+        if let Some(voice) = self.emulated_voices.get_mut(slot) {
+            *voice = None;
+        }
+    }
+
+    /// Emulated audition voices still sounding.
+    pub fn active_emulated_count(&self) -> usize {
+        self.emulated_voices
+            .iter()
+            .filter(|voice| voice.as_ref().is_some_and(EmulatedVoice::is_active))
+            .count()
+    }
+
+    /// Release every keyboard-audition voice: the fast preview bank and the
+    /// pre-rendered emulated renders alike.
+    pub fn release_all_auditions(&mut self) {
+        self.voices.release_all();
+        for voice in self.emulated_voices.iter_mut() {
+            *voice = None;
+        }
     }
 
     /// True when neither the song nor an audition voice is sounding, so the
@@ -115,6 +254,7 @@ impl AudioShared {
         self.engine.is_none()
             && self.emulated.as_ref().map_or(true, |e| !e.is_active())
             && !self.voices.is_active()
+            && self.active_emulated_count() == 0
     }
 
     /// Row to publish to the UI playhead ([`PLAYHEAD_IDLE`] while stopped).
@@ -209,6 +349,7 @@ mod tests {
             engine,
             emulated: None,
             voices: PreviewBank::with_freq_table(freq_table(Target::Th3V03)),
+            emulated_voices: std::array::from_fn(|_| None),
             host_rate: 48_000,
             tick_cycles: 160.0,
         }
@@ -282,6 +423,93 @@ mod tests {
         assert!(!shared.is_silent(), "the transport is never silence");
     }
 
+    // --- Emulated grid-audition voices (decision 21 addendum) --------------
+
+    /// A rendered buffer holding DAC value `dac` for `frames` host frames.
+    fn emulated_buffer(dac: u8, frames: usize) -> EmulatedPlayback {
+        EmulatedPlayback::new(vec![dac_to_sample(dac); frames])
+    }
+
+    #[test]
+    fn emulated_audition_voice_sounds_and_drops_on_release() {
+        let mut shared = shared(None);
+        assert!(shared.is_silent(), "nothing sounding yet");
+        let slot = shared.trigger_emulated_audition(emulated_buffer(21, 100), 48);
+        assert_eq!(shared.active_emulated_count(), 1);
+        assert!(!shared.is_silent(), "a rendered note is not silence");
+        assert_eq!(shared.next_dac(), 21, "the render plays at its own level");
+        // A stale key-up (another note) must not cut this voice.
+        shared.release_emulated_slot_if(slot, 49);
+        assert_eq!(shared.active_emulated_count(), 1);
+        shared.release_emulated_slot_if(slot, 48);
+        assert_eq!(shared.active_emulated_count(), 0);
+        assert_eq!(shared.next_dac(), 0, "the key-up drops the voice, no fade");
+        assert!(shared.is_silent());
+    }
+
+    #[test]
+    fn emulated_audition_buffer_ends_by_itself() {
+        let mut shared = shared(None);
+        shared.trigger_emulated_audition(emulated_buffer(9, 3), 48);
+        assert_eq!(render(&mut shared, 2), vec![9, 9]);
+        assert!(!shared.is_silent(), "one frame left");
+        assert_eq!(shared.next_dac(), 9);
+        assert_eq!(shared.active_emulated_count(), 0, "the spent voice is dropped");
+        assert!(shared.is_silent(), "a spent render leaves the stream silent");
+    }
+
+    #[test]
+    fn emulated_audition_steals_the_oldest_voice_at_capacity() {
+        let mut shared = shared(None);
+        let first = shared.trigger_emulated_audition(emulated_buffer(21, 50), 40);
+        for note in [44u8, 47] {
+            shared.trigger_emulated_audition(emulated_buffer(21, 200), note);
+        }
+        assert_eq!(shared.active_emulated_count(), MAX_EMULATED_VOICES);
+        // One mixed frame: the oldest render now has the fewest frames left.
+        shared.next_dac();
+        let fourth = shared.trigger_emulated_audition(emulated_buffer(21, 500), 52);
+        assert_eq!(fourth, first, "the oldest slot is reused");
+        let note = shared.emulated_voices[fourth].as_ref().map(|v| v.note());
+        assert_eq!(note, Some(52), "the stolen slot audits the new note");
+        assert_eq!(
+            shared.active_emulated_count(),
+            MAX_EMULATED_VOICES,
+            "still one voice per slot"
+        );
+    }
+
+    #[test]
+    fn emulated_audition_mixes_with_the_song_on_the_same_dac_budget() {
+        let mut shared = shared(None);
+        shared.emulated = Some(EmulatedPlayback::new(vec![dac_to_sample(42); 8]));
+        shared.trigger_emulated_audition(emulated_buffer(10, 8), 48);
+        assert_eq!(
+            shared.next_dac(),
+            52,
+            "the emulated song and audition share the 63-step budget"
+        );
+        // A louder render clips at full scale instead of overflowing.
+        shared.trigger_emulated_audition(emulated_buffer(30, 8), 50);
+        assert_eq!(shared.next_dac(), 63);
+    }
+
+    #[test]
+    fn release_all_auditions_clears_both_banks() {
+        let mut shared = shared(None);
+        shared
+            .voices
+            .trigger(max_wave(), VoiceKind::Wavetable, 48, 15)
+            .unwrap();
+        shared.trigger_emulated_audition(emulated_buffer(21, 100), 48);
+        assert!(!shared.is_silent());
+        shared.release_all_auditions();
+        assert_eq!(shared.active_emulated_count(), 0, "emulated renders cut");
+        assert!(!shared.voices.is_active(), "preview voices cut");
+        assert!(shared.is_silent());
+        assert_eq!(shared.next_dac(), 0);
+    }
+
     #[test]
     fn playhead_is_idle_while_stopped() {
         let mut shared = shared(None);
@@ -316,6 +544,7 @@ mod tests {
             engine: None,
             emulated: None,
             voices: PreviewBank::with_freq_table(freq_table(Target::Th3V03)),
+            emulated_voices: std::array::from_fn(|_| None),
             host_rate: config.sample_rate.0,
             tick_cycles: 160.0,
         }));

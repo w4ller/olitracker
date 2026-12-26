@@ -24,13 +24,15 @@ use olitracker_core::engine::Engine;
 use olitracker_core::import_th3;
 use olitracker_core::mc6809_player::{spec_for_variant, Player};
 use olitracker_core::player_catalog::Mc6809PlayerSpec;
-use olitracker_core::preview::{PreviewBank, VoiceKind};
+use olitracker_core::preview::{
+    audition_effect, audition_song, AuditionCell, PreviewBank, VoiceKind,
+};
 use olitracker_core::sample_edit;
 use olitracker_core::save;
 use olitracker_core::song::{
-    dequantize_levels, quantize_wavetable, resolved_sample_data, sample_size_warning, Instrument,
-    InstrumentSource, Pattern, Row, Sample as SongSample, Song, SourcePcm, Target, TempoMode,
-    Wavetable, MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_LEN, WAVE_MAX,
+    dequantize_levels, quantize_wavetable, resolved_sample_data, sample_size_warning, Effect,
+    Instrument, InstrumentSource, Pattern, Row, Sample as SongSample, Song, SourcePcm, Target,
+    TempoMode, Wavetable, MAX_SAMPLE_LEN, NOTE_PAUSE, WAVE_LEN, WAVE_MAX,
 };
 use olitracker_core::th3;
 use olitracker_core::wav;
@@ -45,6 +47,33 @@ use crate::windows;
 /// pin) synchronously into memory. When the buffer ends the transport goes
 /// silent; pressing Play renders it again.
 pub const EMULATED_PREVIEW_SECONDS: f64 = 10.0;
+
+/// Bounded duration of one emulated **grid-audition** render (seconds).
+///
+/// In emulated mode the pattern grid's keyboard audition renders the note
+/// through the catalog 6809 player ([`Player::render_authored`]) instead of
+/// opening a [`PreviewBank`] voice, so what you hear is the real player
+/// (decision 21 addendum). A key press is synchronous and unbounded in length,
+/// so the render is short: 0.5 s is the same gate the editor "Play note"
+/// buttons use, costs ≈ 0.15 s of debug-build CPU (the render happens before the
+/// stream is touched), and the key-up drops the buffer. Right-hand lists and the
+/// editors keep the fast unrestricted preview path.
+pub const EMULATED_AUDITION_SECONDS: f64 = 0.5;
+
+/// Which kind of audition voice a held note key started.
+///
+/// The two audition paths live side by side in the shared mixer state: the fast
+/// [`PreviewBank`] voice (`slot` = bank slot) and the pre-rendered emulated
+/// catalog-player render (`slot` = emulated bank slot). A key-up releases the
+/// same kind it started, even if the engine mode changed in between (the mode
+/// switch already silences both banks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditionSlot {
+    /// A [`PreviewBank`] voice at this slot index.
+    Preview(usize),
+    /// A pre-rendered emulated catalog-player voice at this slot index.
+    Emulated(usize),
+}
 
 /// Snapshot-based undo/redo (decision 13). Each entry is a full [`Song`] clone
 /// taken just before an edit; undo/redo swap the live song with a snapshot.
@@ -261,6 +290,87 @@ pub fn resolve_audition_volume(
             15
         }
     }
+}
+
+/// How a previewed note resolves for the current target: either the
+/// instrument/volume that sounds, or the reason it must stay silent.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum AuditionResolution {
+    /// Sound `instrument` at `volume` (`0..=15`).
+    Play { instrument: usize, volume: u8 },
+    /// The target cannot export this instrument on this channel: play nothing
+    /// and report `reason` in the status bar.
+    Silent { reason: String },
+}
+
+/// Target-faithful audition resolution. Pure; `selected` is the currently
+/// selected instrument index.
+///
+/// * **List / editor sources (`AuditionSource::List`)** stay
+///   target-unrestricted: the right-hand panels audition any wavetable or PCM
+///   sample with the selected instrument's fixed volume, whatever the song's
+///   target.
+/// * **Pattern-grid source (`AuditionSource::Pattern`)** mirrors what the
+///   target actually exports and plays:
+///   - a target without a volume column (0x05) sounds at full level (`15`):
+///     the player sums the raw wave bytes (no volume table);
+///   - a target with a fixed instrument per channel (0x05) uses
+///     [`Song::first_wavetable_instrument_on_channel`] — the exact `scan_v05`
+///     rule — falling back to the resolved instrument when the channel never
+///     references a wavetable instrument;
+///   - a **sample** instrument on a target with no PCM channel (0x03/0x05), or
+///     on a wavetable-only channel of a PCM target (0x04/0x06 channels 0/1),
+///     stays **silent** with a status hint: the exporter emits no PCM bytes
+///     there. On 0x04/0x06 channel 2 the sample auditions normally.
+///
+/// Returns `None` when nothing resolves (out-of-range selection and no cell
+/// instrument).
+pub fn resolve_audition_for_target(
+    source: AuditionSource,
+    cursor: AuditionCursor,
+    song: &Song,
+    selected: usize,
+) -> Option<AuditionResolution> {
+    let instrument = resolve_audition_instrument(source, cursor, song, selected)?;
+    let volume = resolve_audition_volume(source, cursor, song, instrument);
+    if source == AuditionSource::List {
+        return Some(AuditionResolution::Play { instrument, volume });
+    }
+    let profile = song.target.profile();
+    // 0x05 has no volume column and no volume table: `VOLUME_TABLE[15]` is the
+    // identity, so full level is the only level the player can produce.
+    let volume = if profile.supports_volume { volume } else { 15 };
+    // 0x05 has no instrument column: the player fixes the first wavetable
+    // instrument used on the channel (`scan_v05`).
+    let instrument = if profile.supports_instrument {
+        instrument
+    } else {
+        song.first_wavetable_instrument_on_channel(cursor.channel)
+            .unwrap_or(instrument)
+    };
+    if song.is_sample_instrument(instrument) {
+        if !song.target.has_pcm_channel() {
+            return Some(AuditionResolution::Silent {
+                reason: format!(
+                    "0x{:02X} has no PCM channel — sample instrument is not exported here",
+                    song.target.variant_id()
+                ),
+            });
+        }
+        // 0x04/0x06 carry PCM only on channel index 2 (CH2 in the format docs,
+        // the third channel in the grid).
+        const PCM_CHANNEL: usize = 2;
+        if cursor.channel != PCM_CHANNEL {
+            return Some(AuditionResolution::Silent {
+                reason: format!(
+                    "PCM samples only export on channel {} (CH{}) for 0x04/0x06",
+                    PCM_CHANNEL + 1,
+                    PCM_CHANNEL
+                ),
+            });
+        }
+    }
+    Some(AuditionResolution::Play { instrument, volume })
 }
 
 
@@ -727,11 +837,13 @@ pub struct OliTrackerApp {
     pub host_rate: u32,
     /// Whether the song transport is playing (the stream itself is persistent).
     pub playing: bool,
-    /// Note keys currently holding a preview voice:
-    /// `(key, note, slot, channel)` — `channel` is the grid channel the audition
-    /// was resolved from (`None` when the source is not channel-scoped, i.e. the
-    /// lists/editors), so a mute can cut exactly that channel's held note.
-    pub held_keys: Vec<(egui::Key, u8, usize, Option<usize>)>,
+    /// Note keys currently holding an audition voice:
+    /// `(key, note, slot, channel)` — `slot` is the [`AuditionSlot`] the key
+    /// started (fast preview voice or emulated render), `channel` is the grid
+    /// channel the audition was resolved from (`None` when the source is not
+    /// channel-scoped, i.e. the lists/editors), so a mute can cut exactly that
+    /// channel's held note.
+    pub held_keys: Vec<(egui::Key, u8, AuditionSlot, Option<usize>)>,
     /// Last audio error, surfaced in the transport bar.
     pub audio_error: Option<String>,
     /// Which transport action the Enter shortcut runs when stopped (the radio
@@ -1025,6 +1137,16 @@ pub fn song_freq_table(song: &Song) -> [u16; 97] {
         .map(|a| a.freq)
         .or_else(|| olitracker_core::engine::try_freq_table(song.target))
         .unwrap_or([0u16; 97])
+}
+
+/// PCM increment table for keyboard audition: an imported 0x06 file's own
+/// 97-entry table wins (the table `Engine` steps samples with, decision 18);
+/// every other song uses the canonical `freq::pcm_increment` table.
+pub fn song_pcm_increments(song: &Song) -> [u32; 97] {
+    song.th3_v06
+        .as_ref()
+        .map(|a| a.pcm_increments)
+        .unwrap_or_else(olitracker_core::preview::canonical_pcm_increments)
 }
 
 
@@ -2859,7 +2981,8 @@ impl OliTrackerApp {
     /// Changing target stops playback, like changing the preview engine: the
     /// running engine snapshot belongs to the old target. Any target change
     /// also resets [`Self::engine_mode`] to Measured so an emulated preview
-    /// never leaks across targets.
+    /// never leaks across targets, and resyncs the preview bank (tick clock,
+    /// frequency/PCM tables) while cutting the voices held under the old target.
     pub fn set_target(&mut self, target: Target) {
         if self.song.target == target {
             return;
@@ -2869,6 +2992,27 @@ impl OliTrackerApp {
         }
         self.song.target = target;
         self.engine_mode = EngineMode::Measured;
+        self.resync_preview_tables();
+    }
+
+    /// Push the new target's preview clock and tables into the live preview
+    /// bank and release every held voice: a voice started under the old target
+    /// keeps its old frequency/increment and would otherwise keep sounding
+    /// against the new target's DAC clock.
+    fn resync_preview_tables(&mut self) {
+        let Some(shared) = &self.audio else {
+            return;
+        };
+        let tick = measured_tick_cycles(&self.song, false);
+        let freq = song_freq_table(&self.song);
+        let increments = song_pcm_increments(&self.song);
+        if let Ok(mut guard) = shared.lock() {
+            guard.tick_cycles = tick;
+            guard.voices.set_freq_table(freq);
+            guard.voices.set_pcm_increments(increments);
+            guard.release_all_auditions();
+        }
+        self.held_keys.clear();
     }
 
     /// Catalog player spec matching the song's variant, if any.
@@ -2915,6 +3059,9 @@ impl OliTrackerApp {
         if self.playing {
             self.stop_playback();
         }
+        // A held grid audition belongs to the engine that is no longer
+        // selected: cut it, so the next key press resumes on the new path.
+        self.silence_preview();
         let engine_label = self
             .emulated_player_spec()
             .map(|spec| format!("0x{:02X} preview engine", spec.variant))
@@ -3002,7 +3149,7 @@ impl OliTrackerApp {
         engine.set_loop_order(loop_order);
         self.apply_mutes(&mut engine);
         if let Ok(mut guard) = shared.lock() {
-            guard.voices.release_all();
+            guard.release_all_auditions();
             guard.engine = Some(engine);
         }
         self.held_keys.clear();
@@ -3047,7 +3194,7 @@ impl OliTrackerApp {
         match rendered {
             Ok(samples) => {
                 if let Ok(mut guard) = shared.lock() {
-                    guard.voices.release_all();
+                    guard.release_all_auditions();
                     guard.engine = None;
                     guard.emulated = Some(EmulatedPlayback::new(samples));
                 }
@@ -3123,10 +3270,10 @@ impl OliTrackerApp {
         }
     }
 
-    /// Cut the preview voices held by channel `ch`'s key presses (their key-up
+    /// Cut the audition voices held by channel `ch`'s key presses (their key-up
     /// events then find nothing to release, which is harmless).
     fn release_preview_voices_of(&mut self, ch: usize) {
-        let slots: Vec<usize> = self
+        let slots: Vec<AuditionSlot> = self
             .held_keys
             .iter()
             .filter(|(_, _, _, channel)| *channel == Some(ch))
@@ -3138,7 +3285,10 @@ impl OliTrackerApp {
         if let Some(shared) = &self.audio {
             if let Ok(mut guard) = shared.lock() {
                 for slot in slots {
-                    guard.voices.release_slot(slot);
+                    match slot {
+                        AuditionSlot::Preview(slot) => guard.voices.release_slot(slot),
+                        AuditionSlot::Emulated(slot) => guard.release_emulated_slot(slot),
+                    }
                 }
             }
         }
@@ -3179,7 +3329,11 @@ impl OliTrackerApp {
         let shared = Arc::new(Mutex::new(AudioShared {
             engine: None,
             emulated: None,
-            voices: PreviewBank::with_freq_table(song_freq_table(&self.song)),
+            voices: PreviewBank::with_tables(
+                song_freq_table(&self.song),
+                song_pcm_increments(&self.song),
+            ),
+            emulated_voices: std::array::from_fn(|_| None),
             host_rate: self.host_rate,
             tick_cycles: measured_tick_cycles(&self.song, false),
         }));
@@ -3230,7 +3384,7 @@ impl OliTrackerApp {
             if let Ok(mut guard) = shared.lock() {
                 guard.engine = None;
                 guard.emulated = None;
-                guard.voices.release_all();
+                guard.release_all_auditions();
             }
         }
         self.held_keys.clear();
@@ -3264,10 +3418,21 @@ impl OliTrackerApp {
         }
     }
 
-    /// Start a preview voice for `note` using the current audition source and
-    /// volume (the same resolver the status-bar readout uses). Returns the voice
-    /// slot so the matching key-up can release exactly this voice.
-    pub fn preview_note_on(&mut self, note: u8) -> Option<usize> {
+    /// Start an audition voice for `note` using the current audition source and
+    /// volume (the same resolver the status-bar readout uses). Returns the
+    /// [`AuditionSlot`] the key started, so the matching key-up releases exactly
+    /// this voice.
+    ///
+    /// A pattern-grid audition is target-faithful
+    /// ([`resolve_audition_for_target`]): a sample instrument the target cannot
+    /// export stays silent and leaves the hint in the status bar instead of
+    /// opening the stream. The lists/editors stay target-unrestricted.
+    ///
+    /// In emulated mode a **grid** audition runs through the real catalog player
+    /// ([`Self::emulated_audition_note_on`]); when that render fails the status
+    /// line reports it and the note falls back to the fast preview voice, so the
+    /// key press always sounds. Lists and editors keep the fast path.
+    pub fn preview_note_on(&mut self, note: u8) -> Option<AuditionSlot> {
         // A muted channel auditions nothing, exactly like it plays nothing. Only a
         // channel-scoped audition is affected: the lists/editors preview the
         // selected instrument, which is not tied to a grid channel.
@@ -3275,9 +3440,107 @@ impl OliTrackerApp {
             self.status = Some(format!("CH{} is muted — nothing to audition", ch + 1));
             return None;
         }
-        let (ins, vol) = self.current_audition()?;
-        let (data, kind) = self.voice_data_for(ins)?;
-        self.trigger_preview(data, kind, note, vol, 0)
+        match self.audition_resolution()? {
+            AuditionResolution::Play { instrument, volume } => {
+                if self.grid_uses_emulated_audition() {
+                    if let Some(slot) = self.emulated_audition_note_on(note, instrument, volume) {
+                        return Some(AuditionSlot::Emulated(slot));
+                    }
+                    // The render failed (status already set): fall through to the
+                    // fast preview voice so the key press is not silent.
+                }
+                let (data, kind) = self.voice_data_for(instrument)?;
+                self.trigger_preview(data, kind, note, volume, 0)
+                    .map(AuditionSlot::Preview)
+            }
+            AuditionResolution::Silent { reason } => {
+                self.status = Some(reason);
+                None
+            }
+        }
+    }
+
+    /// Whether a grid audition must go through the catalog 6809 player.
+    ///
+    /// Only the **pattern grid** (`AuditionSource::Pattern`) in the emulated
+    /// engine mode does: the grid audition is the note the user is editing for
+    /// the current target, so it should sound like the real player's output,
+    /// including the target's channel rules and (on 0x06) the per-tick effects.
+    /// The right-hand lists/editors audition the selected instrument while
+    /// browsing, so they keep the fast target-unrestricted [`PreviewBank`] path.
+    pub fn grid_uses_emulated_audition(&self) -> bool {
+        self.audition_source == AuditionSource::Pattern
+            && self.effective_engine_mode() == EngineMode::Emulated
+    }
+
+    /// Column-0 effect of the cell under the pattern cursor, filtered to what
+    /// the target plays and to what is safe inside a one-order audition pattern
+    /// ([`audition_effect`]: no `0x0D` break, no `0xF0` BPM).
+    fn cursor_audition_effect(&self) -> Option<Effect> {
+        let ch = self.cursor_channel();
+        let pat = self.pattern_of(ch)?;
+        let row = self
+            .song
+            .patterns
+            .get(ch)?
+            .get(pat)?
+            .rows
+            .get(self.cursor.row)?;
+        audition_effect(&self.song, row.primary_effect())
+    }
+
+    /// Render the auditioned grid cell with the real catalog 6809 player and play
+    /// the bounded buffer (decision 21 addendum).
+    ///
+    /// The throwaway one-note [`Song`] comes from [`audition_song`]: the real
+    /// song's target, tempo and assets verbatim, one order, one sparse pattern
+    /// holding the cursor cell's channel/note/instrument/volume and its filtered
+    /// column-0 effect. It is rendered at the stream's host rate
+    /// ([`Self::ensure_audio`] opens the device first so the rate is known) for
+    /// [`EMULATED_AUDITION_SECONDS`], and the key-up drops the buffer: the render
+    /// is synchronous, so a key press costs ≈ 0.15 s of debug-build CPU and
+    /// nothing while the key is held.
+    ///
+    /// Returns the emulated voice slot, or `None` when the render failed — the
+    /// status line carries the reason and the caller falls back to the fast
+    /// [`PreviewBank`] voice.
+    fn emulated_audition_note_on(
+        &mut self,
+        note: u8,
+        instrument: usize,
+        volume: u8,
+    ) -> Option<usize> {
+        let spec = self.emulated_player_spec()?;
+        let instrument = u8::try_from(instrument).ok()?;
+        let cell = AuditionCell {
+            channel: self.cursor_channel(),
+            row: 0,
+            note: Some(note),
+            instrument: Some(instrument),
+            volume: Some(volume.min(15)),
+            effect: self.cursor_audition_effect(),
+        };
+        let mini = audition_song(&self.song, &[cell]);
+        let shared = self.ensure_audio()?;
+        let rendered = match Player::from_spec(spec) {
+            Ok(player) => player.render_authored(&mini, EMULATED_AUDITION_SECONDS, self.host_rate),
+            Err(err) => Err(err),
+        };
+        match rendered {
+            Ok(samples) => {
+                let mut guard = shared.lock().ok()?;
+                Some(guard.trigger_emulated_audition(EmulatedPlayback::new(samples), note))
+            }
+            Err(err) => {
+                // The emulator is the audition source in this mode, so a failed
+                // render is reported and the fast voice stands in for it.
+                self.status = Some(format!(
+                    "emulated 0x{:02X} audition failed ({err}) — using the fast preview",
+                    spec.variant
+                ));
+                None
+            }
+        }
     }
 
     /// Audition the **selected** instrument (instrument editor "Play note"),
@@ -3440,29 +3703,39 @@ impl OliTrackerApp {
     ) -> Option<usize> {
         let shared = self.ensure_audio()?;
         let table = song_freq_table(&self.song);
+        let increments = song_pcm_increments(&self.song);
         // Keep the preview tick clock in step with the export target (its DAC
         // clock is per variant and can change at runtime).
         let tick = measured_tick_cycles(&self.song, false);
         let mut guard = shared.lock().ok()?;
         guard.tick_cycles = tick;
         guard.voices.set_freq_table(table);
+        guard.voices.set_pcm_increments(increments);
         guard.voices.trigger_gated(data, kind, note, volume, ticks)
     }
 
     /// Release the voice started by a key-up.
-    pub fn preview_note_off(&mut self, slot: usize, note: u8) {
+    ///
+    /// Either kind of [`AuditionSlot`] is released in its own bank; the slot is
+    /// the one the key press returned, so a key-up always cuts exactly the voice
+    /// it started.
+    pub fn preview_note_off(&mut self, slot: AuditionSlot, note: u8) {
         if let Some(shared) = &self.audio {
             if let Ok(mut guard) = shared.lock() {
-                guard.voices.release_slot_if(slot, note);
+                match slot {
+                    AuditionSlot::Preview(slot) => guard.voices.release_slot_if(slot, note),
+                    AuditionSlot::Emulated(slot) => guard.release_emulated_slot_if(slot, note),
+                }
             }
         }
     }
 
-    /// Silence every preview voice and forget the held keys.
+    /// Silence every audition voice (fast preview bank and emulated renders) and
+    /// forget the held keys.
     pub fn silence_preview(&mut self) {
         if let Some(shared) = &self.audio {
             if let Ok(mut guard) = shared.lock() {
-                guard.voices.release_all();
+                guard.release_all_auditions();
             }
         }
         self.held_keys.clear();
@@ -3585,32 +3858,53 @@ impl OliTrackerApp {
         }
     }
 
+    /// Target-aware audition resolution for the current source and cursor
+    /// ([`resolve_audition_for_target`]).
+    pub fn audition_resolution(&self) -> Option<AuditionResolution> {
+        resolve_audition_for_target(
+            self.audition_source,
+            self.audition_cursor(),
+            &self.song,
+            self.selection.instrument,
+        )
+    }
+
     /// Resolved audition `(instrument index, volume)`, or `None` when nothing
-    /// resolves. Drives the status-bar readout (and a future audio preview).
+    /// resolves or the pattern-grid audition is silent for this target.
+    ///
+    /// The status-bar readout goes through [`Self::audition_resolution`] directly;
+    /// this convenience form is the test-facing view of the same resolution, so it
+    /// is unused in a plain build.
+    #[allow(dead_code)]
     pub fn current_audition(&self) -> Option<(usize, u8)> {
-        let cursor = self.audition_cursor();
-        let ins =
-            resolve_audition_instrument(self.audition_source, cursor, &self.song, self.selection.instrument)?;
-        let vol = resolve_audition_volume(self.audition_source, cursor, &self.song, ins);
-        Some((ins, vol))
+        match self.audition_resolution()? {
+            AuditionResolution::Play { instrument, volume } => Some((instrument, volume)),
+            AuditionResolution::Silent { .. } => None,
+        }
     }
 
     /// Status-bar label for the current audition source, e.g.
     /// `Audition: 02 Bass (pattern CH1)` or `Audition: 02 Bass (list)`.
+    ///
+    /// A pattern-grid audition the target cannot export shows the reason
+    /// instead (`Audition: silent — ...`).
     pub fn audition_status(&self) -> String {
         let panel = match self.audition_source {
             AuditionSource::Pattern => format!("pattern CH{}", self.cursor_channel() + 1),
             AuditionSource::List => "list".to_owned(),
         };
-        match self.current_audition() {
-            Some((ins, _vol)) => {
+        match self.audition_resolution() {
+            Some(AuditionResolution::Play { instrument, .. }) => {
                 let name = self
                     .song
                     .instruments
-                    .get(ins)
+                    .get(instrument)
                     .map(|i| i.name.as_str())
                     .unwrap_or("(missing)");
-                format!("Audition: {ins:02X} {name} ({panel})")
+                format!("Audition: {instrument:02X} {name} ({panel})")
+            }
+            Some(AuditionResolution::Silent { reason }) => {
+                format!("Audition: silent — {reason}")
             }
             None => "Audition: (none)".to_owned(),
         }
@@ -5840,6 +6134,188 @@ mod tests {
         assert!(app.voice_data_for(0).is_some());
     }
 
+    // --- Target-faithful audition (pattern grid vs right-hand panels) ------
+
+    /// A song with the built-in wavetable instrument 0, a PCM sample instrument
+    /// (index 1, fixed volume 9) and a second wavetable instrument (index 2,
+    /// fixed volume 4).
+    fn song_with_sample_and_waves(target: Target) -> Song {
+        let mut song = Song::new(target);
+        song.samples.push(SongSample {
+            name: "pcm".into(),
+            data: vec![5, 9, 21, 0, 3, 7, 11, 2],
+            source: None,
+            loop_start: None,
+        });
+        song.instruments.push(Instrument {
+            name: "pcm".into(),
+            source: InstrumentSource::Sample(0),
+            volume: 9,
+        });
+        song.instruments.push(Instrument {
+            name: "wave".into(),
+            source: InstrumentSource::Wavetable(0),
+            volume: 4,
+        });
+        song
+    }
+
+    fn cursor_at(channel: usize, row: usize) -> AuditionCursor {
+        AuditionCursor {
+            order: 0,
+            channel,
+            row,
+        }
+    }
+
+    #[test]
+    fn target_audition_0x05_forces_full_volume_and_the_channel_wavetable() {
+        // 0x05 has no volume column (the player sums the raw wave bytes) and no
+        // instrument column: `scan_v05` fixes the first wavetable instrument
+        // used on the channel. Whatever the cursor cell says, the grid auditions
+        // that fixed wave at full level.
+        let mut song = song_with_sample_and_waves(Target::Th3V05);
+        song.patterns[0][0].rows[0].instrument = Some(2); // fixed wave for ch0
+        song.patterns[0][0].rows[0].volume = Some(3);
+        song.patterns[0][0].rows[1].instrument = Some(1); // sample cell
+        song.patterns[0][0].rows[1].volume = Some(0);
+        let cursor = cursor_at(0, 1);
+        assert_eq!(
+            resolve_audition_for_target(AuditionSource::Pattern, cursor, &song, 0),
+            Some(AuditionResolution::Play {
+                instrument: 2,
+                volume: 15,
+            }),
+            "0x05 plays the fixed wavetable instrument at full level"
+        );
+        // A list/editor audition keeps the selected instrument's fixed volume.
+        assert_eq!(
+            resolve_audition_for_target(AuditionSource::List, cursor, &song, 1),
+            Some(AuditionResolution::Play {
+                instrument: 1,
+                volume: 9,
+            })
+        );
+    }
+
+    #[test]
+    fn target_audition_0x05_without_a_channel_wave_keeps_a_sample_silent() {
+        // Channel 0 only ever references the sample: 0x05 has nothing to fix on
+        // that channel and no PCM channel, so the grid audition stays silent.
+        let mut song = Song::new(Target::Th3V05);
+        song.samples.push(SongSample {
+            name: "pcm".into(),
+            data: vec![5, 9, 21, 0],
+            source: None,
+            loop_start: None,
+        });
+        song.instruments.push(Instrument {
+            name: "pcm".into(),
+            source: InstrumentSource::Sample(0),
+            volume: 12,
+        });
+        song.patterns[0][0].rows[0].instrument = Some(1);
+        let cursor = cursor_at(0, 0);
+        match resolve_audition_for_target(AuditionSource::Pattern, cursor, &song, 0) {
+            Some(AuditionResolution::Silent { reason }) => {
+                assert!(reason.contains("0x05 has no PCM channel"), "hint: {reason}")
+            }
+            other => panic!("expected a silent sample audition, got {other:?}"),
+        }
+        // The right-hand panels still preview the sample with its own volume.
+        assert_eq!(
+            resolve_audition_for_target(AuditionSource::List, cursor, &song, 1),
+            Some(AuditionResolution::Play {
+                instrument: 1,
+                volume: 12,
+            })
+        );
+    }
+
+    #[test]
+    fn target_audition_0x03_keeps_samples_silent_in_the_grid() {
+        let mut song = song_with_sample_and_waves(Target::Th3V03);
+        song.patterns[0][0].rows[0].instrument = Some(1);
+        let cursor = cursor_at(0, 0);
+        match resolve_audition_for_target(AuditionSource::Pattern, cursor, &song, 0) {
+            Some(AuditionResolution::Silent { reason }) => {
+                assert!(reason.contains("0x03 has no PCM channel"), "hint: {reason}");
+                assert!(reason.contains("sample instrument"), "hint: {reason}");
+            }
+            other => panic!("0x03 has no PCM channel, got {other:?}"),
+        }
+        // A wavetable cell still sounds with the cell → running volume chain.
+        song.patterns[0][0].rows[1].instrument = Some(2);
+        song.patterns[0][0].rows[1].volume = Some(6);
+        assert_eq!(
+            resolve_audition_for_target(AuditionSource::Pattern, cursor_at(0, 1), &song, 0),
+            Some(AuditionResolution::Play {
+                instrument: 2,
+                volume: 6,
+            })
+        );
+        // A list/editor preview stays target-unrestricted.
+        assert_eq!(
+            resolve_audition_for_target(AuditionSource::List, cursor, &song, 1),
+            Some(AuditionResolution::Play {
+                instrument: 1,
+                volume: 9,
+            })
+        );
+    }
+
+    #[test]
+    fn target_audition_0x04_and_0x06_sound_samples_only_on_channel_2() {
+        for target in [Target::Th3V04, Target::Th3V06] {
+            let mut song = song_with_sample_and_waves(target);
+            for ch in 0..3 {
+                song.patterns[ch][0].rows[0].instrument = Some(1);
+                song.patterns[ch][0].rows[0].volume = Some(11);
+            }
+            for ch in [0usize, 1] {
+                match resolve_audition_for_target(
+                    AuditionSource::Pattern,
+                    cursor_at(ch, 0),
+                    &song,
+                    0,
+                ) {
+                    Some(AuditionResolution::Silent { reason }) => assert!(
+                        reason.contains("PCM samples only export on channel 3 (CH2)"),
+                        "{target:?} ch{ch}: {reason}"
+                    ),
+                    other => panic!("{target:?} ch{ch}: expected silent, got {other:?}"),
+                }
+            }
+            // Channel index 2 is the PCM channel: the sample sounds at the cell
+            // volume (frequencies/increments come from the target's tables).
+            assert_eq!(
+                resolve_audition_for_target(AuditionSource::Pattern, cursor_at(2, 0), &song, 0),
+                Some(AuditionResolution::Play {
+                    instrument: 1,
+                    volume: 11,
+                })
+            );
+            // Wavetables still sound on every channel, with the cell volume.
+            song.patterns[0][0].rows[1].instrument = Some(2);
+            song.patterns[0][0].rows[1].volume = Some(5);
+            assert_eq!(
+                resolve_audition_for_target(AuditionSource::Pattern, cursor_at(0, 1), &song, 0),
+                Some(AuditionResolution::Play {
+                    instrument: 2,
+                    volume: 5,
+                })
+            );
+            // The lists/editors stay target-unrestricted wherever the cursor is.
+            assert_eq!(
+                resolve_audition_for_target(AuditionSource::List, cursor_at(0, 0), &song, 1),
+                Some(AuditionResolution::Play {
+                    instrument: 1,
+                    volume: 9,
+                })
+            );
+        }
+    }
+
     // --- Key audition vs hex columns --------------------------------------
 
     /// An app whose pattern grid owns the keyboard, with the cursor on `field`.
@@ -5961,6 +6437,15 @@ mod tests {
     fn active_voices(app: &OliTrackerApp) -> usize {
         let shared = app.audio.as_ref().expect("fake audio");
         shared.lock().expect("lock fake audio").voices.active_count()
+    }
+
+    /// Emulated audition renders currently sounding in the fake mixer state.
+    fn emulated_voices(app: &OliTrackerApp) -> usize {
+        let shared = app.audio.as_ref().expect("fake audio");
+        shared
+            .lock()
+            .expect("lock fake audio")
+            .active_emulated_count()
     }
 
     #[test]
@@ -6089,6 +6574,391 @@ mod tests {
         );
     }
 
+    // --- Target-faithful audition through the frame path -------------------
+
+    #[test]
+    fn grid_sample_audition_stays_silent_on_a_non_pcm_target_but_list_preview_sounds() {
+        // 0x03: the grid audition must stay silent (the exporter emits no PCM
+        // bytes) and leave the hint in the status bar.
+        let (mut app, ctx) = preview_app(AuditionSource::Pattern, 0);
+        app.edit_mode = false; // audition only: keep the cell's sample instrument
+        app.song = song_with_sample_and_waves(Target::Th3V03);
+        app.song.patterns[0][0].rows[0].instrument = Some(1);
+        app.audio = Some(fake_audio(&app.song));
+        press_frame(&mut app, &ctx, egui::Key::C);
+        assert_eq!(
+            active_voices(&app),
+            0,
+            "0x03 cannot export a sample from the grid"
+        );
+        let status = app.status.clone().unwrap_or_default();
+        assert!(
+            status.contains("0x03 has no PCM channel"),
+            "the status explains the silence: {status}"
+        );
+        assert!(
+            app.audition_status().contains("silent"),
+            "the status-bar readout shows the silent resolution: {}",
+            app.audition_status()
+        );
+        assert_eq!(app.current_audition(), None);
+
+        // Same song/cursor, but the instrument list (or editor) is the audition
+        // source: the preview is target-unrestricted and the sample sounds.
+        let (mut app, ctx) = preview_app(AuditionSource::List, 0);
+        app.edit_mode = false;
+        app.song = song_with_sample_and_waves(Target::Th3V03);
+        app.song.patterns[0][0].rows[0].instrument = Some(1);
+        app.selection.instrument = 1;
+        app.audio = Some(fake_audio(&app.song));
+        press_frame(&mut app, &ctx, egui::Key::C);
+        assert_eq!(
+            active_voices(&app),
+            1,
+            "the right-hand panel preview keeps sounding"
+        );
+        assert_eq!(
+            app.current_audition(),
+            Some((1, 9)),
+            "the list audition uses the selected sample instrument's fixed volume"
+        );
+    }
+
+    #[test]
+    fn grid_sample_audition_sounds_only_on_the_pcm_channel() {
+        for target in [Target::Th3V04, Target::Th3V06] {
+            let mut app = blank();
+            app.song = song_with_sample_and_waves(target);
+            for ch in 0..3 {
+                app.song.patterns[ch][0].rows[0].instrument = Some(1);
+            }
+            app.audition_source = AuditionSource::Pattern;
+            app.cursor = PatternCursor { row: 0, field: 0 };
+            app.audio = Some(fake_audio(&app.song));
+            // Channel 0 is wavetable-only on 0x04/0x06: silent + hint.
+            assert_eq!(app.preview_note_on(48), None, "{target:?} ch0");
+            assert!(
+                app.status
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("PCM samples only export on channel 3 (CH2)"),
+                "{target:?}: {:?}",
+                app.status
+            );
+            assert_eq!(active_voices(&app), 0);
+            // Channel index 2 is the PCM channel: the sample sounds.
+            let fpc = app.fields_per_channel();
+            app.cursor = PatternCursor {
+                row: 0,
+                field: 2 * fpc,
+            };
+            assert!(app.preview_note_on(48).is_some(), "{target:?} ch2");
+            assert_eq!(active_voices(&app), 1, "{target:?}: the PCM channel sounds");
+        }
+    }
+
+    #[test]
+    fn set_target_resyncs_the_preview_bank_and_releases_held_voices() {
+        let mut app = blank();
+        app.audition_source = AuditionSource::Pattern;
+        app.audio = Some(fake_audio(&app.song));
+        let slot = app.preview_note_on(48).expect("a preview voice");
+        app.held_keys.push((egui::Key::C, 48, slot, Some(0)));
+        assert_eq!(active_voices(&app), 1);
+
+        app.set_target(Target::Th3V04);
+
+        assert!(
+            app.held_keys.is_empty(),
+            "the key-up has nothing left to release"
+        );
+        let shared = app.audio.as_ref().unwrap().lock().unwrap();
+        assert_eq!(shared.voices.active_count(), 0, "held voices are cut");
+        assert_eq!(
+            shared.tick_cycles,
+            measured_tick_cycles(&app.song, false),
+            "the preview DAC clock follows the new target"
+        );
+        assert_eq!(shared.tick_cycles, 200.0, "0x04's measured DAC clock");
+        let expected_freq = olitracker_core::engine::freq_table(Target::Th3V04);
+        assert_eq!(
+            shared.voices.freq(36),
+            expected_freq[36],
+            "the new target's frequency table is live"
+        );
+        assert_eq!(
+            shared.voices.pcm_increment(51),
+            0x1_0000,
+            "a 0x04 song uses the canonical PCM increments"
+        );
+    }
+
+    #[test]
+    fn imported_0x06_sample_audition_uses_the_files_pcm_increments() {
+        let mut app = blank();
+        app.song = song_with_sample_and_waves(Target::Th3V06);
+        app.song.patterns[2][0].rows[0].instrument = Some(1);
+        let mut assets = olitracker_core::engine::authored_v06_assets(&app.song);
+        assets.pcm_increments[48] = 0x2_0000;
+        app.song.th3_v06 = Some(assets);
+        assert_eq!(
+            song_pcm_increments(&app.song)[48],
+            0x2_0000,
+            "the imported table wins"
+        );
+        assert_eq!(
+            song_pcm_increments(&Song::new(Target::Th3V06))[51],
+            0x1_0000,
+            "an authored 0x06 song uses the canonical increments"
+        );
+        let fpc = app.fields_per_channel();
+        app.cursor = PatternCursor {
+            row: 0,
+            field: 2 * fpc,
+        };
+        app.audition_source = AuditionSource::Pattern;
+        app.audio = Some(fake_audio(&app.song));
+        assert!(app.preview_note_on(48).is_some(), "ch2 sample sounds");
+        let shared = app.audio.as_ref().unwrap().lock().unwrap();
+        assert_eq!(
+            shared.voices.pcm_increment(48),
+            0x2_0000,
+            "the imported 0x06 table drives the preview voice"
+        );
+    }
+
+    // --- Emulated grid audition (decision 21 addendum) --------------------
+
+    /// A grid-audition app on the emulated engine with a device-less mixer
+    /// state whose song engine is stopped, so the audition output is the only
+    /// thing sounding.
+    fn emulated_preview_app(
+        audition_source: AuditionSource,
+        field: usize,
+    ) -> (OliTrackerApp, egui::Context) {
+        let (mut app, ctx) = preview_app(audition_source, field);
+        app.engine_mode = EngineMode::Emulated;
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio_idle(&app.song));
+        (app, ctx)
+    }
+
+    #[test]
+    fn emulated_grid_audition_renders_the_note_through_the_catalog_player() {
+        for (target, channel, instrument) in [
+            (Target::Th3V03, 0usize, 0u8),
+            (Target::Th3V04, 0, 0),
+            (Target::Th3V06, 0, 0),
+            (Target::Th3V04, 2, 1),
+            (Target::Th3V06, 2, 1),
+        ] {
+            let mut app = blank();
+            app.song = song_with_sample_and_waves(target);
+            app.song.patterns[channel][0].rows[0].instrument = Some(instrument);
+            app.song.patterns[channel][0].rows[0].volume = Some(15);
+            app.audition_source = AuditionSource::Pattern;
+            app.engine_mode = EngineMode::Emulated;
+            app.host_rate = 48_000;
+            let fpc = app.fields_per_channel();
+            app.cursor = PatternCursor {
+                row: 0,
+                field: channel * fpc,
+            };
+            app.audio = Some(fake_audio_idle(&app.song));
+            assert!(app.grid_uses_emulated_audition(), "{target:?}");
+
+            let slot = app.preview_note_on(48).expect("an emulated audition voice");
+            assert_eq!(slot, AuditionSlot::Emulated(0), "{target:?} ch{channel}");
+            assert_eq!(emulated_voices(&app), 1, "{target:?} ch{channel}");
+            assert_eq!(
+                active_voices(&app),
+                0,
+                "{target:?}: nothing goes to the fast preview bank"
+            );
+            let shared = app.audio.as_ref().unwrap();
+            let mut guard = shared.lock().unwrap();
+            let rendered: Vec<u8> = (0..2_000).map(|_| guard.next_dac()).collect();
+            assert!(
+                rendered.iter().any(|&d| d > 0),
+                "{target:?} ch{channel}: the catalog player rendered silence"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_preview_stays_for_lists_and_measured_mode() {
+        // The right-hand lists audition the selected instrument: fast path even
+        // in emulated mode.
+        let mut app = blank();
+        app.song = song_with_sample_and_waves(Target::Th3V06);
+        app.audition_source = AuditionSource::List;
+        app.selection.instrument = 0;
+        app.engine_mode = EngineMode::Emulated;
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio_idle(&app.song));
+        assert!(!app.grid_uses_emulated_audition(), "a list audition is not the grid");
+        let slot = app.preview_note_on(48).expect("a fast preview voice");
+        assert_eq!(slot, AuditionSlot::Preview(0));
+        assert_eq!(active_voices(&app), 1);
+        assert_eq!(emulated_voices(&app), 0);
+
+        // The grid in measured mode is the fast path too.
+        let mut app = blank();
+        app.audition_source = AuditionSource::Pattern;
+        app.engine_mode = EngineMode::Measured;
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio_idle(&app.song));
+        assert!(!app.grid_uses_emulated_audition());
+        let slot = app.preview_note_on(48).expect("a fast preview voice");
+        assert_eq!(slot, AuditionSlot::Preview(0));
+        assert_eq!(emulated_voices(&app), 0, "no render happens in measured mode");
+    }
+
+    #[test]
+    fn emulated_grid_audition_key_up_drops_the_render() {
+        let mut app = blank();
+        app.song = authored_song(Target::Th3V04);
+        app.audition_source = AuditionSource::Pattern;
+        app.engine_mode = EngineMode::Emulated;
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio_idle(&app.song));
+        let slot = app.preview_note_on(48).expect("an emulated audition voice");
+        app.held_keys.push((egui::Key::C, 48, slot, Some(0)));
+        assert_eq!(emulated_voices(&app), 1, "the render is sounding");
+        // A stale key-up for another note must not cut it.
+        app.preview_note_off(slot, 49);
+        assert_eq!(emulated_voices(&app), 1);
+        app.preview_note_off(slot, 48);
+        assert_eq!(emulated_voices(&app), 0, "the key-up drops the render");
+        assert!(
+            app.audio.as_ref().unwrap().lock().unwrap().is_silent(),
+            "nothing is left sounding"
+        );
+    }
+
+    #[test]
+    fn switching_the_engine_mode_cuts_the_held_emulated_audition() {
+        let mut app = blank();
+        app.audition_source = AuditionSource::Pattern;
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio_idle(&app.song));
+        app.set_engine_mode(EngineMode::Emulated);
+        let slot = app.preview_note_on(48).expect("an emulated audition voice");
+        app.held_keys.push((egui::Key::C, 48, slot, Some(0)));
+        assert_eq!(emulated_voices(&app), 1);
+
+        app.set_engine_mode(EngineMode::Measured);
+        assert!(
+            app.held_keys.is_empty(),
+            "the key-up has nothing left to release"
+        );
+        assert_eq!(emulated_voices(&app), 0, "the emulated render is dropped");
+        assert_eq!(active_voices(&app), 0);
+    }
+
+    #[test]
+    fn muting_a_channel_drops_its_emulated_audition() {
+        let mut app = blank();
+        app.song = authored_song(Target::Th3V04);
+        app.audition_source = AuditionSource::Pattern;
+        app.engine_mode = EngineMode::Emulated;
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio_idle(&app.song));
+        let slot = app.preview_note_on(48).expect("an emulated audition voice");
+        app.held_keys.push((egui::Key::C, 48, slot, Some(0)));
+        assert_eq!(emulated_voices(&app), 1);
+
+        app.toggle_mute(0);
+        assert!(app.held_keys.is_empty(), "the muted channel's note is forgotten");
+        assert_eq!(emulated_voices(&app), 0, "the muted channel's render is cut");
+    }
+
+    #[test]
+    fn a_failed_emulated_audition_render_falls_back_to_the_fast_voice() {
+        // A 30 000-byte sample pushes the 0x04 payload past its 0x6F00 window, so
+        // the catalog player refuses the mini song: the status line reports it
+        // and the key press still sounds on the fast preview voice.
+        let mut app = blank();
+        let mut song = song_with_sample_and_waves(Target::Th3V04);
+        song.samples[0].data = vec![7u8; 30_000];
+        song.patterns[2][0].rows[0].instrument = Some(1);
+        app.song = song;
+        app.audition_source = AuditionSource::Pattern;
+        app.engine_mode = EngineMode::Emulated;
+        app.host_rate = 48_000;
+        let fpc = app.fields_per_channel();
+        app.cursor = PatternCursor {
+            row: 0,
+            field: 2 * fpc,
+        };
+        app.audio = Some(fake_audio_idle(&app.song));
+
+        let slot = app.preview_note_on(48).expect("the fast voice stands in");
+        assert_eq!(slot, AuditionSlot::Preview(0), "the fallback is a preview voice");
+        let status = app.status.clone().unwrap_or_default();
+        assert!(
+            status.contains("emulated 0x04 audition failed"),
+            "the render failure is reported: {status}"
+        );
+        assert!(
+            status.contains("fast preview"),
+            "the status names the fallback: {status}"
+        );
+        assert_eq!(emulated_voices(&app), 0, "no emulated voice was opened");
+        assert_eq!(active_voices(&app), 1, "the key press still sounds");
+    }
+
+    #[test]
+    fn emulated_grid_audition_keeps_the_silence_gates_first() {
+        // 0x03 has no PCM channel: the target gate fires before any emulator
+        // work, so nothing is rendered and the status carries the hint.
+        let mut app = blank();
+        app.song = song_with_sample_and_waves(Target::Th3V03);
+        app.song.patterns[0][0].rows[0].instrument = Some(1);
+        app.audition_source = AuditionSource::Pattern;
+        app.engine_mode = EngineMode::Emulated;
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio_idle(&app.song));
+        assert_eq!(app.preview_note_on(48), None);
+        assert_eq!(emulated_voices(&app), 0, "no render for a silent resolution");
+        assert_eq!(active_voices(&app), 0);
+        let status = app.status.clone().unwrap_or_default();
+        assert!(status.contains("0x03 has no PCM channel"), "{status}");
+
+        // A muted channel is gated before the emulator too.
+        let mut app = blank();
+        app.audition_source = AuditionSource::Pattern;
+        app.engine_mode = EngineMode::Emulated;
+        app.host_rate = 48_000;
+        app.audio = Some(fake_audio_idle(&app.song));
+        app.toggle_mute(0);
+        assert_eq!(app.preview_note_on(48), None);
+        assert_eq!(emulated_voices(&app), 0, "a muted channel renders nothing");
+        assert!(
+            app.status.as_deref().unwrap_or_default().contains("CH1 is muted"),
+            "{:?}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn emulated_grid_audition_key_press_and_release_through_a_frame() {
+        let (mut app, ctx) = emulated_preview_app(AuditionSource::Pattern, 0);
+        press_frame(&mut app, &ctx, egui::Key::C);
+        assert_eq!(emulated_voices(&app), 1, "the grid key press renders the note");
+        assert_eq!(active_voices(&app), 0, "and skips the fast preview bank");
+        assert_eq!(
+            app.held_keys.len(),
+            1,
+            "the held key remembers the emulated slot"
+        );
+        assert!(matches!(app.held_keys[0].2, AuditionSlot::Emulated(_)));
+
+        release_key_frame(&mut app, &ctx, egui::Key::C);
+        assert!(app.held_keys.is_empty());
+        assert_eq!(emulated_voices(&app), 0, "the key-up drops the render");
+    }
+
     // --- Real-frame harness: the same order as `eframe::App::update` ------
     //
     // `eframe::Frame` is not constructible outside eframe, so `update` forwards to
@@ -6162,6 +7032,21 @@ mod tests {
     /// One frame that presses `key` once.
     fn press_frame(app: &mut OliTrackerApp, ctx: &egui::Context, key: egui::Key) {
         run_frame(app, ctx, vec![key_event(key)]);
+    }
+
+    /// One frame that releases `key` (the key-up half of a held note).
+    fn release_key_frame(app: &mut OliTrackerApp, ctx: &egui::Context, key: egui::Key) {
+        run_frame(
+            app,
+            ctx,
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
     }
 
     /// Channel 0, `row`, in the order shown.
@@ -6940,10 +7825,20 @@ mod tests {
         Arc::new(Mutex::new(AudioShared {
             engine: Some(Engine::new(Arc::new(song.clone()), 48_000, true)),
             emulated: None,
-            voices: PreviewBank::with_freq_table(song_freq_table(&song)),
+            voices: PreviewBank::with_tables(song_freq_table(song), song_pcm_increments(song)),
+            emulated_voices: std::array::from_fn(|_| None),
             host_rate: 48_000,
             tick_cycles: 160.0,
         }))
+    }
+
+    /// A device-less mixer state with **no song engine**, so a test can look at
+    /// the audition output alone (an emulated render writes nothing unless a
+    /// voice is sounding).
+    fn fake_audio_idle(song: &Song) -> Arc<Mutex<AudioShared>> {
+        let shared = fake_audio(song);
+        shared.lock().expect("lock fake audio").engine = None;
+        shared
     }
 
     /// The `(order, row)` a freshly (re)started fake engine is positioned at.
@@ -7522,9 +8417,9 @@ mod tests {
         // Engaging a mute cuts the notes that channel was auditioning; an
         // editor/list voice (no channel) is left alone.
         app.toggle_mute(0);
-        app.held_keys.push((egui::Key::C, 48, 0, Some(0)));
-        app.held_keys.push((egui::Key::D, 49, 1, Some(0)));
-        app.held_keys.push((egui::Key::E, 50, 2, None));
+        app.held_keys.push((egui::Key::C, 48, AuditionSlot::Preview(0), Some(0)));
+        app.held_keys.push((egui::Key::D, 49, AuditionSlot::Preview(1), Some(0)));
+        app.held_keys.push((egui::Key::E, 50, AuditionSlot::Preview(2), None));
         app.toggle_mute(0);
         assert_eq!(app.held_keys.len(), 1, "the muted channel's held notes are dropped");
         assert_eq!(

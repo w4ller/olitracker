@@ -741,6 +741,32 @@ impl Song {
         )
     }
 
+    /// First **wavetable** instrument used on channel `ch`, walking the song in
+    /// play order (orders, then rows): the instrumentation rule the 0x05
+    /// exporter applies (`scan_v05`), because that player has one fixed
+    /// instrument per channel and no instrument column.
+    ///
+    /// Sample instruments are skipped by construction: a target without a PCM
+    /// channel cannot play them. `None` when the channel never references a
+    /// wavetable instrument (or `ch` has no pattern bank).
+    pub fn first_wavetable_instrument_on_channel(&self, ch: usize) -> Option<usize> {
+        let patterns = self.patterns.get(ch)?;
+        for order in &self.orders {
+            let Some(&pidx) = order.get(ch) else { continue };
+            let Some(pat) = patterns.get(pidx as usize) else { continue };
+            for row in 0..self.pattern_length {
+                let Some(cell) = pat.rows.get(row) else { continue };
+                if let Some(i) = cell.instrument {
+                    let i = i as usize;
+                    if self.is_wavetable_instrument(i) {
+                        return Some(i);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Count non-empty effects in columns `>= new_columns` across every stored
     /// cell — i.e. how many effects [`Song::set_effect_columns`] would drop if the
     /// effect-column count were reduced to `new_columns`. Pure: the song is not
@@ -1221,6 +1247,64 @@ mod tests {
         // Unknown indices resolve to None rather than panicking.
         assert!(song.wavetable_of(9).is_none());
         assert!(song.sample_of(9).is_none());
+    }
+
+    #[test]
+    fn first_wavetable_instrument_on_channel_follows_play_order() {
+        let mut song = Song::new(Target::Th3V05);
+        song.pattern_length = 4;
+        song.patterns = vec![
+            vec![Pattern::new(4), Pattern::new(4)],
+            vec![Pattern::new(4)],
+            vec![Pattern::new(4)],
+        ];
+        song.orders = vec![[1, 0, 0], [0, 0, 0]];
+        song.samples.push(Sample {
+            name: "s".into(),
+            data: vec![1, 2, 3],
+            source: None,
+            loop_start: None,
+        });
+        // 1 = sample instrument, 2 = wavetable instrument.
+        song.instruments.push(Instrument {
+            name: "pcm".into(),
+            source: InstrumentSource::Sample(0),
+            volume: 15,
+        });
+        song.instruments.push(Instrument {
+            name: "wave".into(),
+            source: InstrumentSource::Wavetable(0),
+            volume: 15,
+        });
+        // Order row 0 (played first) selects pattern 1 on ch0: only a sample
+        // instrument and then the wave, so the sample is skipped and the wave wins.
+        song.patterns[0][1].rows[0].instrument = Some(1);
+        song.patterns[0][1].rows[1].instrument = Some(2);
+        // Order row 1 (played later) selects pattern 0 on ch0: instrument 0, but
+        // it comes after the wave, so play order decides.
+        song.patterns[0][0].rows[0].instrument = Some(0);
+        assert_eq!(song.first_wavetable_instrument_on_channel(0), Some(2));
+        // Channel 1 never references an instrument; channel 2 likewise.
+        assert_eq!(song.first_wavetable_instrument_on_channel(1), None);
+        assert_eq!(song.first_wavetable_instrument_on_channel(2), None);
+        // Out-of-range channels resolve to None instead of panicking.
+        assert_eq!(song.first_wavetable_instrument_on_channel(9), None);
+
+        // A channel whose only instrument is a sample has no fixed wave.
+        let mut pcm_only = Song::new(Target::Th3V05);
+        pcm_only.samples.push(Sample {
+            name: "s".into(),
+            data: vec![1, 2, 3],
+            source: None,
+            loop_start: None,
+        });
+        pcm_only.instruments.push(Instrument {
+            name: "pcm".into(),
+            source: InstrumentSource::Sample(0),
+            volume: 15,
+        });
+        pcm_only.patterns[0][0].rows[0].instrument = Some(1);
+        assert_eq!(pcm_only.first_wavetable_instrument_on_channel(0), None);
     }
 
     #[test]
